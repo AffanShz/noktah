@@ -27,16 +27,43 @@ pub(crate) const LYRIC_SIZE: f32 = 13.5;
 /// kembali, tetapi geometrinya (tinggi slot tiap baris) dibekukan di ukuran
 /// BESAR ini — lihat `lyric_size` dan komentar reservasi di `draw_page_music`.
 /// Baris non-aktif tetap 13.5 px.
+#[allow(dead_code)]
 pub(crate) const LYRIC_SIZE_BIG: f32 = 16.0;
+/// Selisih ukuran baris aktif terhadap ukuran dasar (`16.0 - 13.5 = 2.5`).
+pub(crate) const LYRIC_ACTIVE_BOOST: f32 = 2.5;
 
-/// Ukuran huruf baris lirik sebagai fungsi jarak `d = |idx − posisi_aktif|`.
-///
-/// Kontinu: baris baru membesar dan baris lama menyusut dari SATU pegas yang
-/// sama, bukan dari dua animasi terpisah. Baris aktif (d=0) = 16 px, tetangga
-/// (d≥1) = 13.5 px, di antaranya interpolasi linier.
-pub(crate) fn lyric_size(d: f32) -> f32 {
+/// Ukuran huruf baris lirik aktif untuk ukuran dasar tertentu.
+pub(crate) fn lyric_size_big_for(base: f32) -> f32 {
+    let clean = if base.is_finite() {
+        base.clamp(
+            noktah_core::Settings::LYRIC_FONT_SIZE_MIN,
+            noktah_core::Settings::LYRIC_FONT_SIZE_MAX,
+        )
+    } else {
+        LYRIC_SIZE
+    };
+    clean + LYRIC_ACTIVE_BOOST
+}
+
+/// Ukuran huruf baris lirik sebagai fungsi ukuran dasar dan jarak `d = |idx − posisi_aktif|`.
+pub(crate) fn lyric_size_with(base: f32, d: f32) -> f32 {
+    let clean = if base.is_finite() {
+        base.clamp(
+            noktah_core::Settings::LYRIC_FONT_SIZE_MIN,
+            noktah_core::Settings::LYRIC_FONT_SIZE_MAX,
+        )
+    } else {
+        LYRIC_SIZE
+    };
+    let big = lyric_size_big_for(clean);
     let t = 1.0 - d.clamp(0.0, 1.0); // d=0 → 1 (paling besar), d>=1 → 0
-    LYRIC_SIZE + (LYRIC_SIZE_BIG - LYRIC_SIZE) * t
+    clean + (big - clean) * t
+}
+
+/// Ukuran huruf baris lirik dengan dasar bawaan (`13.5`..`16.0`).
+#[allow(dead_code)]
+pub(crate) fn lyric_size(d: f32) -> f32 {
+    lyric_size_with(LYRIC_SIZE, d)
 }
 
 /// Tinggi area lirik yang terlihat, dalam koordinat lokal galley.
@@ -89,11 +116,13 @@ pub(crate) fn lyric_row_centers(slot_galley_h: &[f32]) -> Vec<f32> {
 /// baris aktif berganti — itulah regresi yang dijaga tes. Dipakai bersama
 /// `lyric_row_centers` supaya tidak ada model kedua yang bisa menyimpang.
 #[allow(dead_code)]
-pub(crate) fn lyric_row_centers_for(
+pub(crate) fn lyric_row_centers_for_size(
     ctx: &egui::Context,
     texts: &[String],
     col_right_w: f32,
+    base_size: f32,
 ) -> Vec<f32> {
+    let big = lyric_size_big_for(base_size);
     let wrap_w = (col_right_w - style::S2).max(10.0);
     let slot_galley_h: Vec<f32> = ctx.fonts(|f| {
         texts
@@ -105,7 +134,7 @@ pub(crate) fn lyric_row_centers_for(
                     t,
                     0.0,
                     egui::TextFormat {
-                        font_id: egui::FontId::proportional(LYRIC_SIZE_BIG),
+                        font_id: egui::FontId::proportional(big),
                         color: egui::Color32::PLACEHOLDER,
                         ..Default::default()
                     },
@@ -115,6 +144,15 @@ pub(crate) fn lyric_row_centers_for(
             .collect()
     });
     lyric_row_centers(&slot_galley_h)
+}
+
+#[allow(dead_code)]
+pub(crate) fn lyric_row_centers_for(
+    ctx: &egui::Context,
+    texts: &[String],
+    col_right_w: f32,
+) -> Vec<f32> {
+    lyric_row_centers_for_size(ctx, texts, col_right_w, LYRIC_SIZE)
 }
 
 /// Alpha baris lirik sebagai fungsi jarak `d` = |indeks_baris − posisi_aktif|.
@@ -580,6 +618,8 @@ impl Noktah {
                         // Jarak galley slot tiap baris, diukur pada ukuran BESAR yang
                         // konstan — inilah yang membuat tinggi kolom tidak bergantung
                         // pada baris mana yang aktif.
+                        let base_lyric_size = self.settings.clamped_lyric_font_size();
+                        let big_lyric_size = lyric_size_big_for(base_lyric_size);
                         let mut slot_galley_h: Vec<f32> = Vec::with_capacity(self.lyrics.len());
 
                         for (idx, line) in self.lyrics.iter().enumerate() {
@@ -596,12 +636,12 @@ impl Noktah {
                             };
 
                             // Ukuran huruf baris ini sebagai fungsi jarak dari posisi
-                            // aktif (kontinu). Baris tetangga/selebihnya = 13.5 px.
+                            // aktif (kontinu). Baris tetangga/selebihnya = `base_lyric_size`.
                             let d = (idx as f32 - self.lyric_anim_pos.pos).abs();
                             let size_teks = if self.is_lyrics_synced() {
-                                lyric_size(d)
+                                lyric_size_with(base_lyric_size, d)
                             } else {
-                                LYRIC_SIZE
+                                base_lyric_size
                             };
                             let font_id = egui::FontId::proportional(size_teks);
 
@@ -615,16 +655,16 @@ impl Noktah {
 
                             let wrap_w = (col_right_w - style::S2).max(10.0);
 
-                            // GEOMETRI: diukur SELALU di LYRIC_SIZE_BIG. Tinggi slot
+                            // GEOMETRI: diukur SELALU di `big_lyric_size` (`base + 2.5 px`). Tinggi slot
                             // tidak boleh menurun saat ukuran naik, jadi ini batas atas
-                            // yang selalu cukup untuk teks 13.5..16 px.
+                            // yang selalu cukup untuk teks `base..base + 2.5 px`.
                             let mut job_geom = egui::text::LayoutJob::default();
                             job_geom.wrap.max_width = wrap_w;
                             job_geom.append(
                                 &line.text,
                                 0.0,
                                 egui::TextFormat {
-                                    font_id: egui::FontId::proportional(LYRIC_SIZE_BIG),
+                                    font_id: egui::FontId::proportional(big_lyric_size),
                                     color: egui::Color32::PLACEHOLDER,
                                     ..Default::default()
                                 },
