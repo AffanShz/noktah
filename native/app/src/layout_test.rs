@@ -580,9 +580,11 @@ mod tests {
         let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
         app.current_page = NotchPage::Music;
         app.lyrics = (0..12)
-            .map(|i| noktah_core::lrc::LrcLine {
-                time: i as f64 * 10.0,
-                text: format!("baris lirik {i} untuk menguji hit-test"),
+            .map(|i| {
+                noktah_core::lrc::LrcLine::new(
+                    i as f64 * 10.0,
+                    format!("baris lirik {i} untuk menguji hit-test"),
+                )
             })
             .collect();
         app.media.active = true;
@@ -735,10 +737,7 @@ mod tests {
         app.lyrics = teks
             .iter()
             .enumerate()
-            .map(|(i, t)| noktah_core::lrc::LrcLine {
-                time: (i as f64 + 1.0) * 10.0,
-                text: (*t).to_string(),
-            })
+            .map(|(i, t)| noktah_core::lrc::LrcLine::new((i as f64 + 1.0) * 10.0, *t))
             .collect();
 
         let area = Rect::from_min_size(
@@ -3093,18 +3092,9 @@ mod tests {
         );
         let col_right_w = content_rect.width() - 192.0 - style::S3;
         let sample_lines = vec![
-            LrcLine {
-                time: 0.0,
-                text: "Baris pertama yang cukup panjang untuk wrap rapi".into(),
-            },
-            LrcLine {
-                time: 3.0,
-                text: "Baris kedua aktif atau tidak".into(),
-            },
-            LrcLine {
-                time: 6.0,
-                text: "Baris ketiga tetap muat dalam batas".into(),
-            },
+            LrcLine::new(0.0, "Baris pertama yang cukup panjang untuk wrap rapi"),
+            LrcLine::new(3.0, "Baris kedua aktif atau tidak"),
+            LrcLine::new(6.0, "Baris ketiga tetap muat dalam batas"),
         ];
         let texts: Vec<String> = sample_lines.iter().map(|l| l.text.clone()).collect();
 
@@ -3269,7 +3259,7 @@ mod tests {
 
             // 2. Gulir panel kanan ke bawah di viewport 640x460 untuk memeriksa `mini_font_scale` + Reset
             let scroll_pos = pos2(420.0, 260.0);
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let _ = ctx.run(
                     raw(vec![
                         Event::PointerMoved(scroll_pos),
@@ -3317,5 +3307,422 @@ mod tests {
             );
             assert!(app.save_at.is_some());
         }
+    }
+
+    #[test]
+    fn test_music_quick_toggle_rt_hanya_tampil_untuk_hangul_atau_kana() {
+        use crate::app::{LyricsStatus, Noktah};
+        use crate::presentation::layout;
+        use eframe::egui::{pos2, vec2, Event, PointerButton, Pos2, Rect};
+        use noktah_core::lrc::LrcLine;
+
+        let content_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, layout::CONTENT_BOTTOM));
+        let ctx = egui::Context::default();
+        let hover = crate::infrastructure::platform::Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        app.media.active = true;
+        app.media.playing = true;
+        app.media.duration_ms = 60_000;
+        app.settings.lyrics_enabled = true;
+        app.settings.lyrics_romaji = false;
+        app.settings.lyrics_translate = false;
+        app.lyrics_anim.target = 1.0;
+        app.lyrics_anim.pos = 1.0;
+        app.lyrics_status = LyricsStatus::Found;
+        app.save_at = None;
+
+        let run_music = |app: &mut Noktah, events: Vec<Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(content_rect),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::Area::new(egui::Id::new("music_rt_toggle_test"))
+                        .fixed_pos(content_rect.min)
+                        .show(ctx, |ui| {
+                            let mut page_ui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(content_rect)
+                                    .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                            );
+                            page_ui.set_clip_rect(content_rect);
+                            app.draw_page_music(&mut page_ui, content_rect);
+                        });
+                },
+            )
+        };
+        let click_at = |app: &mut Noktah, pos: Pos2| {
+            let _ = run_music(
+                app,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Default::default(),
+                    },
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        };
+
+        // 1. Lirik Latin murni: lirik tampil, namun chip R dan T TIDAK boleh tampil
+        app.lyrics = vec![
+            LrcLine::new(0.0, "Never gonna give you up"),
+            LrcLine::new(3.0, "Never gonna let you down"),
+        ];
+        let _ = run_music(&mut app, Vec::new());
+        let out_en = run_music(&mut app, Vec::new());
+        let mut texts = Vec::new();
+        for cs in &out_en.shapes {
+            collect_text_shapes(&cs.shape, &mut texts);
+        }
+        assert!(
+            texts.iter().any(|(t, _)| t == "Never gonna give you up"),
+            "lirik Latin harus terender sebelum memastikan R/T tidak tampil: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|(t, _)| t == "R" || t == "T"),
+            "lirik Latin tidak boleh menampilkan quick toggle R/T: {:?}",
+            texts
+        );
+
+        // 2. Lirik Hangul Korea: R dan T wajib tampil, tidak bertabrakan, dan bisa diklik
+        app.lyrics = vec![
+            LrcLine::new(0.0, "안녕 세상"),
+            LrcLine::new(3.0, "사랑해요"),
+        ];
+        let _ = run_music(&mut app, Vec::new());
+        let out_ko = run_music(&mut app, Vec::new());
+        texts.clear();
+        for cs in &out_ko.shapes {
+            collect_text_shapes(&cs.shape, &mut texts);
+        }
+        let (_, r_rect) = texts
+            .iter()
+            .find(|(t, _)| t == "R")
+            .expect("chip R harus tampil untuk lirik Hangul");
+        let (_, t_rect) = texts
+            .iter()
+            .find(|(t, _)| t == "T")
+            .expect("chip T harus tampil untuk lirik Hangul");
+        assert!(content_rect.contains_rect(*r_rect));
+        assert!(content_rect.contains_rect(*t_rect));
+        assert!(
+            !r_rect.intersects(*t_rect) && r_rect.right() <= t_rect.left(),
+            "chip R {:?} dan T {:?} tidak boleh tumpang tindih",
+            r_rect,
+            t_rect
+        );
+
+        click_at(&mut app, r_rect.center());
+        assert!(app.settings.lyrics_romaji);
+        assert!(app.save_at.is_some());
+        assert!(
+            app.lyrics[0]
+                .romaji
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "klik chip R wajib langsung mengisi romaji deterministik untuk Hangul"
+        );
+
+        click_at(&mut app, t_rect.center());
+        assert!(app.settings.lyrics_translate);
+
+        // 3. Lirik Kana Jepang: R dan T tetap tampil
+        app.lyrics = vec![LrcLine::new(0.0, "さくら ひらひら")];
+        let out_ja = run_music(&mut app, Vec::new());
+        texts.clear();
+        for cs in &out_ja.shapes {
+            collect_text_shapes(&cs.shape, &mut texts);
+        }
+        assert!(texts.iter().any(|(t, _)| t == "R"));
+        assert!(texts.iter().any(|(t, _)| t == "T"));
+    }
+
+    #[test]
+    fn test_music_stacked_lyrics_romaji_dan_translate_muat_di_content_bottom() {
+        use crate::app::{LyricsStatus, Noktah};
+        use crate::presentation::layout;
+        use eframe::egui::{pos2, vec2, Rect};
+        use noktah_core::lrc::LrcLine;
+
+        let content_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, layout::CONTENT_BOTTOM));
+        for base in [13.5_f32, 20.0_f32] {
+            let ctx = egui::Context::default();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(content_rect),
+                    ..Default::default()
+                },
+                |ctx| {
+                    crate::presentation::fonts::install(ctx);
+                },
+            );
+            let hover = crate::infrastructure::platform::Hover::new(false);
+            let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+            app.media.active = true;
+            app.media.playing = true;
+            app.media.duration_ms = 60_000;
+            app.media.position_ms = 0;
+            app.settings.lyrics_enabled = true;
+            app.settings.lyric_font_size = base;
+            app.settings.lyrics_romaji = true;
+            app.settings.lyrics_translate = true;
+            app.lyrics_anim.target = 1.0;
+            app.lyrics_anim.pos = 1.0;
+            app.lyrics_status = LyricsStatus::Found;
+            app.lyrics = vec![LrcLine {
+                time: 0.0,
+                text: "さくら".into(),
+                romaji: Some("sakura".into()),
+                translation: Some("cherry blossom".into()),
+            }];
+
+            let mut output = egui::FullOutput::default();
+            for _ in 0..2 {
+                output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(content_rect),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::Area::new(egui::Id::new("music_stacked_lyrics_test"))
+                            .fixed_pos(content_rect.min)
+                            .show(ctx, |ui| {
+                                let mut page_ui = ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .max_rect(content_rect)
+                                        .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                                );
+                                page_ui.set_clip_rect(content_rect);
+                                app.draw_page_music(&mut page_ui, content_rect);
+                                assert!(
+                                    page_ui.min_rect().bottom() <= content_rect.bottom() + 0.5,
+                                    "base={base}: halaman Musik bertumpuk melebihi CONTENT_BOTTOM"
+                                );
+                            });
+                    },
+                );
+            }
+
+            let mut texts = Vec::new();
+            for cs in &output.shapes {
+                collect_text_shapes(&cs.shape, &mut texts);
+                if !matches!(cs.shape, egui::epaint::Shape::Noop) {
+                    assert!(
+                        cs.clip_rect.bottom() <= content_rect.bottom() + 0.5,
+                        "base={base}: clip {:?} melewati CONTENT_BOTTOM",
+                        cs.clip_rect
+                    );
+                }
+            }
+            let (_, orig_r) = texts
+                .iter()
+                .find(|(t, _)| t == "さくら")
+                .unwrap_or_else(|| panic!("baris asli wajib dirender; texts={texts:?}"));
+            let (_, rom_r) = texts
+                .iter()
+                .find(|(t, _)| t == "sakura")
+                .unwrap_or_else(|| panic!("sub-baris romaji wajib dirender; texts={texts:?}"));
+            let (_, tr_r) = texts
+                .iter()
+                .find(|(t, _)| t == "cherry blossom")
+                .unwrap_or_else(|| panic!("sub-baris terjemahan wajib dirender; texts={texts:?}"));
+            assert!(
+                orig_r.bottom() <= rom_r.top() + 0.5 && rom_r.bottom() <= tr_r.top() + 0.5,
+                "base={base}: urutan vertikal harus Asli -> Romaji -> Terjemahan ({orig_r:?}, {rom_r:?}, {tr_r:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_mini_pill_priority_translate_romaji_asli() {
+        use crate::presentation::{layout, mascot::MascotState, mini, theme::Theme};
+        use eframe::egui::{pos2, vec2, Rect};
+        use noktah_core::lrc::{display_for_mini, LrcLine};
+        use noktah_core::model::{AgentState, MediaState};
+        use noktah_core::Settings;
+
+        let line = LrcLine {
+            time: 0.0,
+            text: "사랑해요".into(),
+            romaji: Some("saranghaeyo".into()),
+            translation: Some("Cinta sejati".into()),
+        };
+
+        let cases = [
+            (true, true, "Cinta sejati", &["saranghaeyo", "사랑해요"][..]),
+            (true, false, "saranghaeyo", &["Cinta sejati", "사랑해요"][..]),
+            (false, false, "사랑해요", &["saranghaeyo", "Cinta sejati"][..]),
+        ];
+
+        for (want_r, want_t, expected, forbidden) in cases {
+            let mut settings = Settings::default();
+            settings.lyrics_romaji = want_r;
+            settings.lyrics_translate = want_t;
+            settings.sanitize();
+
+            let pill_w = settings.mini_width(true, true);
+            let pill_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(pill_w, layout::PILL_H));
+            let theme = Theme::from_settings(&settings);
+            let mut media = MediaState::default();
+            media.active = true;
+            media.playing = true;
+            media.title = "Judul".into();
+            media.artist = "Artis".into();
+            let agent = AgentState::default();
+            let mascot = MascotState::new();
+            let selected = display_for_mini(&line, want_r, want_t);
+            assert_eq!(selected, expected);
+
+            let ctx = egui::Context::default();
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(pill_rect),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let painter = ctx
+                        .layer_painter(egui::LayerId::background())
+                        .with_clip_rect(pill_rect);
+                    let mini_ctx = mini::MiniCtx {
+                        theme: &theme,
+                        settings: &settings,
+                        media: &media,
+                        show_media: true,
+                        lyric: Some(selected),
+                        prev_lyric: None,
+                        lyric_trans: 0.0,
+                        lyric_t: 0.25,
+                        has_lyrics: true,
+                        cpu: 25.0,
+                        ram: 50.0,
+                        art: None,
+                        clock: "09:45".into(),
+                        weather: None,
+                        t: 1.0,
+                        levels: [0.3; 4],
+                        alpha: 1.0,
+                        is_charging: false,
+                        battery_pct: 90,
+                        album_color: theme.accent,
+                        reduce_motion: false,
+                        agent: &agent,
+                        mascot: &mascot,
+                        banner: None,
+                        pending_approval_count: 0,
+                        focus_dnd_rem: None,
+                        custom_tile: None,
+                    };
+                    mini::draw(&painter, pill_rect, &mini_ctx);
+                },
+            );
+
+            let mut texts = Vec::new();
+            for cs in &output.shapes {
+                collect_text_shapes(&cs.shape, &mut texts);
+                if !matches!(cs.shape, egui::epaint::Shape::Noop) {
+                    assert!(
+                        cs.clip_rect.top() >= pill_rect.top() - 0.5
+                            && cs.clip_rect.bottom() <= pill_rect.bottom() + 0.5,
+                        "clip mini keluar dari PILL_H: {:?}",
+                        cs.clip_rect
+                    );
+                }
+            }
+            assert!(
+                texts.iter().any(|(t, _)| t == expected),
+                "mini pill harus merender '{expected}', ditemukan: {texts:?}"
+            );
+            for hidden in forbidden {
+                assert!(
+                    !texts.iter().any(|(t, _)| t == hidden),
+                    "mini pill 1-baris tidak boleh merender '{hidden}' saat prioritas='{expected}'"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_poll_media_mengabaikan_lyrics_result_request_id_usang() {
+        use crate::app::{LyricsStatus, Noktah};
+        use crate::infrastructure::lyrics_client::{LyricsHandle, LyricsResult};
+        use noktah_core::lrc::LrcLine;
+
+        let ctx = egui::Context::default();
+        let hover = crate::infrastructure::platform::Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+
+        let (tx_res, rx_res) = std::sync::mpsc::channel();
+        let (tx_req, rx_req) = std::sync::mpsc::channel();
+        app.lyrics_client = LyricsHandle {
+            rx: rx_res,
+            tx: tx_req,
+        };
+        app.media.active = true;
+        app.media.title = "Track".into();
+        app.media.artist = "Artist".into();
+        app.lyrics_for = "Track|Artist".into();
+        app.lyrics_status = LyricsStatus::Found;
+        app.settings.lyrics_enabled = true;
+        app.settings.lyrics_translate = true;
+        app.lyrics = vec![LrcLine::new(0.0, "안녕")];
+
+        let req_old = app.build_lyrics_request("Track|Artist".into());
+        let stale_gen = req_old.request_id;
+        // User mengganti bahasa target -> generasi naik, terjemahan lama dibersihkan
+        app.settings.lyrics_translate_lang = noktah_core::LyricTranslateTarget::En;
+        app.clear_lyrics_translations_and_refresh();
+        let current_gen = app.lyrics_req_gen;
+        assert!(current_gen > stale_gen);
+
+        let newer_req = rx_req.try_recv().expect("request baru harus terkirim ke worker");
+        assert_eq!(newer_req.request_id, current_gen);
+
+        // Kirim hasil generasi lama lebih dulu -> wajib diabaikan
+        let mut stale_line = LrcLine::new(0.0, "안녕");
+        stale_line.translation = Some("Terjemahan lama".into());
+        tx_res
+            .send(LyricsResult {
+                track_id: "Track|Artist".into(),
+                request_id: stale_gen,
+                lines: vec![stale_line],
+                synced: true,
+                provider: "NetEase".into(),
+            })
+            .unwrap();
+
+        // Jangan biarkan poll_media() reset status karena SMTC idle di unit test:
+        // set `media.active = false` tidak ada di worker saat recv None, tetapi poll_media
+        // memanggil `music.rx.try_recv()` yang kosong -> aman memanggil poll_media langsung.
+        app.poll_media(&ctx);
+        assert_eq!(
+            app.lyrics[0].translation, None,
+            "hasil request_id lama tidak boleh menimpa lirik generasi terbaru"
+        );
+
+        // Kirim hasil generasi aktif -> wajib diterima
+        let mut fresh_line = LrcLine::new(0.0, "안녕");
+        fresh_line.translation = Some("Hello".into());
+        tx_res
+            .send(LyricsResult {
+                track_id: "Track|Artist".into(),
+                request_id: current_gen,
+                lines: vec![fresh_line],
+                synced: true,
+                provider: "NetEase".into(),
+            })
+            .unwrap();
+        app.poll_media(&ctx);
+        assert_eq!(app.lyrics[0].translation.as_deref(), Some("Hello"));
     }
 }

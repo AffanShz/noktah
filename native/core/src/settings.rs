@@ -244,6 +244,43 @@ fn default_lyric_font_size() -> f32 {
     Settings::DEFAULT_LYRIC_FONT_SIZE
 }
 
+/// Pilihan bahasa target untuk terjemahan lirik.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LyricTranslateTarget {
+    #[default]
+    App,
+    Id,
+    En,
+}
+
+impl LyricTranslateTarget {
+    pub const ALL: [LyricTranslateTarget; 3] = [
+        LyricTranslateTarget::App,
+        LyricTranslateTarget::Id,
+        LyricTranslateTarget::En,
+    ];
+
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (LyricTranslateTarget::App, Lang::Id) => "Ikuti aplikasi",
+            (LyricTranslateTarget::App, Lang::En) => "Follow app language",
+            (LyricTranslateTarget::Id, Lang::Id) => "Indonesia",
+            (LyricTranslateTarget::Id, Lang::En) => "Indonesian",
+            (LyricTranslateTarget::En, Lang::Id) => "Inggris",
+            (LyricTranslateTarget::En, Lang::En) => "English",
+        }
+    }
+
+    pub fn resolve(self, ui_lang: Lang) -> Lang {
+        match self {
+            LyricTranslateTarget::App => ui_lang,
+            LyricTranslateTarget::Id => Lang::Id,
+            LyricTranslateTarget::En => Lang::En,
+        }
+    }
+}
+
 /// Pilihan halaman bawaan saat panel notch dibuka.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -461,6 +498,15 @@ pub struct Settings {
     /// Ukuran font dasar lirik pada halaman Musik expand (`11.0 ..= 20.0 px`).
     #[serde(default = "default_lyric_font_size")]
     pub lyric_font_size: f32,
+    /// Tampilkan transliterasi Romaji untuk lirik Korea (Hangul) / Jepang (Kana).
+    #[serde(default)]
+    pub lyrics_romaji: bool,
+    /// Tampilkan terjemahan lirik lagu.
+    #[serde(default)]
+    pub lyrics_translate: bool,
+    /// Target bahasa terjemahan lirik (`app` mengikuti bahasa aplikasi).
+    #[serde(default)]
+    pub lyrics_translate_lang: LyricTranslateTarget,
 }
 
 impl Default for Settings {
@@ -528,6 +574,9 @@ impl Default for Settings {
             glass_saturation: 1.35,
             mini_font_scale: Self::DEFAULT_MINI_FONT_SCALE,
             lyric_font_size: Self::DEFAULT_LYRIC_FONT_SIZE,
+            lyrics_romaji: false,
+            lyrics_translate: false,
+            lyrics_translate_lang: LyricTranslateTarget::App,
         }
     }
 }
@@ -1076,6 +1125,23 @@ mod tests {
         s.sanitize();
         assert_eq!(s.mini_font_scale, Settings::MINI_FONT_SCALE_MAX);
         assert_eq!(s.lyric_font_size, Settings::LYRIC_FONT_SIZE_MAX);
+    }
+
+    #[test]
+    fn lyrics_romaji_translate_defaults_and_target_resolution() {
+        let s = Settings::default();
+        assert!(!s.lyrics_romaji);
+        assert!(!s.lyrics_translate);
+        assert_eq!(s.lyrics_translate_lang, LyricTranslateTarget::App);
+        assert_eq!(s.lyrics_translate_lang.resolve(Lang::Id), Lang::Id);
+        assert_eq!(s.lyrics_translate_lang.resolve(Lang::En), Lang::En);
+        assert_eq!(LyricTranslateTarget::Id.resolve(Lang::En), Lang::Id);
+        assert_eq!(LyricTranslateTarget::En.resolve(Lang::Id), Lang::En);
+
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.lyrics_romaji);
+        assert!(!legacy.lyrics_translate);
+        assert_eq!(legacy.lyrics_translate_lang, LyricTranslateTarget::App);
     }
 }
 
