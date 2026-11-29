@@ -625,6 +625,47 @@ impl Noktah {
                     }
                 },
             );
+            widgets::card_divider(ui);
+            let cur_lyric_px = self.settings.clamped_lyric_font_size();
+            let lyric_desc = format!(
+                "{:.1} px — {}",
+                cur_lyric_px,
+                i18n::t(lang, "settings.lyric_font_size_desc")
+            );
+            widgets::row_desc(
+                ui,
+                i18n::t(lang, "settings.lyric_font_size"),
+                &lyric_desc,
+                &theme,
+                |ui| {
+                    if widgets::chip_button(
+                        ui,
+                        i18n::t(lang, "settings.font_reset"),
+                        false,
+                        &theme,
+                    ) {
+                        self.settings.lyric_font_size =
+                            noktah_core::Settings::DEFAULT_LYRIC_FONT_SIZE;
+                        self.touch_settings();
+                    }
+                    ui.spacing_mut().slider_width = 110.0;
+                    if ui
+                        .add(
+                            egui::Slider::new(
+                                &mut self.settings.lyric_font_size,
+                                noktah_core::Settings::LYRIC_FONT_SIZE_MIN
+                                    ..=noktah_core::Settings::LYRIC_FONT_SIZE_MAX,
+                            )
+                            .step_by(0.5)
+                            .show_value(false)
+                            .trailing_fill(true),
+                        )
+                        .changed()
+                    {
+                        self.touch_settings();
+                    }
+                },
+            );
         });
 
         // Konten baris compact diatur sekali di sini lewat `draw_mini_row_settings`.
@@ -668,6 +709,41 @@ impl Noktah {
             theme,
             |ui| {
                 if widgets::toggle(ui, &mut self.settings.mini_idle_on_pause, theme) {
+                    self.touch_settings();
+                }
+            },
+        );
+        let cur_mini_scale = self.settings.clamped_mini_font_scale();
+        let mini_scale_desc = format!(
+            "{:.0}% — {}",
+            cur_mini_scale * 100.0,
+            i18n::t(lang, "settings.mini_font_scale_desc")
+        );
+        widgets::row_desc(
+            ui,
+            i18n::t(lang, "settings.mini_font_scale"),
+            &mini_scale_desc,
+            theme,
+            |ui| {
+                if widgets::chip_button(ui, i18n::t(lang, "settings.font_reset"), false, theme) {
+                    self.settings.mini_font_scale =
+                        noktah_core::Settings::DEFAULT_MINI_FONT_SCALE;
+                    self.touch_settings();
+                }
+                ui.spacing_mut().slider_width = 110.0;
+                if ui
+                    .add(
+                        egui::Slider::new(
+                            &mut self.settings.mini_font_scale,
+                            noktah_core::Settings::MINI_FONT_SCALE_MIN
+                                ..=noktah_core::Settings::MINI_FONT_SCALE_MAX,
+                        )
+                        .step_by(0.05)
+                        .show_value(false)
+                        .trailing_fill(true),
+                    )
+                    .changed()
+                {
                     self.touch_settings();
                 }
             },

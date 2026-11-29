@@ -2939,4 +2939,383 @@ mod tests {
             "ShutdownReady dengan attempt_id usang tidak boleh menutup attempt aktif"
         );
     }
+
+    #[test]
+    fn test_mini_font_scale_ekstrem_aman_di_dalam_pill_h() {
+        use crate::presentation::layout;
+        use crate::presentation::mascot::MascotState;
+        use crate::presentation::mini::{self, MiniCtx};
+        use crate::presentation::theme::Theme;
+        use eframe::egui::{pos2, vec2, Rect};
+        use noktah_core::model::{AgentState, MediaState};
+        use noktah_core::Settings;
+
+        fn collect_min_font_size(shape: &egui::epaint::Shape, out: &mut Vec<f32>) {
+            match shape {
+                egui::epaint::Shape::Text(ts) => {
+                    for row in &ts.galley.rows {
+                        for g in &row.glyphs {
+                            out.push(g.size().y);
+                        }
+                    }
+                }
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        collect_min_font_size(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut avg_glyph_h = Vec::new();
+        for scale in [0.80_f32, 1.0, 1.25] {
+            for show_media in [true, false] {
+                let mut settings = Settings::default();
+                settings.mini_font_scale = scale;
+                settings.mini_art = true;
+                settings.mini_title = true;
+                settings.mini_lyrics = true;
+                settings.mini_controls = true;
+                settings.mini_wave = true;
+                settings.mini_clock = true;
+                settings.mini_cpu = true;
+                settings.mini_ram = true;
+                settings.sanitize();
+
+                let pill_w = settings.mini_width(show_media, show_media);
+                let pill_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(pill_w, layout::PILL_H));
+                let theme = Theme::from_settings(&settings);
+                let mut media = MediaState::default();
+                media.active = show_media;
+                media.playing = show_media;
+                media.title = "Judul Lagu Panjang".into();
+                media.artist = "Artis".into();
+                let agent = AgentState::default();
+                let mascot = MascotState::new();
+
+                let ctx = egui::Context::default();
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(pill_rect),
+                    ..Default::default()
+                };
+                let output = ctx.run(raw_input, |ctx| {
+                    let painter = ctx
+                        .layer_painter(egui::LayerId::background())
+                        .with_clip_rect(pill_rect);
+                    let mini_ctx = MiniCtx {
+                        theme: &theme,
+                        settings: &settings,
+                        media: &media,
+                        show_media,
+                        lyric: Some("Baris lirik tengah pill saat minimize"),
+                        prev_lyric: Some("Baris sebelumnya"),
+                        lyric_trans: 0.5,
+                        lyric_t: 0.25,
+                        has_lyrics: show_media,
+                        cpu: 42.0,
+                        ram: 68.0,
+                        art: None,
+                        clock: "09:45".into(),
+                        weather: None,
+                        t: 1.0,
+                        levels: [0.3; 4],
+                        alpha: 1.0,
+                        is_charging: false,
+                        battery_pct: 90,
+                        album_color: theme.accent,
+                        reduce_motion: false,
+                        agent: &agent,
+                        mascot: &mascot,
+                        banner: None,
+                        pending_approval_count: 0,
+                        focus_dnd_rem: None,
+                        custom_tile: None,
+                    };
+                    mini::draw(&painter, pill_rect, &mini_ctx);
+                });
+
+                let mut texts = Vec::new();
+                let mut glyph_heights = Vec::new();
+                for cs in &output.shapes {
+                    collect_text_shapes(&cs.shape, &mut texts);
+                    collect_min_font_size(&cs.shape, &mut glyph_heights);
+                    if !matches!(cs.shape, egui::epaint::Shape::Noop) {
+                        assert!(
+                            cs.clip_rect.top() >= pill_rect.top() - 0.5
+                                && cs.clip_rect.bottom() <= pill_rect.bottom() + 0.5,
+                            "scale={scale} show_media={show_media}: clip {:?} keluar dari PILL_H {:?}",
+                            cs.clip_rect,
+                            pill_rect
+                        );
+                    }
+                }
+                assert!(
+                    !texts.is_empty(),
+                    "mode mini scale={scale} show_media={show_media} wajib merender teks"
+                );
+                for (txt, rect) in &texts {
+                    assert!(
+                        rect.top() >= pill_rect.top() - 6.0
+                            && rect.bottom() <= pill_rect.bottom() + 6.0,
+                        "teks '{txt}' terlalu besar ({rect:?}) untuk pill_rect={pill_rect:?}"
+                    );
+                }
+                if show_media {
+                    let sum: f32 = glyph_heights.iter().sum();
+                    avg_glyph_h.push(sum / glyph_heights.len().max(1) as f32);
+                }
+            }
+        }
+        assert!(
+            avg_glyph_h[0] < avg_glyph_h[1] && avg_glyph_h[1] < avg_glyph_h[2],
+            "tinggi huruf rata-rata mini harus naik monoton terhadap skala: {avg_glyph_h:?}"
+        );
+    }
+
+    #[test]
+    fn test_lyric_font_size_ekstrem_invarian_dan_muat_di_content_bottom() {
+        use crate::app::{Noktah, NotchPage};
+        use crate::presentation::pages::music::{
+            lyric_row_centers_for_size, lyric_size_big_for, lyric_size_with,
+        };
+        use crate::presentation::{layout, style};
+        use eframe::egui::{pos2, vec2, Rect};
+        use noktah_core::lrc::LrcLine;
+
+        let panel_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(layout::OPEN_W, layout::OPEN_H));
+        let content_rect = Rect::from_min_max(
+            pos2(panel_rect.left() + 18.0, panel_rect.top() + style::S2),
+            pos2(
+                panel_rect.right() - 18.0,
+                panel_rect.top() + layout::CONTENT_BOTTOM,
+            ),
+        );
+        let col_right_w = content_rect.width() - 192.0 - style::S3;
+        let sample_lines = vec![
+            LrcLine {
+                time: 0.0,
+                text: "Baris pertama yang cukup panjang untuk wrap rapi".into(),
+            },
+            LrcLine {
+                time: 3.0,
+                text: "Baris kedua aktif atau tidak".into(),
+            },
+            LrcLine {
+                time: 6.0,
+                text: "Baris ketiga tetap muat dalam batas".into(),
+            },
+        ];
+        let texts: Vec<String> = sample_lines.iter().map(|l| l.text.clone()).collect();
+
+        let mut last_total = 0.0_f32;
+        for base in [11.0_f32, 13.5, 20.0] {
+            assert_eq!(lyric_size_big_for(base), base + 2.5);
+            assert_eq!(lyric_size_with(base, 0.0), base + 2.5);
+            assert_eq!(lyric_size_with(base, 1.0), base);
+
+            let ctx = egui::Context::default();
+            let hover = crate::infrastructure::platform::Hover::new(false);
+            let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+            app.current_page = NotchPage::Music;
+            app.settings.lyrics_enabled = true;
+            app.settings.lyric_font_size = base;
+            app.media.active = true;
+            app.media.playing = true;
+            app.media.title = "Track".into();
+            app.media.artist = "Artist".into();
+            app.media.duration_ms = 60_000;
+            app.media.position_ms = 3_100;
+            app.lyrics = sample_lines.clone();
+            app.lyrics_synced = true;
+            app.open.pos = 1.0;
+            app.open.target = 1.0;
+            app.open_h.pos = 1.0;
+            app.open_h.target = 1.0;
+            app.lyrics_anim.pos = 1.0;
+            app.lyrics_anim.target = 1.0;
+
+            let raw_input = egui::RawInput {
+                screen_rect: Some(panel_rect),
+                ..Default::default()
+            };
+            let output = ctx.run(raw_input, |ctx| {
+                egui::Area::new(egui::Id::new("music_font_test"))
+                    .fixed_pos(content_rect.min)
+                    .show(ctx, |ui| {
+                        let mut page_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(content_rect)
+                                .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                        );
+                        page_ui.set_clip_rect(content_rect);
+                        app.draw_page_music(&mut page_ui, content_rect);
+                        assert!(
+                            page_ui.min_rect().bottom() <= content_rect.bottom() + 0.5,
+                            "base={base}: halaman Musik melampaui CONTENT_BOTTOM"
+                        );
+                    });
+            });
+
+            let centers = lyric_row_centers_for_size(&ctx, &texts, col_right_w, base);
+            assert_eq!(centers.len(), 3);
+            assert!(
+                *centers.last().unwrap() > last_total,
+                "base={base}: pusat baris lirik harus ikut menskalakan ukuran dasar"
+            );
+            last_total = *centers.last().unwrap();
+
+            for cs in &output.shapes {
+                if !matches!(cs.shape, egui::epaint::Shape::Noop) {
+                    assert!(
+                        cs.clip_rect.bottom() <= content_rect.bottom() + 0.5,
+                        "base={base}: clip {:?} melewati CONTENT_BOTTOM {:?}",
+                        cs.clip_rect,
+                        content_rect
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_settings_music_tab_font_sliders_dan_reset_muat_di_viewport_minimum() {
+        use crate::app::{Noktah, SettingsTab};
+        use eframe::egui::{pos2, vec2, Event, MouseWheelUnit, PointerButton, Pos2, Rect};
+        use noktah_core::{i18n, Lang};
+
+        let min_win = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 460.0));
+
+        for lang in [Lang::Id, Lang::En] {
+            let ctx = egui::Context::default();
+            let hover = crate::infrastructure::platform::Hover::new(false);
+            let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+            app.settings_tab = SettingsTab::Music;
+            app.lang = lang;
+            app.settings.language = lang;
+            app.settings.mini_font_scale = 1.25;
+            app.settings.lyric_font_size = 20.0;
+            app.save_at = None;
+
+            let raw = |events: Vec<Event>| egui::RawInput {
+                screen_rect: Some(min_win),
+                events,
+                ..Default::default()
+            };
+
+            let click_at = |app: &mut Noktah, pos: Pos2| {
+                let _ = ctx.run(
+                    raw(vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed: true,
+                            modifiers: Default::default(),
+                        },
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed: false,
+                            modifiers: Default::default(),
+                        },
+                    ]),
+                    |ctx| {
+                        let _ = app.draw_settings_window(ctx);
+                    },
+                );
+            };
+
+            // 1. Bagian atas tab Musik di viewport minimum 640x460: `lyric_font_size` + tombol Reset
+            let mut output = egui::FullOutput::default();
+            for _ in 0..2 {
+                output = ctx.run(raw(Vec::new()), |ctx| {
+                    assert!(!app.draw_settings_window(ctx));
+                });
+            }
+            let mut texts = Vec::new();
+            for cs in &output.shapes {
+                collect_text_shapes(&cs.shape, &mut texts);
+            }
+
+            let lyric_label = i18n::t(lang, "settings.lyric_font_size");
+            let mini_label = i18n::t(lang, "settings.mini_font_scale");
+            let reset_label = i18n::t(lang, "settings.font_reset");
+
+            let (_, lyric_rect) = texts
+                .iter()
+                .find(|(t, _)| t == lyric_label)
+                .unwrap_or_else(|| panic!("lang={lang:?}: label {lyric_label} tidak ditemukan"));
+            let (_, lyric_reset_rect) = texts
+                .iter()
+                .filter(|(t, _)| t == reset_label)
+                .min_by(|(_, a), (_, b)| a.top().total_cmp(&b.top()))
+                .unwrap_or_else(|| panic!("lang={lang:?}: tombol reset lirik tidak ditemukan"));
+            assert!(min_win.contains_rect(*lyric_rect));
+            assert!(min_win.contains_rect(*lyric_reset_rect));
+            assert!(
+                !lyric_rect.intersects(*lyric_reset_rect)
+                    && lyric_rect.right() <= lyric_reset_rect.left(),
+                "lang={lang:?}: label lirik menimpa tombol reset"
+            );
+
+            click_at(&mut app, lyric_reset_rect.center());
+            assert_eq!(
+                app.settings.lyric_font_size,
+                noktah_core::Settings::DEFAULT_LYRIC_FONT_SIZE
+            );
+            assert!(app.save_at.is_some());
+            app.save_at = None;
+
+            // 2. Gulir panel kanan ke bawah di viewport 640x460 untuk memeriksa `mini_font_scale` + Reset
+            let scroll_pos = pos2(420.0, 260.0);
+            for _ in 0..2 {
+                let _ = ctx.run(
+                    raw(vec![
+                        Event::PointerMoved(scroll_pos),
+                        Event::MouseWheel {
+                            unit: MouseWheelUnit::Point,
+                            delta: vec2(0.0, -240.0),
+                            modifiers: Default::default(),
+                        },
+                    ]),
+                    |ctx| {
+                        assert!(!app.draw_settings_window(ctx));
+                    },
+                );
+            }
+            // Stabilkan satu frame tanpa event roda supaya layout kontrol kanan ter-cache rapi
+            output = ctx.run(raw(Vec::new()), |ctx| {
+                assert!(!app.draw_settings_window(ctx));
+            });
+
+            texts.clear();
+            for cs in &output.shapes {
+                collect_text_shapes(&cs.shape, &mut texts);
+            }
+            let (_, mini_rect) = texts
+                .iter()
+                .find(|(t, _)| t == mini_label)
+                .unwrap_or_else(|| panic!("lang={lang:?}: label {mini_label} tidak ditemukan setelah scroll"));
+            let (_, mini_reset_rect) = texts
+                .iter()
+                .filter(|(t, _)| t == reset_label)
+                .max_by(|(_, a), (_, b)| a.top().total_cmp(&b.top()))
+                .unwrap_or_else(|| panic!("lang={lang:?}: tombol reset mini tidak ditemukan setelah scroll"));
+            assert!(min_win.contains_rect(*mini_rect));
+            assert!(min_win.contains_rect(*mini_reset_rect));
+            assert!(
+                !mini_rect.intersects(*mini_reset_rect)
+                    && mini_rect.right() <= mini_reset_rect.left(),
+                "lang={lang:?}: label mini scale menimpa tombol reset"
+            );
+
+            click_at(&mut app, mini_reset_rect.center());
+            assert_eq!(
+                app.settings.mini_font_scale,
+                noktah_core::Settings::DEFAULT_MINI_FONT_SCALE
+            );
+            assert!(app.save_at.is_some());
+        }
+    }
 }
