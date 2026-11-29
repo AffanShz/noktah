@@ -419,11 +419,51 @@ fn ps_quote(path: &Path) -> String {
     path.to_string_lossy().replace('\'', "''")
 }
 
-/// Menjalankan skrip pengganti biner setelah proses saat ini keluar lalu membuka versi baru.
-pub fn apply_staged_and_restart(
+/// Status hasil pelepasan restart pembaruan terhadap gerbang atomik timeout UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StagedRestartOutcome {
+    Started,
+    Cancelled,
+}
+
+fn spawn_apply_script(script_path: &Path) -> Result<(), UpdateError> {
+    let mut cmd = std::process::Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-WindowStyle",
+        "Hidden",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+    ])
+    .arg(script_path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.spawn()
+        .map_err(|e| UpdateError::InstallError(e.to_string()))?;
+    Ok(())
+}
+
+pub(crate) fn apply_staged_with_hooks<B, F, S>(
     staged_exe: &Path,
     staged_hook: Option<&Path>,
-) -> Result<(), UpdateError> {
+    updates_dir: &Path,
+    gate: &crate::infrastructure::bg_io::ShutdownGate,
+    before_commit: B,
+    flush_log: F,
+    spawn_ps: S,
+) -> Result<StagedRestartOutcome, UpdateError>
+where
+    B: FnOnce(),
+    F: FnOnce() -> bool,
+    S: FnOnce(&Path) -> Result<(), UpdateError>,
+{
+    if gate.is_cancelled() {
+        return Ok(StagedRestartOutcome::Cancelled);
+    }
     if !staged_exe.is_file() {
         return Err(UpdateError::AssetMissing("noktah-native.exe".into()));
     }
@@ -460,32 +500,58 @@ pub fn apply_staged_and_restart(
         dst = ps_quote(&current_exe),
     );
 
-    let updates_dir = crate::infrastructure::store::data_dir().join("updates");
-    let _ = std::fs::create_dir_all(&updates_dir);
+    std::fs::create_dir_all(updates_dir).map_err(|e| UpdateError::InstallError(e.to_string()))?;
     let script_path = updates_dir.join("apply-update.ps1");
     std::fs::write(&script_path, script_content)
         .map_err(|e| UpdateError::InstallError(e.to_string()))?;
 
-    let mut cmd = std::process::Command::new("powershell.exe");
-    cmd.args([
-        "-NoProfile",
-        "-WindowStyle",
-        "Hidden",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-    ])
-    .arg(&script_path);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    cmd.spawn()
-        .map_err(|e| UpdateError::InstallError(e.to_string()))?;
-
     crate::infrastructure::logger::info("updater", "Applying staged update and restarting");
-    std::process::exit(0);
+    if !flush_log() {
+        let _ = std::fs::remove_file(&script_path);
+        return Err(UpdateError::InstallError(
+            "Timed out flushing diagnostic log before restart".into(),
+        ));
+    }
+
+    before_commit();
+
+    if !gate.try_commit() {
+        let _ = std::fs::remove_file(&script_path);
+        return Ok(StagedRestartOutcome::Cancelled);
+    }
+
+    spawn_ps(&script_path)?;
+    Ok(StagedRestartOutcome::Started)
+}
+
+/// Menjalankan skrip pengganti biner dengan penguncian eksklusif terhadap timeout UI
+/// dan memastikan entri log terakhir sudah ter-flush sebelum PowerShell diluncurkan.
+pub fn apply_staged_and_restart_with_gate(
+    staged_exe: &Path,
+    staged_hook: Option<&Path>,
+    gate: &crate::infrastructure::bg_io::ShutdownGate,
+) -> Result<StagedRestartOutcome, UpdateError> {
+    let updates_dir = crate::infrastructure::store::data_dir().join("updates");
+    apply_staged_with_hooks(
+        staged_exe,
+        staged_hook,
+        &updates_dir,
+        gate,
+        || {},
+        || crate::infrastructure::logger::flush_pending(Duration::from_millis(1500)),
+        spawn_apply_script,
+    )
+}
+
+/// Menjalankan skrip pengganti biner setelah seluruh persiapan selesai.
+#[allow(dead_code)]
+pub fn apply_staged_and_restart(
+    staged_exe: &Path,
+    staged_hook: Option<&Path>,
+) -> Result<(), UpdateError> {
+    let gate = crate::infrastructure::bg_io::ShutdownGate::new();
+    let _ = apply_staged_and_restart_with_gate(staged_exe, staged_hook, &gate)?;
+    Ok(())
 }
 
 /// Bandingkan semver sederhana x.y.z
@@ -680,5 +746,107 @@ SHA256   : b5ac75adc9a167eb3df20ff574d514a28da97109e0c6c39fb017f74cf2c656b3
             })
         );
         assert!(!stage5.exists(), "stage_dir must be removed on hook checksum mismatch");
+    }
+
+    #[test]
+    fn test_staged_restart_gate_membatalkan_timeout_tengah_staging_dan_log_flush_timeout() {
+        use crate::infrastructure::bg_io::ShutdownGate;
+        use std::cell::Cell;
+        use std::sync::{Arc, Barrier};
+
+        let (stage_dir, ext_dir) = temp_stage_dir("gate_mid_stage");
+        let staged_exe = ext_dir.join("noktah-native.exe");
+        std::fs::write(&staged_exe, b"exe").unwrap();
+        let updates_dir = stage_dir.join("updates");
+
+        // 1. Worker melewati validasi & flush log lalu tertahan sebelum try_commit; UI membatalkan lebih dulu
+        let gate1 = Arc::new(ShutdownGate::new());
+        let gate1_ui = Arc::clone(&gate1);
+        let b1_enter = Arc::new(Barrier::new(2));
+        let b1_release = Arc::new(Barrier::new(2));
+        let b1_enter_ui = Arc::clone(&b1_enter);
+        let b1_release_ui = Arc::clone(&b1_release);
+        let ui_handle = std::thread::spawn(move || {
+            b1_enter_ui.wait();
+            assert!(
+                gate1_ui.try_cancel(),
+                "timeout sebelum commit wajib berhasil membatalkan"
+            );
+            b1_release_ui.wait();
+        });
+
+        let spawned1 = Cell::new(false);
+        let res1 = apply_staged_with_hooks(
+            &staged_exe,
+            None,
+            &updates_dir,
+            &gate1,
+            || {
+                b1_enter.wait();
+                b1_release.wait();
+            },
+            || true,
+            |_| {
+                spawned1.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+        ui_handle.join().unwrap();
+        assert_eq!(res1, StagedRestartOutcome::Cancelled);
+        assert!(
+            !spawned1.get(),
+            "PowerShell updater tidak boleh diluncurkan sesudah timeout UI membatalkan gate"
+        );
+        assert!(
+            !updates_dir.join("apply-update.ps1").exists(),
+            "skrip sementara harus dibersihkan ketika dibatalkan"
+        );
+
+        // 2. Worker commit lebih dulu sebelum UI timeout -> try_cancel ditolak dan spawn berjalan sekali
+        let gate2 = Arc::new(ShutdownGate::new());
+        let spawned2 = Cell::new(0usize);
+        let res2 = apply_staged_with_hooks(
+            &staged_exe,
+            None,
+            &updates_dir,
+            &gate2,
+            || {},
+            || true,
+            |_| {
+                spawned2.set(spawned2.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(res2, StagedRestartOutcome::Started);
+        assert_eq!(spawned2.get(), 1);
+        assert!(
+            !gate2.try_cancel(),
+            "gate yang sudah commit tidak boleh bisa dibatalkan oleh timeout UI"
+        );
+
+        // 3. Flush log gagal/timeout -> mengembalikan Error dan tidak meluncurkan updater
+        let gate3 = Arc::new(ShutdownGate::new());
+        let spawned3 = Cell::new(false);
+        let res3 = apply_staged_with_hooks(
+            &staged_exe,
+            None,
+            &updates_dir,
+            &gate3,
+            || {},
+            || false,
+            |_| {
+                spawned3.set(true);
+                Ok(())
+            },
+        );
+        assert!(matches!(res3, Err(UpdateError::InstallError(_))));
+        assert!(
+            !spawned3.get(),
+            "updater tidak boleh jalan bila flush log terakhir timeout"
+        );
+
+        let _ = std::fs::remove_dir_all(&stage_dir);
     }
 }

@@ -20,20 +20,27 @@ use std::time::Duration;
 /// Energi empat pita, masing-masing 0.0–1.0.
 pub type Bands = [f32; 4];
 
-/// Pegangan ke thread visualizer.
+/// Pegangan ke thread visualizer dan pemantau perangkat audio.
 pub struct AudioHandle {
     pub rx: Receiver<Bands>,
     /// true = UI sedang menampilkan equalizer. Thread tidur panjang saat false.
     pub active: Arc<AtomicBool>,
+    /// Perubahan ID perangkat output default dari thread COM MTA latar belakang.
+    pub device_rx: Receiver<String>,
+    /// true = HUD pergantian perangkat audio aktif.
+    pub device_hud_enabled: Arc<AtomicBool>,
 }
 
 impl AudioHandle {
     #[cfg(test)]
     pub fn dummy() -> Self {
         let (_, rx) = channel();
+        let (_, device_rx) = channel();
         Self {
             rx,
             active: Arc::new(AtomicBool::new(false)),
+            device_rx,
+            device_hud_enabled: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -41,12 +48,21 @@ impl AudioHandle {
     pub fn set_active(&self, on: bool) {
         self.active.store(on, Ordering::Relaxed);
     }
+
+    /// Sinkronkan status saklar HUD perangkat audio tanpa menyentuh COM di UI thread.
+    pub fn set_device_hud_enabled(&self, on: bool) {
+        self.device_hud_enabled.store(on, Ordering::Relaxed);
+    }
 }
 
 pub fn spawn(ctx: egui::Context) -> AudioHandle {
     let (tx, rx) = channel::<Bands>();
+    let (dev_tx, dev_rx) = channel::<String>();
     let active = Arc::new(AtomicBool::new(false));
+    let device_hud_enabled = Arc::new(AtomicBool::new(true));
     let flag = active.clone();
+    let dev_flag = device_hud_enabled.clone();
+    let dev_ctx = ctx.clone();
 
     let _ = std::thread::Builder::new()
         .name("noktah-audio".into())
@@ -59,7 +75,23 @@ pub fn spawn(ctx: egui::Context) -> AudioHandle {
             let _ = (ctx, tx, flag);
         });
 
-    AudioHandle { rx, active }
+    let _ = std::thread::Builder::new()
+        .name("noktah-audio-dev".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            #[cfg(windows)]
+            run_device_monitor(dev_ctx, dev_tx, dev_flag);
+
+            #[cfg(not(windows))]
+            let _ = (dev_ctx, dev_tx, dev_flag);
+        });
+
+    AudioHandle {
+        rx,
+        active,
+        device_rx: dev_rx,
+        device_hud_enabled,
+    }
 }
 
 /// Filter satu kutub: cukup untuk memisahkan pita tanpa FFT.
@@ -247,22 +279,84 @@ fn run(ctx: egui::Context, tx: std::sync::mpsc::Sender<Bands>, active: Arc<Atomi
     }
 }
 
+#[cfg(windows)]
+unsafe fn read_device_id_from_enumerator(
+    enumerator: &windows::Win32::Media::Audio::IMMDeviceEnumerator,
+) -> Option<String> {
+    use windows::Win32::Media::Audio::{eConsole, eRender};
+    use windows::Win32::System::Com::CoTaskMemFree;
+
+    let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+    let id_pwstr = device.GetId().ok()?;
+    let id = id_pwstr.to_string().ok();
+    CoTaskMemFree(Some(id_pwstr.0 as *const core::ffi::c_void));
+    id
+}
+
+#[cfg(windows)]
+fn run_device_monitor(
+    ctx: egui::Context,
+    tx: std::sync::mpsc::Sender<String>,
+    enabled: Arc<AtomicBool>,
+) {
+    use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+    };
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let mut enumerator =
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL).ok();
+        let mut last_id: Option<String> = None;
+
+        loop {
+            if !enabled.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1000));
+                continue;
+            }
+
+            if enumerator.is_none() {
+                enumerator =
+                    CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                        .ok();
+            }
+
+            if let Some(ref enum_ref) = enumerator {
+                if let Some(cur_id) = read_device_id_from_enumerator(enum_ref) {
+                    if last_id.as_deref() != Some(cur_id.as_str()) {
+                        last_id = Some(cur_id.clone());
+                        if tx.send(cur_id).is_err() {
+                            break;
+                        }
+                        ctx.request_repaint();
+                    }
+                } else {
+                    enumerator = None;
+                }
+            }
+
+            std::thread::sleep(Duration::from_secs(3));
+        }
+    }
+}
+
 /// Mendapatkan ID perangkat output audio default saat ini untuk mendeteksi perubahan headset/speaker.
 #[cfg(windows)]
+#[allow(dead_code)]
 pub fn get_default_render_device_id() -> Option<String> {
-    use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
+    use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator};
     use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
 
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let enumerator = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-        let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
-        let id_pwstr = device.GetId().ok()?;
-        id_pwstr.to_string().ok()
+        read_device_id_from_enumerator(&enumerator)
     }
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 pub fn get_default_render_device_id() -> Option<String> {
     None
 }

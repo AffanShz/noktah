@@ -1379,33 +1379,52 @@ mod tests {
     #[test]
     fn test_audio_device_hud_dan_focus_dnd() {
         use crate::app::Noktah;
-        use std::time::Instant;
 
         let ctx = egui::Context::default();
         let hover = crate::infrastructure::platform::Hover::new(false);
         let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        let (dev_tx, dev_rx) = std::sync::mpsc::channel();
+        app.bands.device_rx = dev_rx;
         app.settings = noktah_core::Settings::default();
         app.settings.audio_hud_enabled = true;
         app.settings.focus_dnd = true;
+        app.last_audio_dev_name = None;
 
-        // Simulasi deteksi pergantian perangkat audio saat DND tidak aktif
-        app.last_audio_dev_name = Some("speakers-guid".into());
-        let new_dev_id = "headphones-bluetooth-guid".to_string();
-        if app.last_audio_dev_name.as_deref() != Some(&new_dev_id) && !app.is_focus_dnd_active() {
-            app.banner = Some(("🎧 Output audio beralih".into(), Instant::now()));
-        }
-        assert!(app.banner.is_some());
-        assert_eq!(app.banner.as_ref().unwrap().0, "🎧 Output audio beralih");
+        // Perangkat pertama hanya mengisi baseline tanpa banner
+        dev_tx.send("speakers-guid".to_string()).unwrap();
+        app.poll_audio_device();
+        assert_eq!(app.last_audio_dev_name.as_deref(), Some("speakers-guid"));
+        assert!(app.banner.is_none());
 
-        // Saat fokus DND aktif, banner audio ditahan
+        // Pergantian perangkat nyata saat Focus DND tidak aktif menampilkan banner
+        dev_tx.send("headphones-bluetooth-guid".to_string()).unwrap();
+        app.poll_audio_device();
+        assert_eq!(
+            app.last_audio_dev_name.as_deref(),
+            Some("headphones-bluetooth-guid")
+        );
+        assert_eq!(
+            app.banner.as_ref().map(|(msg, _)| msg.as_str()),
+            Some("🎧 Output audio beralih")
+        );
+
+        // Saat Focus DND aktif, banner ditahan namun ID perangkat tetap diperbarui
         app.banner = None;
         app.pomodoro.running = true;
         app.pomodoro.mode = noktah_core::PomodoroMode::Focus;
         assert!(app.is_focus_dnd_active());
-        if app.last_audio_dev_name.as_deref() != Some("usb-dac-guid") && !app.is_focus_dnd_active() {
-            app.banner = Some(("🎧 Output audio beralih".into(), Instant::now()));
-        }
+        dev_tx.send("usb-dac-guid".to_string()).unwrap();
+        app.poll_audio_device();
         assert!(app.banner.is_none());
+        assert_eq!(app.last_audio_dev_name.as_deref(), Some("usb-dac-guid"));
+
+        // Saat audio_hud_enabled mati, event dikuras tanpa mengubah device terakhir atau menampilkan banner
+        app.settings.audio_hud_enabled = false;
+        app.pomodoro.running = false;
+        dev_tx.send("hdmi-guid".to_string()).unwrap();
+        app.poll_audio_device();
+        assert!(app.banner.is_none());
+        assert_eq!(app.last_audio_dev_name.as_deref(), Some("usb-dac-guid"));
     }
 
     #[test]
@@ -2068,19 +2087,34 @@ mod tests {
         let ctx = egui::Context::default();
         let hover = crate::infrastructure::platform::Hover::new(false);
         let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        app.calendar_worker = crate::infrastructure::calendar_worker::spawn_with_default_dir(
+            ctx.clone(),
+            Some(tmp_dir.clone()),
+        );
         app.lang = Lang::En;
         app.settings.language = Lang::En;
         app.settings.calendar_enabled = true;
         app.settings.calendar_ics_path = valid_ics.to_string_lossy().into_owned();
 
-        app.poll_calendar();
+        let wait_calendar = |app: &mut Noktah, done: &dyn Fn(&Noktah) -> bool| {
+            app.poll_calendar();
+            for _ in 0..100 {
+                if done(app) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                app.poll_calendar();
+            }
+        };
+
+        wait_calendar(&mut app, &|a| !a.calendar_events.is_empty());
         assert_eq!(app.calendar_events.len(), 1);
         assert_eq!(app.calendar_events[0].summary, "Sprint Sync");
         assert!(app.calendar_error.is_none());
 
         // Switch to missing .ics -> stale events cleared and error state surfaced.
         app.settings.calendar_ics_path = missing_ics.to_string_lossy().into_owned();
-        app.poll_calendar();
+        wait_calendar(&mut app, &|a| a.calendar_error.is_some());
         assert!(
             app.calendar_events.is_empty(),
             "stale calendar events must be cleared when switching to missing .ics"
@@ -2089,6 +2123,28 @@ mod tests {
             app.calendar_error.is_some(),
             "calendar_error should be set when custom .ics cannot be read"
         );
+
+        // Stale update for old path must be ignored.
+        let (stale_tx, stale_rx) = std::sync::mpsc::channel();
+        app.calendar_worker.rx = stale_rx;
+        stale_tx
+            .send(crate::infrastructure::calendar_worker::CalendarUpdate {
+                path_key: valid_ics.to_string_lossy().into_owned(),
+                events: vec![noktah_core::CalendarEvent {
+                    uid: "stale".into(),
+                    summary: "Stale Event".into(),
+                    description: None,
+                    location: None,
+                    start_timestamp: 0,
+                    end_timestamp: None,
+                    all_day: false,
+                }],
+                error: None,
+            })
+            .unwrap();
+        app.poll_calendar();
+        assert!(app.calendar_events.is_empty());
+        assert!(app.calendar_error.is_some());
 
         app.settings_tab = crate::app::SettingsTab::Display;
         let output = ctx.run(Default::default(), |ctx| {
@@ -2111,6 +2167,21 @@ mod tests {
         app.settings.calendar_ics_path.clear();
         app.poll_calendar();
         assert!(app.calendar_error.is_none());
+
+        // Debounce test: while calendar_debounce_at is < 400ms, poll_calendar must NOT dispatch worker request.
+        let (deb_tx, deb_rx) = std::sync::mpsc::channel();
+        app.calendar_worker.tx = deb_tx;
+        app.settings.calendar_ics_path = valid_ics.to_string_lossy().into_owned();
+        app.calendar_debounce_at = Some(std::time::Instant::now());
+        app.poll_calendar();
+        assert!(deb_rx.try_recv().is_err(), "debounced calendar edit must wait 400 ms before dispatch");
+        app.calendar_debounce_at = Some(
+            std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_millis(450))
+                .unwrap(),
+        );
+        app.poll_calendar();
+        assert!(deb_rx.try_recv().is_ok(), "debounced calendar edit must dispatch after 400 ms");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -2147,9 +2218,30 @@ mod tests {
         let ctx = egui::Context::default();
         let hover = crate::infrastructure::platform::Hover::new(false);
         let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        app.calendar_worker = crate::infrastructure::calendar_worker::spawn_with_default_dir(
+            ctx.clone(),
+            Some(tmp_dir.clone()),
+        );
         app.settings.calendar_enabled = true;
         app.settings.calendar_ics_path = ics_a.to_string_lossy().into_owned();
-        app.poll_calendar();
+
+        let wait_events = |app: &mut Noktah, expected_summary: &str| {
+            app.poll_calendar();
+            for _ in 0..100 {
+                if app
+                    .calendar_events
+                    .first()
+                    .map(|e| e.summary.as_str())
+                    == Some(expected_summary)
+                {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                app.poll_calendar();
+            }
+        };
+
+        wait_events(&mut app, "Event Alpha");
         assert_eq!(app.calendar_events.len(), 1);
         assert_eq!(app.calendar_events[0].summary, "Event Alpha");
 
@@ -2164,14 +2256,14 @@ mod tests {
         assert_eq!(app.calendar_events.len(), 1);
         assert_eq!(app.calendar_events[0].summary, "Event Alpha");
 
-        // 2. Import settings with a different calendar_ics_path: clears stale events and reloads immediately on poll_calendar().
+        // 2. Import settings with a different calendar_ics_path: clears stale events and reloads via worker on poll_calendar().
         let mut diff_path = Settings::default();
         diff_path.calendar_enabled = true;
         diff_path.calendar_ics_path = ics_b.to_string_lossy().into_owned();
         app.apply_imported_settings(diff_path);
         assert!(app.calendar_events.is_empty());
         assert!(app.last_calendar_check.elapsed() >= Duration::from_secs(45));
-        app.poll_calendar();
+        wait_events(&mut app, "Event Beta");
         assert_eq!(app.calendar_events.len(), 1);
         assert_eq!(app.calendar_events[0].summary, "Event Beta");
 
@@ -2184,12 +2276,12 @@ mod tests {
         assert!(app.calendar_events.is_empty());
         assert!(app.calendar_error.is_none());
 
-        // 4. Import settings re-enabling calendar with same path: invalidates throttle and reloads immediately.
+        // 4. Import settings re-enabling calendar with same path: invalidates throttle and reloads via worker.
         let mut reenabled = Settings::default();
         reenabled.calendar_enabled = true;
         reenabled.calendar_ics_path = ics_b.to_string_lossy().into_owned();
         app.apply_imported_settings(reenabled);
-        app.poll_calendar();
+        wait_events(&mut app, "Event Beta");
         assert_eq!(app.calendar_events.len(), 1);
         assert_eq!(app.calendar_events[0].summary, "Event Beta");
 
@@ -2352,10 +2444,9 @@ mod tests {
         use eframe::egui::{pos2, vec2, Rect};
         use noktah_core::{i18n, Lang};
 
-        let before_hook_path = crate::infrastructure::os::hook_in_user_path();
         let min_win = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 460.0));
 
-        for lang in [Lang::Id, Lang::En] {
+        for (lang, hook_fixture) in [(Lang::Id, false), (Lang::En, true)] {
             let ctx = egui::Context::default();
             let raw = || egui::RawInput {
                 screen_rect: Some(min_win),
@@ -2371,18 +2462,40 @@ mod tests {
 
             let hover = crate::infrastructure::platform::Hover::new(false);
             let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+            let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+            let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+            app.bg_io = crate::infrastructure::bg_io::BgIoHandle {
+                tx: cmd_tx,
+                rx: ev_rx,
+            };
             app.settings_tab = SettingsTab::Ai;
             app.lang = lang;
             app.settings.language = lang;
 
             // Check both initial cold-cache frame (frame 0) and settled frame (frame 1).
             for frame_idx in 0..2 {
+                if frame_idx == 1 {
+                    let _ = ev_tx.send(crate::infrastructure::bg_io::BgIoEvent::HookPathStatus(
+                        hook_fixture,
+                    ));
+                    app.poll_bg_io(&ctx);
+                }
+
                 let output = ctx.run(raw(), |ctx| {
                     let should_close = app.draw_settings_window(ctx);
                     assert!(!should_close);
                 });
 
-                assert!(app.hook_path_cached.is_some());
+                if frame_idx == 0 {
+                    assert!(app.hook_path_checking);
+                    assert!(matches!(
+                        cmd_rx.try_recv(),
+                        Ok(crate::infrastructure::bg_io::BgIoCmd::CheckHookPath)
+                    ));
+                } else {
+                    assert!(!app.hook_path_checking);
+                    assert_eq!(app.hook_path_cached, Some(hook_fixture));
+                }
 
                 let mut texts = Vec::new();
                 let mut rects = Vec::new();
@@ -2452,11 +2565,378 @@ mod tests {
                 );
             }
         }
+    }
 
+    #[test]
+    fn test_reset_membatalkan_import_settings_dan_preset_terlambat() {
+        use crate::app::Noktah;
+        use crate::infrastructure::bg_io::{BgIoEvent, BgIoHandle};
+        use std::sync::mpsc::channel;
+
+        let ctx = egui::Context::default();
+        let hover = crate::infrastructure::platform::Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        let (cmd_tx, _cmd_rx) = channel();
+        let (ev_tx, ev_rx) = channel();
+        app.bg_io = BgIoHandle {
+            tx: cmd_tx,
+            rx: ev_rx,
+        };
+
+        // Simulasikan permintaan impor & preset dimulai pada epoch 0 lalu user menekan reset
+        let stale_epoch = app.settings_epoch;
+        app.settings_epoch = app.settings_epoch.wrapping_add(1);
+        app.ask_epoch = app.ask_epoch.wrapping_add(1);
+        app.settings = noktah_core::Settings::default();
+        app.save_at = None;
+        app.banner = None;
+
+        let mut lama = noktah_core::Settings::default();
+        lama.city = "KotaLama".into();
+        lama.focus_minutes = 77;
+        ev_tx
+            .send(BgIoEvent::SettingsImported {
+                epoch: stale_epoch,
+                result: Ok(lama),
+            })
+            .unwrap();
+        ev_tx
+            .send(BgIoEvent::ThemePresetImported {
+                epoch: stale_epoch,
+                preset: None,
+            })
+            .unwrap();
+
+        app.poll_bg_io(&ctx);
+        assert_eq!(app.settings.city, noktah_core::Settings::default().city);
         assert_eq!(
-            crate::infrastructure::os::hook_in_user_path(),
-            before_hook_path,
-            "rendering SettingsTab::Ai must never mutate HKCU\\Environment"
+            app.settings.focus_minutes,
+            noktah_core::Settings::default().focus_minutes
+        );
+        assert!(
+            app.save_at.is_none(),
+            "hasil impor basi setelah reset tidak boleh menandai penyimpanan"
+        );
+        assert!(app.banner.is_none());
+    }
+
+    #[test]
+    fn test_ask_clipboard_batal_jika_provider_berubah_atau_chat_dihapus() {
+        use crate::app::Noktah;
+        use crate::infrastructure::bg_io::{
+            AskQuickAction, AskTargetSnapshot, BgIoEvent, BgIoHandle,
+        };
+        use std::sync::mpsc::channel;
+
+        let ctx = egui::Context::default();
+        let hover = crate::infrastructure::platform::Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        let (cmd_tx, _cmd_rx) = channel();
+        let (ev_tx, ev_rx) = channel();
+        app.bg_io = BgIoHandle {
+            tx: cmd_tx,
+            rx: ev_rx,
+        };
+        app.api_key = "test-key".into();
+
+        // 1. Target diambil saat OpenAI + gpt-4o-mini, lalu user mengganti provider/model sebelum event tiba
+        let snap1 = AskTargetSnapshot {
+            provider: app.settings.provider,
+            base_url: app.settings.base_url.clone(),
+            model: app.settings.model.clone(),
+            epoch: app.ask_epoch,
+        };
+        app.settings.switch_provider(noktah_core::Provider::Gemini);
+        app.ask_epoch = app.ask_epoch.wrapping_add(1);
+        ev_tx
+            .send(BgIoEvent::AskClipboardText {
+                action: AskQuickAction::Explain,
+                text: Some("teks rahasia".into()),
+                stale: false,
+                target: snap1,
+            })
+            .unwrap();
+        app.poll_bg_io(&ctx);
+        assert!(app.chat.is_empty());
+        assert!(!app.ai_busy);
+
+        // 2. Target sama namun user menekan Clear Chat (ask_epoch bertambah) sebelum event tiba
+        let snap2 = AskTargetSnapshot {
+            provider: app.settings.provider,
+            base_url: app.settings.base_url.clone(),
+            model: app.settings.model.clone(),
+            epoch: app.ask_epoch,
+        };
+        app.ask_epoch = app.ask_epoch.wrapping_add(1);
+        ev_tx
+            .send(BgIoEvent::AskClipboardText {
+                action: AskQuickAction::Summarize,
+                text: Some("teks lain".into()),
+                stale: false,
+                target: snap2,
+            })
+            .unwrap();
+        app.poll_bg_io(&ctx);
+        assert!(app.chat.is_empty());
+        assert!(!app.ai_busy);
+    }
+
+    #[test]
+    fn test_begin_shutdown_mengantrekan_debounce_dan_timeout_memulihkan_state() {
+        use crate::app::Noktah;
+        use crate::infrastructure::bg_io::{BgIoCmd, BgIoHandle};
+        use crate::infrastructure::updater::{UpdateError, UpdateStatus};
+        use std::sync::mpsc::channel;
+        use std::time::{Duration, Instant};
+
+        let ctx = egui::Context::default();
+        let hover = crate::infrastructure::platform::Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        let (cmd_tx, cmd_rx) = channel();
+        let (ev_tx, ev_rx) = channel();
+        app.bg_io = BgIoHandle {
+            tx: cmd_tx,
+            rx: ev_rx,
+        };
+
+        // Sentuh setelan & catatan (masih di dalam jendela debounce 400 ms)
+        app.touch_settings();
+        app.touch_notes();
+        assert!(app.save_at.is_some());
+        assert!(app.notes_save_at.is_some());
+
+        app.begin_shutdown(Some((std::path::PathBuf::from("new.exe"), None)));
+        assert!(app.shutdown_pending);
+        assert!(app.shutdown_staged_restart);
+        assert!(app.save_at.is_none());
+        assert!(app.notes_save_at.is_none());
+
+        let mut cmds = Vec::new();
+        while let Ok(c) = cmd_rx.try_recv() {
+            cmds.push(c);
+        }
+        assert_eq!(cmds.len(), 3);
+        assert!(matches!(
+            &cmds[0],
+            BgIoCmd::SaveJson {
+                name: "settings.json",
+                ..
+            }
+        ));
+        assert!(matches!(
+            &cmds[1],
+            BgIoCmd::SaveJson {
+                name: "notes.json",
+                ..
+            }
+        ));
+        let cancel_gate = match &cmds[2] {
+            BgIoCmd::PrepareShutdown {
+                attempt_id: 1,
+                staged_update: Some(_),
+                gate,
+            } => std::sync::Arc::clone(gate),
+            _ => panic!("expected PrepareShutdown"),
+        };
+        assert!(!cancel_gate.is_cancelled());
+
+        // Simulasikan timeout > 3 detik tanpa balasan ShutdownReady
+        app.shutdown_started_at = Some(Instant::now() - Duration::from_secs(4));
+        app.handle_shutdown_timeout(Instant::now());
+        assert!(!app.shutdown_pending);
+        assert!(
+            cancel_gate.is_cancelled(),
+            "timeout shutdown wajib membatalkan PrepareShutdown agar worker tidak melanjutkan restart"
+        );
+        assert!(matches!(
+            app.update_status,
+            UpdateStatus::Error(UpdateError::InstallError(_))
+        ));
+
+        // ShutdownReady terlambat yang tiba sesudah timeout harus diabaikan
+        app.banner = None;
+        ev_tx
+            .send(crate::infrastructure::bg_io::BgIoEvent::ShutdownReady {
+                attempt_id: 1,
+                staged_restart: false,
+                result: Err(UpdateError::InstallError("late failure".into())),
+            })
+            .unwrap();
+        app.poll_bg_io(&ctx);
+        assert!(app.banner.is_none());
+    }
+
+    #[test]
+    fn test_quit_dengan_catatan_tertunda_debounce_menulis_notes_sebelum_selesai() {
+        use crate::app::Noktah;
+        use crate::infrastructure::bg_io;
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "noktah_quit_notes_test_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let ctx = egui::Context::default();
+        let hover = crate::infrastructure::platform::Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        app.bg_io = bg_io::spawn_with_data_dir(ctx.clone(), Some(tmp_dir.clone()));
+        app.scratchpad.content = "catatan sebelum tray quit".into();
+        app.touch_notes();
+        assert!(app.notes_save_at.is_some());
+        assert!(!tmp_dir.join("notes.json").exists());
+
+        // Simulasikan tray MENU_QUIT membangunkan UI yang langsung memanggil update_frame
+        app.quit_flag
+            .as_ref()
+            .expect("new_for_test harus menyertakan quit_flag terisolasi")
+            .store(true, Ordering::Release);
+        let _ = ctx.run(Default::default(), |ctx| {
+            app.update_frame(ctx);
+        });
+        assert!(
+            app.notes_save_at.is_none(),
+            "catatan tertunda harus segera diantrekan tanpa menunggu 400ms"
+        );
+
+        assert!(bg_io::flush_on(&app.bg_io.tx, Duration::from_secs(2)));
+        let _ = ctx.run(Default::default(), |ctx| {
+            app.update_frame(ctx);
+        });
+
+        let saved_notes = std::fs::read_to_string(tmp_dir.join("notes.json")).unwrap();
+        assert!(saved_notes.contains("catatan sebelum tray quit"));
+        assert!(!app.shutdown_pending);
+        assert!(app.banner.is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_shutdown_membekukan_frame_dan_mengulang_jika_snapshot_usang() {
+        use crate::app::Noktah;
+        use crate::infrastructure::ai::{AiEvent, AiHandle};
+        use crate::infrastructure::bg_io::{BgIoCmd, BgIoEvent, BgIoHandle};
+        use std::sync::mpsc::channel;
+
+        let ctx = egui::Context::default();
+        let hover = crate::infrastructure::platform::Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        let (cmd_tx, cmd_rx) = channel();
+        let (ev_tx, ev_rx) = channel();
+        app.bg_io = BgIoHandle {
+            tx: cmd_tx,
+            rx: ev_rx,
+        };
+        let (ai_tx, ai_rx) = channel();
+        let (ai_req_tx, _) = channel();
+        app.ai = AiHandle {
+            tx: ai_req_tx,
+            rx: ai_rx,
+        };
+
+        // 1. Saat shutdown_pending aktif, frame harus membeku (tidak mengonsumsi AiEvent)
+        app.chat.push(noktah_core::model::ChatMessage {
+            id: "a1".into(),
+            role: noktah_core::model::Role::Assistant,
+            content: String::new(),
+            at: 0,
+        });
+        app.ai_busy = true;
+        app.begin_shutdown(None);
+        assert_eq!(app.active_shutdown_attempt, Some(1));
+        ai_tx.send(AiEvent::Delta("jangan masuk".into())).unwrap();
+
+        let _ = ctx.run(Default::default(), |ctx| {
+            app.update_frame(ctx);
+        });
+        assert!(
+            app.chat[0].content.is_empty(),
+            "update_frame tidak boleh mengonsumsi AI delta selama shutdown pending"
+        );
+        assert!(matches!(app.ai.rx.try_recv(), Ok(AiEvent::Delta(_))));
+
+        // 2. Jika persist_gen berubah di balik attempt 1, ShutdownReady(1) harus memicu attempt 2
+        app.save_chat();
+        ev_tx
+            .send(BgIoEvent::ShutdownReady {
+                attempt_id: 1,
+                staged_restart: false,
+                result: Ok(()),
+            })
+            .unwrap();
+        app.poll_bg_io(&ctx);
+        assert!(app.shutdown_pending);
+        assert_eq!(app.active_shutdown_attempt, Some(2));
+
+        let mut saw_attempt_2 = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if matches!(cmd, BgIoCmd::PrepareShutdown { attempt_id: 2, .. }) {
+                saw_attempt_2 = true;
+            }
+        }
+        assert!(saw_attempt_2, "perubahan sesudah barrier wajib memicu flush ulang");
+    }
+
+    #[test]
+    fn test_shutdown_gate_committed_kebal_timeout_dan_attempt_id_terisolasi() {
+        use crate::app::Noktah;
+        use crate::infrastructure::bg_io::{BgIoCmd, BgIoEvent, BgIoHandle};
+        use std::sync::mpsc::channel;
+        use std::time::{Duration, Instant};
+
+        let ctx = egui::Context::default();
+        let hover = crate::infrastructure::platform::Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        let (cmd_tx, cmd_rx) = channel();
+        let (ev_tx, ev_rx) = channel();
+        app.bg_io = BgIoHandle {
+            tx: cmd_tx,
+            rx: ev_rx,
+        };
+
+        app.begin_shutdown(Some((std::path::PathBuf::from("new.exe"), None)));
+        let gate1 = match cmd_rx.try_recv().unwrap() {
+            BgIoCmd::PrepareShutdown {
+                attempt_id: 1,
+                gate,
+                ..
+            } => gate,
+            _ => panic!("expected PrepareShutdown attempt 1"),
+        };
+
+        // Worker berhasil commit sebelum timeout -> handle_shutdown_timeout tidak boleh membatalkan
+        assert!(gate1.try_commit());
+        app.shutdown_started_at = Some(Instant::now() - Duration::from_secs(5));
+        app.handle_shutdown_timeout(Instant::now());
+        assert!(
+            app.shutdown_pending,
+            "shutdown yang sudah commit di worker harus tetap menunggu ShutdownReady"
+        );
+
+        // Uji isolasi attempt_id pada attempt 2: event attempt 1 yang nyasar wajib diabaikan
+        app.shutdown_pending = false;
+        app.active_shutdown_attempt = None;
+        app.shutdown_gate = None;
+        app.begin_shutdown(None);
+        assert_eq!(app.active_shutdown_attempt, Some(2));
+        ev_tx
+            .send(BgIoEvent::ShutdownReady {
+                attempt_id: 1,
+                staged_restart: false,
+                result: Ok(()),
+            })
+            .unwrap();
+        app.poll_bg_io(&ctx);
+        assert!(
+            app.shutdown_pending,
+            "ShutdownReady dengan attempt_id usang tidak boleh menutup attempt aktif"
         );
     }
 }
