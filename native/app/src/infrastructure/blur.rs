@@ -6,6 +6,146 @@
 //! gelap, blur dengan kotak blur, lalu atur saturasi warna.
 
 use eframe::egui;
+use std::sync::mpsc::{channel, Receiver, Sender};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum BlurCmd {
+    CaptureAndProcess {
+        generation: u64,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        passes: u8,
+        saturation: f32,
+    },
+    Reprocess {
+        generation: u64,
+        passes: u8,
+        saturation: f32,
+    },
+    ClearCache,
+}
+
+pub struct BlurOutput {
+    pub generation: u64,
+    pub image: Option<egui::ColorImage>,
+    pub has_capture: bool,
+}
+
+pub struct BlurHandle {
+    pub tx: Sender<BlurCmd>,
+    pub rx: Receiver<BlurOutput>,
+}
+
+impl BlurHandle {
+    #[cfg(test)]
+    pub fn dummy() -> Self {
+        let (tx, _) = channel();
+        let (_, rx) = channel();
+        Self { tx, rx }
+    }
+}
+
+pub(crate) fn coalesce_cmd(cur: BlurCmd, next: BlurCmd) -> BlurCmd {
+    match (cur, next) {
+        (
+            BlurCmd::CaptureAndProcess { x, y, w, h, .. },
+            BlurCmd::Reprocess {
+                generation,
+                passes,
+                saturation,
+            },
+        ) => BlurCmd::CaptureAndProcess {
+            generation,
+            x,
+            y,
+            w,
+            h,
+            passes,
+            saturation,
+        },
+        (BlurCmd::ClearCache, BlurCmd::Reprocess { .. }) => BlurCmd::ClearCache,
+        (_, newer) => newer,
+    }
+}
+
+pub fn spawn(ctx: egui::Context) -> BlurHandle {
+    let (tx_cmd, rx_cmd) = channel::<BlurCmd>();
+    let (tx_out, rx_out) = channel::<BlurOutput>();
+
+    let _ = std::thread::Builder::new()
+        .name("noktah-blur".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let mut cached_raw: Option<(usize, usize, Vec<u8>)> = None;
+
+            while let Ok(mut cmd) = rx_cmd.recv() {
+                while let Ok(newer) = rx_cmd.try_recv() {
+                    cmd = coalesce_cmd(cmd, newer);
+                }
+
+                match cmd {
+                    BlurCmd::ClearCache => {
+                        cached_raw = None;
+                    }
+                    BlurCmd::CaptureAndProcess {
+                        generation,
+                        x,
+                        y,
+                        w,
+                        h,
+                        passes,
+                        saturation,
+                    } => {
+                        if let Some((dw, dh, raw)) = capture_raw(x, y, w, h) {
+                            let image = process_raw(dw, dh, &raw, passes, saturation);
+                            cached_raw = Some((dw, dh, raw));
+                            let _ = tx_out.send(BlurOutput {
+                                generation,
+                                image: Some(image),
+                                has_capture: true,
+                            });
+                        } else {
+                            cached_raw = None;
+                            let _ = tx_out.send(BlurOutput {
+                                generation,
+                                image: None,
+                                has_capture: false,
+                            });
+                        }
+                        ctx.request_repaint();
+                    }
+                    BlurCmd::Reprocess {
+                        generation,
+                        passes,
+                        saturation,
+                    } => {
+                        if let Some((dw, dh, ref raw)) = cached_raw {
+                            let image = process_raw(dw, dh, raw, passes, saturation);
+                            let _ = tx_out.send(BlurOutput {
+                                generation,
+                                image: Some(image),
+                                has_capture: true,
+                            });
+                        } else {
+                            let _ = tx_out.send(BlurOutput {
+                                generation,
+                                image: None,
+                                has_capture: false,
+                            });
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        });
+
+    BlurHandle {
+        tx: tx_cmd,
+        rx: rx_out,
+    }
+}
 
 /// Menangkap area layar mentah (tanpa blur), diperkecil 1/8 dan di-inpaint jejak pill.
 #[cfg(windows)]
@@ -290,5 +430,36 @@ mod tests {
         let mut data2 = vec![120, 80, 40, 255];
         apply_saturation(&mut data2, 1.0);
         assert_eq!(data2, vec![120, 80, 40, 255]);
+    }
+
+    #[test]
+    fn coalesce_cmd_merges_capture_and_reprocess_slider_updates() {
+        let cap = BlurCmd::CaptureAndProcess {
+            generation: 1,
+            x: 10,
+            y: 0,
+            w: 500,
+            h: 148,
+            passes: 2,
+            saturation: 1.0,
+        };
+        let rep = BlurCmd::Reprocess {
+            generation: 2,
+            passes: 5,
+            saturation: 1.8,
+        };
+        assert_eq!(
+            coalesce_cmd(cap, rep.clone()),
+            BlurCmd::CaptureAndProcess {
+                generation: 2,
+                x: 10,
+                y: 0,
+                w: 500,
+                h: 148,
+                passes: 5,
+                saturation: 1.8,
+            }
+        );
+        assert_eq!(coalesce_cmd(BlurCmd::ClearCache, rep), BlurCmd::ClearCache);
     }
 }

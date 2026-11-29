@@ -117,7 +117,10 @@ pub struct Noktah {
     /// keluhan #1 pengguna aplikasi notch adalah expand tidak sengaja.
     pub(crate) hover_since: Option<Instant>,
     pub(crate) glass_tex: Option<egui::TextureHandle>,
-    pub(crate) glass_raw_capture: Option<(usize, usize, Vec<u8>)>,
+    pub(crate) blur_worker: crate::infrastructure::blur::BlurHandle,
+    pub(crate) glass_has_capture: bool,
+    pub(crate) glass_in_flight: bool,
+    pub(crate) glass_gen: u64,
     pub(crate) glass_dirty: bool,
     pub(crate) custom_accent_input: String,
     /// Kapan pengguna terakhir menggeser atau memilih lirik.
@@ -146,6 +149,18 @@ pub struct Noktah {
 
     pub banner: Option<(String, Instant)>,
     pub(crate) save_at: Option<Instant>,
+    pub(crate) settings_epoch: u64,
+    pub(crate) ask_epoch: u64,
+    pub(crate) persist_gen: u64,
+    pub(crate) shutdown_snapshot_gen: u64,
+    pub(crate) shutdown_attempt_id: u64,
+    pub(crate) active_shutdown_attempt: Option<u64>,
+    pub(crate) shutdown_pending: bool,
+    pub(crate) shutdown_staged_restart: bool,
+    pub(crate) shutdown_started_at: Option<Instant>,
+    pub(crate) shutdown_gate: Option<Arc<crate::infrastructure::bg_io::ShutdownGate>>,
+    pub(crate) quit_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub(crate) allow_force_quit_until: Option<Instant>,
     pub lang: Lang,
     /// Buka jendela/screen setelan baru sekunder.
     pub show_settings: bool,
@@ -181,12 +196,17 @@ pub struct Noktah {
     pub calendar_error: Option<String>,
     pub(crate) calendar_path: String,
     pub last_calendar_check: Instant,
+    pub(crate) calendar_worker: crate::infrastructure::calendar_worker::CalendarHandle,
+    pub(crate) calendar_debounce_at: Option<Instant>,
     pub file_shelf: Vec<crate::presentation::widgets::ShelfFile>,
-    pub last_audio_dev_check: Instant,
     pub last_audio_dev_name: Option<String>,
     pub custom_tiles: noktah_core::TileStore,
     pub(crate) system_tiles_mode: bool,
+    pub(crate) bg_io: crate::infrastructure::bg_io::BgIoHandle,
     pub(crate) hook_path_cached: Option<bool>,
+    pub(crate) hook_path_checking: bool,
+    pub(crate) hook_path_busy: bool,
+    pub(crate) cjk_fonts_rx: Option<std::sync::mpsc::Receiver<Vec<(String, Vec<u8>)>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -379,45 +399,27 @@ impl Noktah {
         let new_path = baru.calendar_ics_path.trim().to_string();
 
         self.settings = baru;
+        self.ask_epoch = self.ask_epoch.wrapping_add(1);
         self.custom_accent_input = self.settings.custom_accent_hex.clone().unwrap_or_default();
 
         if !new_enabled {
             self.calendar_events.clear();
             self.calendar_error = None;
             self.calendar_path = self.settings.calendar_ics_path.clone();
+            self.calendar_debounce_at = None;
         } else if old_enabled && new_path == old_path {
             self.calendar_path = self.settings.calendar_ics_path.clone();
         } else {
             self.calendar_events.clear();
             self.calendar_error = None;
             self.calendar_path = self.settings.calendar_ics_path.clone();
+            self.calendar_debounce_at = None;
             self.last_calendar_check = Instant::now()
                 .checked_sub(std::time::Duration::from_secs(60))
                 .unwrap_or_else(Instant::now);
         }
 
         self.touch_settings();
-    }
-
-    /// Mengimpor setelan dari berkas JSON secara ketat. Jika berkas hilang, gagal
-    /// dibaca, atau JSON tidak valid, setelan aktif dipertahankan dan banner
-    /// galat ditampilkan tanpa menandai setelan kotor (`save_at`).
-    pub(crate) fn import_settings_from_path(&mut self, path: &std::path::Path) -> bool {
-        match store::load_strict::<Settings>(path) {
-            Ok(baru) => {
-                self.apply_imported_settings(baru);
-                self.banner = Some((self.tr("settings.imported").to_string(), Instant::now()));
-                true
-            }
-            Err(err) => {
-                crate::infrastructure::logger::warn(
-                    "settings",
-                    &format!("Failed to import settings from '{}': {}", path.display(), err),
-                );
-                self.banner = Some((self.tr("settings.import_err").to_string(), Instant::now()));
-                false
-            }
-        }
     }
 
     pub fn new(renderer: String, hover: Arc<Hover>, ctx: &egui::Context) -> Self {
@@ -508,7 +510,10 @@ impl Noktah {
             peek_until: None,
             hover_since: None,
             glass_tex: None,
-            glass_raw_capture: None,
+            blur_worker: crate::infrastructure::blur::spawn(ctx.clone()),
+            glass_has_capture: false,
+            glass_in_flight: false,
+            glass_gen: 0,
             glass_dirty: false,
             custom_accent_input,
             lyric_manual_at: Instant::now() - std::time::Duration::from_secs(10),
@@ -531,6 +536,18 @@ impl Noktah {
             levels: [0.0; 4],
             banner: None,
             save_at: None,
+            settings_epoch: 0,
+            ask_epoch: 0,
+            persist_gen: 0,
+            shutdown_snapshot_gen: 0,
+            shutdown_attempt_id: 0,
+            active_shutdown_attempt: None,
+            shutdown_pending: false,
+            shutdown_staged_restart: false,
+            shutdown_started_at: None,
+            shutdown_gate: None,
+            quit_flag: None,
+            allow_force_quit_until: None,
             lang,
             idle_since: None,
             trimmed: false,
@@ -546,12 +563,17 @@ impl Noktah {
             calendar_error: None,
             calendar_path,
             last_calendar_check: Instant::now() - std::time::Duration::from_secs(60),
+            calendar_worker: crate::infrastructure::calendar_worker::spawn(ctx.clone()),
+            calendar_debounce_at: None,
             file_shelf: Vec::new(),
-            last_audio_dev_check: Instant::now() - std::time::Duration::from_secs(10),
             last_audio_dev_name: None,
             custom_tiles: noktah_core::TileStore::default(),
             system_tiles_mode: false,
+            bg_io: crate::infrastructure::bg_io::spawn(ctx.clone()),
             hook_path_cached: None,
+            hook_path_checking: false,
+            hook_path_busy: false,
+            cjk_fonts_rx: Some(crate::presentation::fonts::spawn_cjk_loader(ctx.clone())),
         };
         if let Some(p) = app.resolve_default_page() {
             app.current_page = p;
@@ -629,7 +651,10 @@ impl Noktah {
             peek_until: None,
             hover_since: None,
             glass_tex: None,
-            glass_raw_capture: None,
+            blur_worker: crate::infrastructure::blur::BlurHandle::dummy(),
+            glass_has_capture: false,
+            glass_in_flight: false,
+            glass_gen: 0,
             glass_dirty: false,
             custom_accent_input: String::new(),
             lyric_manual_at: Instant::now() - std::time::Duration::from_secs(10),
@@ -649,6 +674,18 @@ impl Noktah {
             levels: [0.0; 4],
             banner: None,
             save_at: None,
+            settings_epoch: 0,
+            ask_epoch: 0,
+            persist_gen: 0,
+            shutdown_snapshot_gen: 0,
+            shutdown_attempt_id: 0,
+            active_shutdown_attempt: None,
+            shutdown_pending: false,
+            shutdown_staged_restart: false,
+            shutdown_started_at: None,
+            shutdown_gate: None,
+            quit_flag: Some(Arc::new(std::sync::atomic::AtomicBool::new(false))),
+            allow_force_quit_until: None,
             lang,
             idle_since: None,
             trimmed: false,
@@ -664,12 +701,17 @@ impl Noktah {
             calendar_error: None,
             calendar_path: String::new(),
             last_calendar_check: Instant::now() - std::time::Duration::from_secs(60),
+            calendar_worker: crate::infrastructure::calendar_worker::CalendarHandle::dummy(),
+            calendar_debounce_at: None,
             file_shelf: Vec::new(),
-            last_audio_dev_check: Instant::now() - std::time::Duration::from_secs(10),
             last_audio_dev_name: None,
             custom_tiles: noktah_core::TileStore::default(),
             system_tiles_mode: false,
+            bg_io: crate::infrastructure::bg_io::BgIoHandle::dummy(),
             hook_path_cached: None,
+            hook_path_checking: false,
+            hook_path_busy: false,
+            cjk_fonts_rx: None,
         };
         if let Some(p) = app.resolve_default_page() {
             app.current_page = p;
@@ -688,9 +730,18 @@ mod tests {
 
     #[test]
     fn import_settings_gagal_mempertahankan_setelan_dan_tidak_dirty() {
+        use crate::infrastructure::bg_io::{process_cmd, BgIoCmd, BgIoHandle};
+        use std::sync::mpsc::channel;
+
         let ctx = egui::Context::default();
         let hover = Hover::new(false);
         let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        let (cmd_tx, _) = channel();
+        let (ev_tx, ev_rx) = channel();
+        app.bg_io = BgIoHandle {
+            tx: cmd_tx,
+            rx: ev_rx,
+        };
         app.settings.language = Lang::En;
         app.lang = Lang::En;
         app.settings.city = "Surabaya".into();
@@ -708,9 +759,19 @@ mod tests {
         ));
         std::fs::create_dir_all(&tmp_dir).unwrap();
 
+        let run_import = |app: &mut Noktah, path: &std::path::Path| {
+            let ev = process_cmd(BgIoCmd::ImportSettings {
+                path: path.to_path_buf(),
+                epoch: app.settings_epoch,
+            })
+            .expect("ImportSettings harus menghasilkan event");
+            ev_tx.send(ev).unwrap();
+            app.poll_bg_io(&ctx);
+        };
+
         // 1. Missing file: preserves settings, save_at stays None, error banner set
         let missing_path = tmp_dir.join("missing.json");
-        assert!(!app.import_settings_from_path(&missing_path));
+        run_import(&mut app, &missing_path);
         assert_eq!(app.settings.city, "Surabaya");
         assert_eq!(app.settings.focus_minutes, 45);
         assert!(app.save_at.is_none(), "missing import must not schedule settings save");
@@ -725,7 +786,7 @@ mod tests {
         app.banner = None;
         let broken_path = tmp_dir.join("broken.json");
         std::fs::write(&broken_path, b"{ invalid json").unwrap();
-        assert!(!app.import_settings_from_path(&broken_path));
+        run_import(&mut app, &broken_path);
         assert_eq!(app.settings.city, "Surabaya");
         assert_eq!(app.settings.focus_minutes, 45);
         assert!(app.save_at.is_none(), "malformed import must not schedule settings save");
@@ -738,7 +799,7 @@ mod tests {
         let valid_path = tmp_dir.join("valid.json");
         std::fs::write(&valid_path, br#"{"city":"Yogyakarta","focus_minutes":50,"language":"en"}"#)
             .unwrap();
-        assert!(app.import_settings_from_path(&valid_path));
+        run_import(&mut app, &valid_path);
         assert_eq!(app.settings.city, "Yogyakarta");
         assert_eq!(app.settings.focus_minutes, 50);
         assert_eq!(app.lang, Lang::En);

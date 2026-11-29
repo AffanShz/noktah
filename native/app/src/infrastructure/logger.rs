@@ -5,18 +5,87 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 pub const MAX_LOG_BYTES: u64 = 256 * 1024;
 
 static LOG_LOCK: Mutex<()> = Mutex::new(());
+static LOG_TX: OnceLock<Sender<LogMsg>> = OnceLock::new();
+
+enum LogMsg {
+    Write {
+        dir: PathBuf,
+        level: &'static str,
+        scope: String,
+        msg: String,
+        timestamp: String,
+    },
+    Flush(Sender<()>),
+}
 
 fn logs_dir() -> PathBuf {
     crate::infrastructure::store::data_dir().join("logs")
 }
 
+fn worker_tx() -> &'static Sender<LogMsg> {
+    LOG_TX.get_or_init(|| {
+        let (tx, rx) = channel::<LogMsg>();
+        let _ = std::thread::Builder::new()
+            .name("noktah-logger".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        LogMsg::Write {
+                            dir,
+                            level,
+                            scope,
+                            msg,
+                            timestamp,
+                        } => write_entry_with_ts_in(&dir, level, &scope, &msg, &timestamp),
+                        LogMsg::Flush(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            });
+        tx
+    })
+}
+
+fn flush_on_tx(tx: &Sender<LogMsg>, timeout: Duration) -> bool {
+    let (ack_tx, ack_rx) = channel();
+    tx.send(LogMsg::Flush(ack_tx)).is_ok() && ack_rx.recv_timeout(timeout).is_ok()
+}
+
+/// Menunggu seluruh entri log yang sudah masuk ke antrean worker selesai ditulis ke disk.
+/// Mengembalikan `true` jika worker log mengonfirmasi flush sebelum timeout (atau belum pernah aktif).
+pub fn flush_pending(timeout: Duration) -> bool {
+    match LOG_TX.get() {
+        Some(tx) => flush_on_tx(tx, timeout),
+        None => true,
+    }
+}
+
+fn flush_worker() {
+    let _ = flush_pending(Duration::from_millis(500));
+}
+
 /// Menulis satu baris log ke `logs_dir/noktah.log` dengan rotasi otomatis.
 pub(crate) fn write_entry_in(logs_dir: &Path, level: &str, scope: &str, msg: &str) {
+    let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    write_entry_with_ts_in(logs_dir, level, scope, msg, &timestamp);
+}
+
+pub(crate) fn write_entry_with_ts_in(
+    logs_dir: &Path,
+    level: &str,
+    scope: &str,
+    msg: &str,
+    timestamp: &str,
+) {
     let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _ = std::fs::create_dir_all(logs_dir);
 
@@ -35,7 +104,6 @@ pub(crate) fn write_entry_in(logs_dir: &Path, level: &str, scope: &str, msg: &st
         .chars()
         .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
         .collect();
-    let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
     let line = format!("[{timestamp}] [{level}] [{scope}] {clean_msg}\n");
 
     if let Ok(mut file) = std::fs::OpenOptions::new()
@@ -83,21 +151,34 @@ pub(crate) fn clear_in(logs_dir: &Path) {
     }
 }
 
-pub fn info(scope: &str, msg: &str) {
+fn enqueue(level: &'static str, scope: &str, msg: &str) {
     if cfg!(test) {
         return;
     }
-    write_entry_in(&logs_dir(), "INFO", scope, msg);
+    let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let _ = worker_tx().send(LogMsg::Write {
+        dir: logs_dir(),
+        level,
+        scope: scope.to_string(),
+        msg: msg.to_string(),
+        timestamp,
+    });
+}
+
+pub fn info(scope: &str, msg: &str) {
+    enqueue("INFO", scope, msg);
 }
 
 pub fn warn(scope: &str, msg: &str) {
-    if cfg!(test) {
-        return;
-    }
-    write_entry_in(&logs_dir(), "WARN", scope, msg);
+    enqueue("WARN", scope, msg);
 }
 
 pub fn error(scope: &str, msg: &str) {
+    enqueue("ERROR", scope, msg);
+}
+
+/// Penulisan error sinkron khusus panic hook sebelum proses keluar.
+pub fn error_sync(scope: &str, msg: &str) {
     if cfg!(test) {
         return;
     }
@@ -105,10 +186,12 @@ pub fn error(scope: &str, msg: &str) {
 }
 
 pub fn tail_lines(max_lines: usize) -> String {
+    flush_worker();
     tail_lines_in(&logs_dir(), max_lines)
 }
 
 pub fn clear() {
+    flush_worker();
     clear_in(&logs_dir());
 }
 
@@ -179,5 +262,37 @@ mod tests {
             .contains("entri setelah rotasi 2"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_async_menulis_dan_flush_fifo() {
+        let dir = temp_logs_dir("async_worker");
+        let (ack_tx, ack_rx) = channel();
+        let _ = worker_tx().send(LogMsg::Write {
+            dir: dir.clone(),
+            level: "INFO",
+            scope: "async".into(),
+            msg: "pesan non-blocking".into(),
+            timestamp: "2026-11-29 09:00:00".into(),
+        });
+        let _ = worker_tx().send(LogMsg::Flush(ack_tx));
+        ack_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker logger harus mem-flush pesan");
+
+        let tail = tail_lines_in(&dir, 5);
+        assert!(tail.contains("[INFO] [async] pesan non-blocking"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_on_tx_mengembalikan_status_konfirmasi_dan_timeout() {
+        assert!(flush_on_tx(worker_tx(), Duration::from_secs(2)));
+
+        let (stalled_tx, _stalled_rx) = channel::<LogMsg>();
+        assert!(
+            !flush_on_tx(&stalled_tx, Duration::from_millis(20)),
+            "flush yang melewati timeout harus mengembalikan false"
+        );
     }
 }

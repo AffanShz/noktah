@@ -7,8 +7,23 @@
 //! mengambang tanpa jangkar.
 
 use crate::app::Noktah;
+use crate::infrastructure::bg_io::{AskQuickAction, BgIoCmd};
 use crate::presentation::{icons::Icon, style, widgets};
 use eframe::egui::{self, Color32, Rect, Rounding, Sense};
+
+pub(crate) fn ask_quick_prompt(action: AskQuickAction, src: &str) -> String {
+    match action {
+        AskQuickAction::Translate => format!(
+            "Translate the following text between Indonesian and English naturally and concisely:\n\n{src}"
+        ),
+        AskQuickAction::Summarize => format!(
+            "Summarize the key points of the following text concisely (respond in the same language as the input):\n\n{src}"
+        ),
+        AskQuickAction::Explain => format!(
+            "Explain the following text or code clearly and concisely (respond in the same language as the input):\n\n{src}"
+        ),
+    }
+}
 
 impl Noktah {
     /// Ask: streaming chat against the user's own key.
@@ -268,40 +283,36 @@ impl Noktah {
             match act {
                 QuickAction::Clear => {
                     self.chat.clear();
+                    self.ask_epoch = self.ask_epoch.wrapping_add(1);
                     self.save_chat();
                 }
                 QuickAction::Translate | QuickAction::Summarize | QuickAction::Explain => {
-                    let typed = self.chat_input.trim().to_string();
-                    let source = if !typed.is_empty() {
-                        self.chat_input.clear();
-                        Some(typed)
-                    } else {
-                        crate::infrastructure::os::read_clipboard_text()
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
+                    let bg_act = match act {
+                        QuickAction::Translate => AskQuickAction::Translate,
+                        QuickAction::Summarize => AskQuickAction::Summarize,
+                        QuickAction::Explain => AskQuickAction::Explain,
+                        QuickAction::Clear => unreachable!(),
                     };
-                    match source {
-                        Some(src) => {
-                            let prompt = match act {
-                                QuickAction::Translate => format!(
-                                    "Translate the following text between Indonesian and English naturally and concisely:\n\n{src}"
-                                ),
-                                QuickAction::Summarize => format!(
-                                    "Summarize the key points of the following text concisely (respond in the same language as the input):\n\n{src}"
-                                ),
-                                QuickAction::Explain => format!(
-                                    "Explain the following text or code clearly and concisely (respond in the same language as the input):\n\n{src}"
-                                ),
-                                QuickAction::Clear => unreachable!(),
-                            };
-                            self.send_prompt(prompt);
-                        }
-                        None => {
-                            self.banner = Some((
-                                self.tr("ai.clipboard_empty").to_string(),
-                                std::time::Instant::now(),
-                            ));
-                        }
+                    let typed = self.chat_input.trim().to_string();
+                    if !typed.is_empty() {
+                        self.chat_input.clear();
+                        self.send_prompt(ask_quick_prompt(bg_act, &typed));
+                    } else {
+                        let expected_seq = crate::infrastructure::os::clipboard_sequence_number();
+                        let target = crate::infrastructure::bg_io::AskTargetSnapshot {
+                            provider: self.settings.provider,
+                            base_url: self.settings.base_url.clone(),
+                            model: self.settings.model.clone(),
+                            epoch: self.ask_epoch,
+                        };
+                        let _ = self
+                            .bg_io
+                            .tx
+                            .send(BgIoCmd::ReadClipboardForAsk {
+                                action: bg_act,
+                                expected_seq,
+                                target,
+                            });
                     }
                 }
             }

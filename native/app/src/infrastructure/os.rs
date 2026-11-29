@@ -3,6 +3,26 @@
 //! Tray dan hotkey butuh jendela tersembunyi dengan message loop sendiri,
 //! karena `egui` tidak menyediakan tempat menangkap `WM_HOTKEY`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Batas waktu maksimum shutdown UI menunggu worker persistence (ms).
+pub const SHUTDOWN_TIMEOUT_MS: u64 = 3_000;
+/// Batas waktu proses pengganti menunggu instance lama melepas mutex tunggal (ms).
+/// Harus lebih longgar dari `SHUTDOWN_TIMEOUT_MS` supaya flush lambat (mis. 800 ms) tidak ditinggalkan.
+pub const REPLACEMENT_WAIT_MS: u64 = 4_000;
+
+static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Menandai permintaan keluar aplikasi dari thread non-UI (mis. system tray).
+pub fn request_quit() {
+    QUIT_REQUESTED.store(true, Ordering::Release);
+}
+
+/// Mengambil dan mereset flag permintaan keluar untuk dijalankan di main thread.
+pub fn take_quit_requested() -> bool {
+    QUIT_REQUESTED.swap(false, Ordering::AcqRel)
+}
+
 /// Apakah path ini binary hasil `cargo test`, bukan aplikasi.
 ///
 /// `cargo test` menghasilkan `noktah_native-<hash>.exe` di `target/*/deps`.
@@ -21,6 +41,9 @@ fn looks_like_test_binary(exe: &std::path::Path) -> bool {
 /// Menyalakan/mematikan entri autostart di registry pengguna.
 #[cfg(windows)]
 pub fn set_autostart(enabled: bool) -> Result<(), String> {
+    if cfg!(test) {
+        return Err("build test tidak boleh menulis registry autostart".into());
+    }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     // Tidak ada jalur mana pun yang boleh mendaftarkan binary test ke registry.
     if looks_like_test_binary(&exe) {
@@ -600,12 +623,13 @@ mod tests {
         )));
     }
 
-    // Jalur test tidak boleh menyentuh registry sama sekali.
+    // Jalur test tidak boleh membaca maupun menyentuh registry sama sekali.
     #[test]
     fn sync_autostart_tidak_menulis_saat_test() {
-        let sebelum = autostart_enabled();
         sync_autostart(true);
-        assert_eq!(sebelum, autostart_enabled());
+        sync_autostart(false);
+        assert!(set_autostart(true).is_err());
+        assert!(set_autostart(false).is_err());
     }
 
     #[test]
@@ -659,13 +683,13 @@ mod tray {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-        DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics, LoadIconW,
-        LoadImageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, ShowWindow, TrackPopupMenu,
-        TranslateMessage, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED,
-        MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SM_CXSMICON, SM_CYSMICON,
-        SW_HIDE, SW_SHOW, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WNDCLASSW, WM_APP,
-        WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
-        WS_OVERLAPPEDWINDOW,
+        DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics,
+        IsWindowVisible, LoadIconW, LoadImageW, PostQuitMessage, RegisterClassW,
+        SetForegroundWindow, ShowWindow, TrackPopupMenu, TranslateMessage, HICON, IDI_APPLICATION,
+        IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+        MF_UNCHECKED, MSG, SM_CXSMICON, SM_CYSMICON, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+        TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WNDCLASSW, WM_APP, WM_COMMAND,
+        WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WS_OVERLAPPEDWINDOW,
     };
 
     const HOTKEY_ID: i32 = 1;
@@ -740,8 +764,35 @@ mod tray {
                         let _ = super::set_autostart(!cur);
                     }
                     MENU_QUIT => {
-                        PostQuitMessage(0);
-                        std::process::exit(0);
+                        super::request_quit();
+                        if let Some(ctx) = CONTEXT.get() {
+                            // Jika jendela utama sedang disembunyikan (SW_HIDE), Win32 tidak
+                            // mengirim WM_PAINT; bangunkan tanpa mencuri fokus agar `update_frame`
+                            // tetap menjalankan `begin_shutdown(None)` secara terkoordinasi.
+                            unsafe {
+                                if let Ok(h) = FindWindowW(None, windows::core::w!("Noktah")) {
+                                    if !h.0.is_null() && !IsWindowVisible(h).as_bool() {
+                                        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                                    }
+                                }
+                            }
+                            ctx.request_repaint();
+                        } else {
+                            let bg_ok = crate::infrastructure::bg_io::flush_pending(
+                                std::time::Duration::from_millis(super::SHUTDOWN_TIMEOUT_MS),
+                            );
+                            let log_ok = crate::infrastructure::logger::flush_pending(
+                                std::time::Duration::from_millis(1500),
+                            );
+                            if bg_ok && log_ok {
+                                PostQuitMessage(0);
+                                std::process::exit(0);
+                            }
+                            crate::infrastructure::logger::error(
+                                "tray",
+                                "Shutdown flush timed out before UI context initialized",
+                            );
+                        }
                     }
                     _ => {}
                 }
@@ -855,9 +906,10 @@ pub fn spawn_tray_and_hotkey(_ctx: egui::Context) {}
 pub fn claim_single_instance() -> bool {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, LPARAM, WPARAM,
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, LPARAM, WAIT_ABANDONED, WAIT_OBJECT_0,
+        WPARAM,
     };
-    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
     use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_COMMAND};
 
     let nama: Vec<u16> = "Local\\NoktahSingleInstance\0".encode_utf16().collect();
@@ -870,33 +922,30 @@ pub fn claim_single_instance() -> bool {
                     let _ = handle;
                     return true;
                 }
-                let _ = CloseHandle(handle);
 
                 // Jika ada jendela tray Noktah di sesi desktop saat ini, minta keluar
-                // dengan rapi supaya instance baru dapat langsung menggantikannya.
+                // dengan rapi lalu tunggu sinyal pelepasan mutex melebihi deadline flush instance lama.
                 if let Ok(tray_hwnd) = FindWindowW(
                     windows::core::w!("NoktahTray"),
                     windows::core::w!("NoktahTrayHost"),
                 ) {
                     if !tray_hwnd.0.is_null() {
                         let _ = PostMessageW(tray_hwnd, WM_COMMAND, WPARAM(1004), LPARAM(0));
-                        for _ in 0..15 {
-                            std::thread::sleep(std::time::Duration::from_millis(100));
-                            if let Ok(new_handle) = CreateMutexW(None, true, PCWSTR(nama.as_ptr()))
-                            {
-                                if GetLastError() != ERROR_ALREADY_EXISTS {
-                                    let _ = new_handle;
-                                    return true;
-                                }
-                                let _ = CloseHandle(new_handle);
-                            }
+                        let wait = WaitForSingleObject(handle, REPLACEMENT_WAIT_MS as u32);
+                        if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+                            let _ = handle;
+                            return true;
                         }
                     }
                 }
 
+                let _ = CloseHandle(handle);
                 crate::infrastructure::logger::warn(
                     "app",
-                    "Another Noktah instance is already active; exiting",
+                    "Another Noktah instance remained active past replacement wait; exiting",
+                );
+                let _ = crate::infrastructure::logger::flush_pending(
+                    std::time::Duration::from_millis(500),
                 );
                 false
             }
@@ -938,43 +987,111 @@ pub fn animations_enabled() -> bool {
     true
 }
 
-/// Membaca teks Unicode dari clipboard Windows secara aman dan terbatas.
 #[cfg(windows)]
-pub fn read_clipboard_text() -> Option<String> {
+pub fn clipboard_sequence_number() -> u32 {
+    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
+#[cfg(not(windows))]
+pub fn clipboard_sequence_number() -> u32 {
+    0
+}
+
+/// Hasil pembacaan clipboard tervalidasi sequence number.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardRead {
+    Fresh(Option<String>),
+    Stale,
+}
+
+/// Mengevaluasi kecocokan sequence clipboard saat lock sudah dipegang sebelum membaca data.
+pub(crate) fn evaluate_clipboard_read(
+    locked_seq: u32,
+    expected_seq: u32,
+    read_fn: impl FnOnce() -> Option<String>,
+) -> ClipboardRead {
+    if locked_seq != expected_seq {
+        return ClipboardRead::Stale;
+    }
+    let text = read_fn()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    ClipboardRead::Fresh(text)
+}
+
+#[cfg(windows)]
+unsafe fn read_open_clipboard_unicode() -> Option<String> {
     use windows::Win32::Foundation::{HANDLE, HGLOBAL};
-    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::DataExchange::GetClipboardData;
     use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 
     const CF_UNICODETEXT_FMT: u32 = 13;
     const MAX_CHARS: usize = 1_000_000;
 
+    let handle: HANDLE = GetClipboardData(CF_UNICODETEXT_FMT).ok()?;
+    if handle.is_invalid() || handle.0.is_null() {
+        return None;
+    }
+    let hglobal = HGLOBAL(handle.0);
+    let ptr = GlobalLock(hglobal) as *const u16;
+    if ptr.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    while len < MAX_CHARS && *ptr.add(len) != 0 {
+        len += 1;
+    }
+    let slice = std::slice::from_raw_parts(ptr, len);
+    let text = String::from_utf16_lossy(slice);
+    let _ = GlobalUnlock(hglobal);
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// Membaca teks Unicode dari clipboard hanya jika sequence number masih cocok saat `OpenClipboard` terkunci.
+///
+/// Pemeriksaan dilakukan *setelah* `OpenClipboard` dan *sebelum* `GetClipboardData`, karena
+/// delayed rendering Windows sah menaikkan sequence number di tengah `GetClipboardData`.
+#[cfg(windows)]
+pub fn read_clipboard_text_if_seq(expected_seq: u32) -> ClipboardRead {
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardSequenceNumber, OpenClipboard,
+    };
+
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            if GetClipboardSequenceNumber() != expected_seq {
+                return ClipboardRead::Stale;
+            }
+            return ClipboardRead::Fresh(None);
+        }
+        let locked_seq = GetClipboardSequenceNumber();
+        let result = evaluate_clipboard_read(locked_seq, expected_seq, || {
+            read_open_clipboard_unicode()
+        });
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+#[cfg(not(windows))]
+pub fn read_clipboard_text_if_seq(expected_seq: u32) -> ClipboardRead {
+    evaluate_clipboard_read(0, expected_seq, || None)
+}
+
+/// Membaca teks Unicode dari clipboard Windows secara aman dan terbatas.
+#[cfg(windows)]
+pub fn read_clipboard_text() -> Option<String> {
+    use windows::Win32::System::DataExchange::{CloseClipboard, OpenClipboard};
+
     unsafe {
         if OpenClipboard(None).is_err() {
             return None;
         }
-        let result = (|| -> Option<String> {
-            let handle: HANDLE = GetClipboardData(CF_UNICODETEXT_FMT).ok()?;
-            if handle.is_invalid() || handle.0.is_null() {
-                return None;
-            }
-            let hglobal = HGLOBAL(handle.0);
-            let ptr = GlobalLock(hglobal) as *const u16;
-            if ptr.is_null() {
-                return None;
-            }
-            let mut len = 0usize;
-            while len < MAX_CHARS && *ptr.add(len) != 0 {
-                len += 1;
-            }
-            let slice = std::slice::from_raw_parts(ptr, len);
-            let text = String::from_utf16_lossy(slice);
-            let _ = GlobalUnlock(hglobal);
-            if text.trim().is_empty() {
-                None
-            } else {
-                Some(text)
-            }
-        })();
+        let result = read_open_clipboard_unicode();
         let _ = CloseClipboard();
         result
     }
@@ -983,4 +1100,56 @@ pub fn read_clipboard_text() -> Option<String> {
 #[cfg(not(windows))]
 pub fn read_clipboard_text() -> Option<String> {
     None
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn sequence_berubah_sebelum_lock_menolak_pembacaan_clipboard() {
+        let called = Cell::new(false);
+        let res = evaluate_clipboard_read(42, 41, || {
+            called.set(true);
+            Some("clipboard baru".into())
+        });
+        assert_eq!(res, ClipboardRead::Stale);
+        assert!(
+            !called.get(),
+            "read_fn tidak boleh dijalankan jika sequence sudah berubah sebelum lock"
+        );
+    }
+
+    #[test]
+    fn delayed_rendering_diizinkan_saat_sequence_cocok_ketika_terkunci() {
+        let seq = Cell::new(100u32);
+        let locked_seq = seq.get();
+        let res = evaluate_clipboard_read(locked_seq, 100, || {
+            // Simulasikan provider clipboard Windows melakukan delayed rendering saat GetClipboardData
+            seq.set(101);
+            Some("  teks hasil delayed render  ".into())
+        });
+        assert_eq!(
+            res,
+            ClipboardRead::Fresh(Some("teks hasil delayed render".into()))
+        );
+    }
+
+    #[test]
+    fn timeout_instance_pengganti_melampaui_deadline_shutdown_lama() {
+        assert!(
+            REPLACEMENT_WAIT_MS > SHUTDOWN_TIMEOUT_MS,
+            "replacement instance must wait longer than old instance's shutdown flush deadline"
+        );
+    }
+
+    #[test]
+    fn request_quit_dan_take_quit_requested_hanya_sekali_ambil() {
+        let _ = take_quit_requested();
+        assert!(!take_quit_requested());
+        request_quit();
+        assert!(take_quit_requested());
+        assert!(!take_quit_requested());
+    }
 }
