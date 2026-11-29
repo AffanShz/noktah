@@ -75,13 +75,8 @@ impl Noktah {
                 self.last_active_lyric = None;
                 self.mini_prev_lyric = None;
                 self.mini_curr_lyric = None;
-                let _ = self.lyrics_client.tx.send(lyrics_client::Request {
-                    track_id: track,
-                    title: self.media.title.clone(),
-                    artist: self.media.artist.clone(),
-                    duration: self.media.duration_ms / 1000,
-                    album: self.media.album.clone(),
-                });
+                let req = self.build_lyrics_request(track);
+                let _ = self.lyrics_client.tx.send(req);
             }
 
             if !self.media.active {
@@ -98,11 +93,13 @@ impl Noktah {
                 self.lyrics_provider.clear();
                 self.lyrics_for.clear();
                 self.lyrics_synced = false;
+                self.lyrics_req_gen = self.lyrics_req_gen.wrapping_add(1);
             }
         }
 
         while let Ok(result) = self.lyrics_client.rx.try_recv() {
-            if result.track_id == self.lyrics_for {
+            if result.track_id == self.lyrics_for && result.request_id == self.lyrics_req_gen {
+                let first_load = self.lyrics.is_empty();
                 self.lyrics_status = if result.lines.is_empty() {
                     crate::infrastructure::logger::warn(
                         "lyrics",
@@ -110,10 +107,12 @@ impl Noktah {
                     );
                     LyricsStatus::NotFound
                 } else {
-                    crate::infrastructure::logger::info(
-                        "lyrics",
-                        &format!("Lyrics loaded via {}", result.provider),
-                    );
+                    if first_load {
+                        crate::infrastructure::logger::info(
+                            "lyrics",
+                            &format!("Lyrics loaded via {}", result.provider),
+                        );
+                    }
                     LyricsStatus::Found
                 };
                 self.lyrics = result.lines;
@@ -138,6 +137,67 @@ impl Noktah {
 
     pub fn media_cmd(&self, cmd: MediaCmd) {
         let _ = self.music.tx.send(cmd);
+    }
+
+    pub(crate) fn build_lyrics_request(&mut self, track_id: String) -> lyrics_client::Request {
+        self.lyrics_req_gen = self.lyrics_req_gen.wrapping_add(1);
+        lyrics_client::Request {
+            track_id,
+            request_id: self.lyrics_req_gen,
+            title: self.media.title.clone(),
+            artist: self.media.artist.clone(),
+            duration: self.media.duration_ms / 1000,
+            album: self.media.album.clone(),
+            want_romaji: self.settings.lyrics_romaji,
+            want_translate: self.settings.lyrics_translate,
+            target_lang: self
+                .settings
+                .lyrics_translate_lang
+                .resolve(self.settings.language),
+            ai: Some(lyrics_client::AiConfigSnapshot {
+                base_url: self.settings.base_url.clone(),
+                model: self.settings.model.clone(),
+                api_key: self.api_key.clone(),
+                keyless: self.settings.provider.keyless(),
+            }),
+        }
+    }
+
+    /// Memperbarui romaji lokal instan dan meminta worker lirik melengkapi romaji/terjemahan AI.
+    pub(crate) fn refresh_lyrics_enrichment(&mut self) {
+        if self.settings.lyrics_romaji {
+            for line in &mut self.lyrics {
+                let missing = line
+                    .romaji
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none();
+                if missing {
+                    if let Some(ro) = noktah_core::translit::transliterate_line(&line.text) {
+                        line.romaji = Some(ro);
+                    }
+                }
+            }
+        }
+        if self.media.active
+            && self.settings.lyrics_enabled
+            && !self.lyrics_for.is_empty()
+            && (self.settings.lyrics_romaji || self.settings.lyrics_translate)
+        {
+            let for_track = self.lyrics_for.clone();
+            let req = self.build_lyrics_request(for_track);
+            let _ = self.lyrics_client.tx.send(req);
+        }
+    }
+
+    /// Menghapus terjemahan bahasa target sebelumnya saat bahasa target berubah dan meminta muat ulang.
+    pub(crate) fn clear_lyrics_translations_and_refresh(&mut self) {
+        for line in &mut self.lyrics {
+            line.translation = None;
+        }
+        self.lyrics_req_gen = self.lyrics_req_gen.wrapping_add(1);
+        self.refresh_lyrics_enrichment();
     }
 
     pub(crate) fn poll_ai(&mut self) {

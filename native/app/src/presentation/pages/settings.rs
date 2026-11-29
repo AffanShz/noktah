@@ -69,25 +69,25 @@ impl Noktah {
         widgets::section(ui, i18n::t(lang, "settings.language"), &theme);
         widgets::card_group(ui, |ui| {
             ui.horizontal(|ui| {
-                if widgets::chip_button(
-                    ui,
-                    "Indonesia",
-                    self.settings.language == noktah_core::Lang::Id,
-                    &theme,
-                ) {
-                    self.settings.language = noktah_core::Lang::Id;
-                    self.lang = noktah_core::Lang::Id;
-                    self.touch_settings();
-                }
-                if widgets::chip_button(
-                    ui,
-                    "English",
-                    self.settings.language == noktah_core::Lang::En,
-                    &theme,
-                ) {
-                    self.settings.language = noktah_core::Lang::En;
-                    self.lang = noktah_core::Lang::En;
-                    self.touch_settings();
+                for (label, target_lang) in [
+                    ("Indonesia", noktah_core::Lang::Id),
+                    ("English", noktah_core::Lang::En),
+                ] {
+                    if widgets::chip_button(
+                        ui,
+                        label,
+                        self.settings.language == target_lang,
+                        &theme,
+                    ) && self.settings.language != target_lang
+                    {
+                        self.settings.language = target_lang;
+                        self.lang = target_lang;
+                        self.touch_settings();
+                        if self.settings.lyrics_translate_lang == noktah_core::LyricTranslateTarget::App
+                        {
+                            self.clear_lyrics_translations_and_refresh();
+                        }
+                    }
                 }
             });
         });
@@ -664,6 +664,58 @@ impl Noktah {
                     {
                         self.touch_settings();
                     }
+                },
+            );
+            widgets::card_divider(ui);
+            widgets::row_desc(
+                ui,
+                i18n::t(lang, "settings.lyrics_romaji"),
+                i18n::t(lang, "settings.lyrics_romaji_desc"),
+                &theme,
+                |ui| {
+                    if widgets::toggle(ui, &mut self.settings.lyrics_romaji, &theme) {
+                        self.touch_settings();
+                        self.refresh_lyrics_enrichment();
+                    }
+                },
+            );
+            widgets::card_divider(ui);
+            widgets::row_desc(
+                ui,
+                i18n::t(lang, "settings.lyrics_translate"),
+                i18n::t(lang, "settings.lyrics_translate_desc"),
+                &theme,
+                |ui| {
+                    if widgets::toggle(ui, &mut self.settings.lyrics_translate, &theme) {
+                        self.touch_settings();
+                        self.refresh_lyrics_enrichment();
+                    }
+                },
+            );
+            widgets::card_divider(ui);
+            widgets::row_desc(
+                ui,
+                i18n::t(lang, "settings.lyrics_translate_lang"),
+                i18n::t(lang, "settings.lyrics_translate_lang_desc"),
+                &theme,
+                |ui| {
+                    egui::ComboBox::from_id_salt("lyrics_translate_lang")
+                        .selected_text(self.settings.lyrics_translate_lang.label(lang))
+                        .show_ui(ui, |ui| {
+                            for target in noktah_core::LyricTranslateTarget::ALL {
+                                if ui
+                                    .selectable_label(
+                                        self.settings.lyrics_translate_lang == target,
+                                        target.label(lang),
+                                    )
+                                    .clicked()
+                                {
+                                    self.settings.lyrics_translate_lang = target;
+                                    self.touch_settings();
+                                    self.clear_lyrics_translations_and_refresh();
+                                }
+                            }
+                        });
                 },
             );
         });

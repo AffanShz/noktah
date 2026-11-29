@@ -178,6 +178,28 @@ pub const STRINGS: &[(&str, &str, &str)] = &[
         "Base font size for lyrics on the Music page (active line scales up automatically)",
     ),
     ("settings.font_reset", "Atur ulang", "Reset"),
+    ("settings.lyrics_romaji", "Mode Romaji", "Romaji mode"),
+    (
+        "settings.lyrics_romaji_desc",
+        "Tampilkan transliterasi aksara Korea (Hangul) dan Jepang (Kana)",
+        "Show romanized transliteration for Korean (Hangul) and Japanese (Kana)",
+    ),
+    ("settings.lyrics_translate", "Terjemahkan lirik", "Translate lyrics"),
+    (
+        "settings.lyrics_translate_desc",
+        "Tampilkan terjemahan baris lirik dari sumber lirik atau AI",
+        "Show translated lyric lines from lyrics provider or AI",
+    ),
+    (
+        "settings.lyrics_translate_lang",
+        "Bahasa terjemahan",
+        "Translation language",
+    ),
+    (
+        "settings.lyrics_translate_lang_desc",
+        "Pilih bahasa target terjemahan lirik atau ikuti bahasa aplikasi",
+        "Choose target language for lyric translations or follow app language",
+    ),
     ("settings.glass", "Efek kaca", "Glass effect"),
     ("settings.glass_effect", "Jenis kaca", "Glass type"),
     ("settings.ears", "Telinga cair", "Liquid ears"),
