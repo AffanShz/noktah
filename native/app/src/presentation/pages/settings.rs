@@ -69,25 +69,25 @@ impl Noktah {
         widgets::section(ui, i18n::t(lang, "settings.language"), &theme);
         widgets::card_group(ui, |ui| {
             ui.horizontal(|ui| {
-                if widgets::chip_button(
-                    ui,
-                    "Indonesia",
-                    self.settings.language == noktah_core::Lang::Id,
-                    &theme,
-                ) {
-                    self.settings.language = noktah_core::Lang::Id;
-                    self.lang = noktah_core::Lang::Id;
-                    self.touch_settings();
-                }
-                if widgets::chip_button(
-                    ui,
-                    "English",
-                    self.settings.language == noktah_core::Lang::En,
-                    &theme,
-                ) {
-                    self.settings.language = noktah_core::Lang::En;
-                    self.lang = noktah_core::Lang::En;
-                    self.touch_settings();
+                for (label, target_lang) in [
+                    ("Indonesia", noktah_core::Lang::Id),
+                    ("English", noktah_core::Lang::En),
+                ] {
+                    if widgets::chip_button(
+                        ui,
+                        label,
+                        self.settings.language == target_lang,
+                        &theme,
+                    ) && self.settings.language != target_lang
+                    {
+                        self.settings.language = target_lang;
+                        self.lang = target_lang;
+                        self.touch_settings();
+                        if self.settings.lyrics_translate_lang == noktah_core::LyricTranslateTarget::App
+                        {
+                            self.clear_lyrics_translations_and_refresh();
+                        }
+                    }
                 }
             });
         });
@@ -224,9 +224,7 @@ impl Noktah {
                             if self.settings.calendar_ics_path.trim().is_empty() {
                                 self.calendar_error = None;
                             }
-                            self.last_calendar_check = std::time::Instant::now()
-                                .checked_sub(std::time::Duration::from_secs(60))
-                                .unwrap_or_else(std::time::Instant::now);
+                            self.calendar_debounce_at = Some(std::time::Instant::now());
                             self.touch_settings();
                         }
                     },
@@ -384,7 +382,10 @@ impl Noktah {
                 if widgets::chip_button(ui, i18n::t(lang, "settings.preset_export"), false, &theme) {
                     let preset = noktah_core::ThemePreset::from_settings("Custom", &self.settings);
                     if let Ok(json) = preset.to_json_pretty() {
-                        crate::infrastructure::store::save("theme-preset.json", &preset);
+                        let _ = self.bg_io.tx.send(crate::infrastructure::bg_io::BgIoCmd::SaveJson {
+                            name: "theme-preset.json",
+                            raw: json.clone(),
+                        });
                         ui.output_mut(|o| o.copied_text = json);
                         self.banner = Some((
                             i18n::t(lang, "settings.preset_exported").to_string(),
@@ -393,30 +394,12 @@ impl Noktah {
                     }
                 }
                 if widgets::chip_button(ui, i18n::t(lang, "settings.preset_import"), false, &theme) {
-                    let maybe_preset = crate::infrastructure::os::read_clipboard_text()
-                        .and_then(|text| noktah_core::ThemePreset::from_json_str(&text).ok())
-                        .or_else(|| {
-                            let path = crate::infrastructure::store::data_dir().join("theme-preset.json");
-                            std::fs::read_to_string(&path)
-                                .ok()
-                                .and_then(|text| noktah_core::ThemePreset::from_json_str(&text).ok())
+                    let _ = self
+                        .bg_io
+                        .tx
+                        .send(crate::infrastructure::bg_io::BgIoCmd::ImportThemePreset {
+                            epoch: self.settings_epoch,
                         });
-
-                    if let Some(preset) = maybe_preset {
-                        preset.apply_to(&mut self.settings);
-                        self.custom_accent_input =
-                            self.settings.custom_accent_hex.clone().unwrap_or_default();
-                        self.touch_settings();
-                        self.banner = Some((
-                            i18n::t(lang, "settings.preset_imported").to_string(),
-                            std::time::Instant::now(),
-                        ));
-                    } else {
-                        self.banner = Some((
-                            i18n::t(lang, "settings.preset_import_err").to_string(),
-                            std::time::Instant::now(),
-                        ));
-                    }
                 }
             });
         });
@@ -642,6 +625,99 @@ impl Noktah {
                     }
                 },
             );
+            widgets::card_divider(ui);
+            let cur_lyric_px = self.settings.clamped_lyric_font_size();
+            let lyric_desc = format!(
+                "{:.1} px — {}",
+                cur_lyric_px,
+                i18n::t(lang, "settings.lyric_font_size_desc")
+            );
+            widgets::row_desc(
+                ui,
+                i18n::t(lang, "settings.lyric_font_size"),
+                &lyric_desc,
+                &theme,
+                |ui| {
+                    if widgets::chip_button(
+                        ui,
+                        i18n::t(lang, "settings.font_reset"),
+                        false,
+                        &theme,
+                    ) {
+                        self.settings.lyric_font_size =
+                            noktah_core::Settings::DEFAULT_LYRIC_FONT_SIZE;
+                        self.touch_settings();
+                    }
+                    ui.spacing_mut().slider_width = 110.0;
+                    if ui
+                        .add(
+                            egui::Slider::new(
+                                &mut self.settings.lyric_font_size,
+                                noktah_core::Settings::LYRIC_FONT_SIZE_MIN
+                                    ..=noktah_core::Settings::LYRIC_FONT_SIZE_MAX,
+                            )
+                            .step_by(0.5)
+                            .show_value(false)
+                            .trailing_fill(true),
+                        )
+                        .changed()
+                    {
+                        self.touch_settings();
+                    }
+                },
+            );
+            widgets::card_divider(ui);
+            widgets::row_desc(
+                ui,
+                i18n::t(lang, "settings.lyrics_romaji"),
+                i18n::t(lang, "settings.lyrics_romaji_desc"),
+                &theme,
+                |ui| {
+                    if widgets::toggle(ui, &mut self.settings.lyrics_romaji, &theme) {
+                        self.touch_settings();
+                        self.refresh_lyrics_enrichment();
+                    }
+                },
+            );
+            widgets::card_divider(ui);
+            widgets::row_desc(
+                ui,
+                i18n::t(lang, "settings.lyrics_translate"),
+                i18n::t(lang, "settings.lyrics_translate_desc"),
+                &theme,
+                |ui| {
+                    if widgets::toggle(ui, &mut self.settings.lyrics_translate, &theme) {
+                        self.touch_settings();
+                        self.refresh_lyrics_enrichment();
+                    }
+                },
+            );
+            widgets::card_divider(ui);
+            widgets::row_desc(
+                ui,
+                i18n::t(lang, "settings.lyrics_translate_lang"),
+                i18n::t(lang, "settings.lyrics_translate_lang_desc"),
+                &theme,
+                |ui| {
+                    egui::ComboBox::from_id_salt("lyrics_translate_lang")
+                        .selected_text(self.settings.lyrics_translate_lang.label(lang))
+                        .show_ui(ui, |ui| {
+                            for target in noktah_core::LyricTranslateTarget::ALL {
+                                if ui
+                                    .selectable_label(
+                                        self.settings.lyrics_translate_lang == target,
+                                        target.label(lang),
+                                    )
+                                    .clicked()
+                                {
+                                    self.settings.lyrics_translate_lang = target;
+                                    self.touch_settings();
+                                    self.clear_lyrics_translations_and_refresh();
+                                }
+                            }
+                        });
+                },
+            );
         });
 
         // Konten baris compact diatur sekali di sini lewat `draw_mini_row_settings`.
@@ -685,6 +761,41 @@ impl Noktah {
             theme,
             |ui| {
                 if widgets::toggle(ui, &mut self.settings.mini_idle_on_pause, theme) {
+                    self.touch_settings();
+                }
+            },
+        );
+        let cur_mini_scale = self.settings.clamped_mini_font_scale();
+        let mini_scale_desc = format!(
+            "{:.0}% — {}",
+            cur_mini_scale * 100.0,
+            i18n::t(lang, "settings.mini_font_scale_desc")
+        );
+        widgets::row_desc(
+            ui,
+            i18n::t(lang, "settings.mini_font_scale"),
+            &mini_scale_desc,
+            theme,
+            |ui| {
+                if widgets::chip_button(ui, i18n::t(lang, "settings.font_reset"), false, theme) {
+                    self.settings.mini_font_scale =
+                        noktah_core::Settings::DEFAULT_MINI_FONT_SCALE;
+                    self.touch_settings();
+                }
+                ui.spacing_mut().slider_width = 110.0;
+                if ui
+                    .add(
+                        egui::Slider::new(
+                            &mut self.settings.mini_font_scale,
+                            noktah_core::Settings::MINI_FONT_SCALE_MIN
+                                ..=noktah_core::Settings::MINI_FONT_SCALE_MAX,
+                        )
+                        .step_by(0.05)
+                        .show_value(false)
+                        .trailing_fill(true),
+                    )
+                    .changed()
+                {
                     self.touch_settings();
                 }
             },
@@ -998,6 +1109,7 @@ impl Noktah {
                                 .clicked()
                             {
                                 self.settings.switch_provider(p);
+                                self.ask_epoch = self.ask_epoch.wrapping_add(1);
                                 self.touch_settings();
                             }
                         }
@@ -1009,6 +1121,7 @@ impl Noktah {
                     .add(egui::TextEdit::singleline(&mut self.settings.model).desired_width(190.0))
                     .changed()
                 {
+                    self.ask_epoch = self.ask_epoch.wrapping_add(1);
                     self.touch_settings();
                 }
             });
@@ -1043,37 +1156,36 @@ impl Noktah {
 
             widgets::card_divider(ui);
 
-            let mut in_path = *self
-                .hook_path_cached
-                .get_or_insert_with(crate::infrastructure::os::hook_in_user_path);
+            if self.hook_path_cached.is_none() && !self.hook_path_checking {
+                if self
+                    .bg_io
+                    .tx
+                    .send(crate::infrastructure::bg_io::BgIoCmd::CheckHookPath)
+                    .is_ok()
+                {
+                    self.hook_path_checking = true;
+                }
+            }
+            let mut in_path = self.hook_path_cached.unwrap_or(false);
             widgets::row_desc(
                 ui,
                 i18n::t(lang, "settings.hook_path"),
                 i18n::t(lang, "settings.hook_path_desc"),
                 &theme,
                 |ui| {
-                    if widgets::toggle(ui, &mut in_path, &theme) {
-                        match crate::infrastructure::os::set_hook_in_user_path(in_path) {
-                            Ok(()) => {
-                                self.hook_path_cached = Some(in_path);
-                                let msg_key = if in_path {
-                                    "settings.hook_path_added"
-                                } else {
-                                    "settings.hook_path_removed"
-                                };
-                                self.banner = Some((
-                                    i18n::t(lang, msg_key).to_string(),
-                                    std::time::Instant::now(),
-                                ));
-                            }
-                            Err(err) => {
-                                self.hook_path_cached =
-                                    Some(crate::infrastructure::os::hook_in_user_path());
-                                self.banner = Some((
-                                    format!("PATH: {err}"),
-                                    std::time::Instant::now(),
-                                ));
-                            }
+                    let toggled = ui
+                        .add_enabled_ui(!self.hook_path_busy && !self.hook_path_checking, |ui| {
+                            widgets::toggle(ui, &mut in_path, &theme)
+                        })
+                        .inner;
+                    if toggled {
+                        if self
+                            .bg_io
+                            .tx
+                            .send(crate::infrastructure::bg_io::BgIoCmd::SetHookPath(in_path))
+                            .is_ok()
+                        {
+                            self.hook_path_busy = true;
                         }
                     }
                 },
@@ -1445,22 +1557,7 @@ impl Noktah {
             }
 
             if let Some((exe, hook)) = apply_staged {
-                if self.save_at.is_some() {
-                    crate::infrastructure::store::save("settings.json", &self.settings);
-                    self.save_at = None;
-                }
-                if self.notes_save_at.is_some() {
-                    crate::infrastructure::store::save("notes.json", &self.scratchpad);
-                    self.notes_save_at = None;
-                }
-                match crate::infrastructure::updater::apply_staged_and_restart(&exe, hook.as_deref()) {
-                    Ok(()) => {
-                        std::process::exit(0);
-                    }
-                    Err(err) => {
-                        self.update_status = UpdateStatus::Error(err);
-                    }
-                }
+                self.begin_shutdown(Some((exe, hook)));
             }
         });
 
@@ -1468,7 +1565,12 @@ impl Noktah {
         widgets::card_group(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if widgets::chip_button(ui, i18n::t(lang, "settings.export"), false, &theme) {
-                    crate::infrastructure::store::save("settings-export.json", &self.settings);
+                    if let Ok(raw) = serde_json::to_string_pretty(&self.settings) {
+                        let _ = self.bg_io.tx.send(crate::infrastructure::bg_io::BgIoCmd::SaveJson {
+                            name: "settings-export.json",
+                            raw,
+                        });
+                    }
                     self.banner = Some((
                         i18n::t(lang, "settings.exported").to_string(),
                         std::time::Instant::now(),
@@ -1476,7 +1578,13 @@ impl Noktah {
                 }
                 if widgets::chip_button(ui, i18n::t(lang, "settings.import"), false, &theme) {
                     let path = crate::infrastructure::store::data_dir().join("settings-export.json");
-                    self.import_settings_from_path(&path);
+                    let _ = self
+                        .bg_io
+                        .tx
+                        .send(crate::infrastructure::bg_io::BgIoCmd::ImportSettings {
+                            path,
+                            epoch: self.settings_epoch,
+                        });
                 }
                 let confirming = self
                     .confirm_reset_at
@@ -1494,7 +1602,14 @@ impl Noktah {
                     if !confirming {
                         self.confirm_reset_at = Some(std::time::Instant::now());
                     } else {
-                        crate::infrastructure::store::wipe();
+                        self.settings_epoch = self.settings_epoch.wrapping_add(1);
+                        self.ask_epoch = self.ask_epoch.wrapping_add(1);
+                        let _ = self.bg_io.tx.send(crate::infrastructure::bg_io::BgIoCmd::WipeData);
+                        self.glass_gen = self.glass_gen.wrapping_add(1);
+                        let _ = self
+                            .blur_worker
+                            .tx
+                            .send(crate::infrastructure::blur::BlurCmd::ClearCache);
                         self.settings = noktah_core::Settings::default();
                         self.todos.clear();
                         self.scratchpad = noktah_core::model::Scratchpad::default();
@@ -1511,9 +1626,11 @@ impl Noktah {
                         self.calendar_events.clear();
                         self.calendar_error = None;
                         self.calendar_path.clear();
+                        self.calendar_debounce_at = None;
                         self.custom_accent_input.clear();
                         self.glass_tex = None;
-                        self.glass_raw_capture = None;
+                        self.glass_has_capture = false;
+                        self.glass_in_flight = false;
                         self.confirm_reset_at = None;
                         self.touch_settings();
                         self.banner = Some((
@@ -1530,12 +1647,10 @@ impl Noktah {
             ui.horizontal_wrapped(|ui| {
                 if widgets::chip_button(ui, i18n::t(lang, "settings.open_data_dir"), false, &theme)
                 {
-                    let dir = crate::infrastructure::store::data_dir();
-                    let _ = std::fs::create_dir_all(&dir);
-                    #[cfg(windows)]
-                    {
-                        let _ = std::process::Command::new("explorer").arg(&dir).spawn();
-                    }
+                    let _ = self
+                        .bg_io
+                        .tx
+                        .send(crate::infrastructure::bg_io::BgIoCmd::OpenDataDir);
                 }
 
                 let toggle_label = if self.show_diag_logs {
@@ -1546,36 +1661,52 @@ impl Noktah {
                 if widgets::chip_button(ui, toggle_label, self.show_diag_logs, &theme) {
                     self.show_diag_logs = !self.show_diag_logs;
                     if self.show_diag_logs {
-                        self.diag_logs_cache = crate::infrastructure::logger::tail_lines(200);
+                        let _ = self
+                            .bg_io
+                            .tx
+                            .send(crate::infrastructure::bg_io::BgIoCmd::ReadDiagLogs {
+                                max_lines: 200,
+                                copy_to_clipboard: false,
+                            });
                     }
                 }
 
                 if self.show_diag_logs
                     && widgets::chip_button(ui, i18n::t(lang, "common.refresh"), false, &theme)
                 {
-                    self.diag_logs_cache = crate::infrastructure::logger::tail_lines(200);
+                    let _ = self
+                        .bg_io
+                        .tx
+                        .send(crate::infrastructure::bg_io::BgIoCmd::ReadDiagLogs {
+                            max_lines: 200,
+                            copy_to_clipboard: false,
+                        });
                 }
 
                 if widgets::chip_button(ui, i18n::t(lang, "settings.copy_logs"), false, &theme) {
-                    let logs = if self.diag_logs_cache.is_empty() {
-                        crate::infrastructure::logger::tail_lines(200)
+                    if self.diag_logs_cache.is_empty() {
+                        let _ = self
+                            .bg_io
+                            .tx
+                            .send(crate::infrastructure::bg_io::BgIoCmd::ReadDiagLogs {
+                                max_lines: 200,
+                                copy_to_clipboard: true,
+                            });
                     } else {
-                        self.diag_logs_cache.clone()
-                    };
-                    ui.output_mut(|o| o.copied_text = logs);
-                    self.banner = Some((
-                        i18n::t(lang, "settings.logs_copied").into(),
-                        std::time::Instant::now(),
-                    ));
+                        let logs = self.diag_logs_cache.clone();
+                        ui.output_mut(|o| o.copied_text = logs);
+                        self.banner = Some((
+                            i18n::t(lang, "settings.logs_copied").into(),
+                            std::time::Instant::now(),
+                        ));
+                    }
                 }
 
                 if widgets::chip_button(ui, i18n::t(lang, "settings.clear_logs"), false, &theme) {
-                    crate::infrastructure::logger::clear();
-                    self.diag_logs_cache.clear();
-                    self.banner = Some((
-                        i18n::t(lang, "settings.logs_cleared").into(),
-                        std::time::Instant::now(),
-                    ));
+                    let _ = self
+                        .bg_io
+                        .tx
+                        .send(crate::infrastructure::bg_io::BgIoCmd::ClearDiagLogs);
                 }
             });
 

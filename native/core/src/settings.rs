@@ -236,6 +236,51 @@ fn default_hover_delay() -> u32 {
     240
 }
 
+fn default_mini_font_scale() -> f32 {
+    Settings::DEFAULT_MINI_FONT_SCALE
+}
+
+fn default_lyric_font_size() -> f32 {
+    Settings::DEFAULT_LYRIC_FONT_SIZE
+}
+
+/// Pilihan bahasa target untuk terjemahan lirik.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LyricTranslateTarget {
+    #[default]
+    App,
+    Id,
+    En,
+}
+
+impl LyricTranslateTarget {
+    pub const ALL: [LyricTranslateTarget; 3] = [
+        LyricTranslateTarget::App,
+        LyricTranslateTarget::Id,
+        LyricTranslateTarget::En,
+    ];
+
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (LyricTranslateTarget::App, Lang::Id) => "Ikuti aplikasi",
+            (LyricTranslateTarget::App, Lang::En) => "Follow app language",
+            (LyricTranslateTarget::Id, Lang::Id) => "Indonesia",
+            (LyricTranslateTarget::Id, Lang::En) => "Indonesian",
+            (LyricTranslateTarget::En, Lang::Id) => "Inggris",
+            (LyricTranslateTarget::En, Lang::En) => "English",
+        }
+    }
+
+    pub fn resolve(self, ui_lang: Lang) -> Lang {
+        match self {
+            LyricTranslateTarget::App => ui_lang,
+            LyricTranslateTarget::Id => Lang::Id,
+            LyricTranslateTarget::En => Lang::En,
+        }
+    }
+}
+
 /// Pilihan halaman bawaan saat panel notch dibuka.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -447,6 +492,21 @@ pub struct Settings {
     /// Menerima custom status tile dari noktah-hook.
     #[serde(default = "default_true")]
     pub custom_tiles_enabled: bool,
+    /// Skala ukuran font untuk elemen baris minimized / pill (`0.80 ..= 1.25`).
+    #[serde(default = "default_mini_font_scale")]
+    pub mini_font_scale: f32,
+    /// Ukuran font dasar lirik pada halaman Musik expand (`11.0 ..= 20.0 px`).
+    #[serde(default = "default_lyric_font_size")]
+    pub lyric_font_size: f32,
+    /// Tampilkan transliterasi Romaji untuk lirik Korea (Hangul) / Jepang (Kana).
+    #[serde(default)]
+    pub lyrics_romaji: bool,
+    /// Tampilkan terjemahan lirik lagu.
+    #[serde(default)]
+    pub lyrics_translate: bool,
+    /// Target bahasa terjemahan lirik (`app` mengikuti bahasa aplikasi).
+    #[serde(default)]
+    pub lyrics_translate_lang: LyricTranslateTarget,
 }
 
 impl Default for Settings {
@@ -512,6 +572,11 @@ impl Default for Settings {
             glass_specular: 0.0,
             glass_blur_radius: 3,
             glass_saturation: 1.35,
+            mini_font_scale: Self::DEFAULT_MINI_FONT_SCALE,
+            lyric_font_size: Self::DEFAULT_LYRIC_FONT_SIZE,
+            lyrics_romaji: false,
+            lyrics_translate: false,
+            lyrics_translate_lang: LyricTranslateTarget::App,
         }
     }
 }
@@ -548,6 +613,33 @@ impl MiniPreset {
 }
 
 impl Settings {
+    pub const DEFAULT_MINI_FONT_SCALE: f32 = 1.0;
+    pub const MINI_FONT_SCALE_MIN: f32 = 0.80;
+    pub const MINI_FONT_SCALE_MAX: f32 = 1.25;
+    pub const DEFAULT_LYRIC_FONT_SIZE: f32 = 13.5;
+    pub const LYRIC_FONT_SIZE_MIN: f32 = 11.0;
+    pub const LYRIC_FONT_SIZE_MAX: f32 = 20.0;
+
+    /// Mengembalikan skala font mode minimize yang sudah di-clamp pada rentang aman.
+    pub fn clamped_mini_font_scale(&self) -> f32 {
+        clamp_finite(
+            self.mini_font_scale,
+            Self::MINI_FONT_SCALE_MIN,
+            Self::MINI_FONT_SCALE_MAX,
+            Self::DEFAULT_MINI_FONT_SCALE,
+        )
+    }
+
+    /// Mengembalikan ukuran dasar font lirik expand yang sudah di-clamp pada rentang aman.
+    pub fn clamped_lyric_font_size(&self) -> f32 {
+        clamp_finite(
+            self.lyric_font_size,
+            Self::LYRIC_FONT_SIZE_MIN,
+            Self::LYRIC_FONT_SIZE_MAX,
+            Self::DEFAULT_LYRIC_FONT_SIZE,
+        )
+    }
+
     /// Memakai penyedia baru sekaligus menimpa model dan alamat dasarnya.
     pub fn switch_provider(&mut self, provider: Provider) {
         self.provider = provider;
@@ -691,11 +783,9 @@ impl Settings {
             0.0
         };
         self.glass_blur_radius = self.glass_blur_radius.clamp(1, 5);
-        self.glass_saturation = if self.glass_saturation.is_finite() {
-            self.glass_saturation.clamp(0.8, 2.0)
-        } else {
-            1.35
-        };
+        self.glass_saturation = clamp_finite(self.glass_saturation, 0.8, 2.0, 1.35);
+        self.mini_font_scale = self.clamped_mini_font_scale();
+        self.lyric_font_size = self.clamped_lyric_font_size();
         if let Some(raw) = &self.custom_accent_hex {
             if let Some(rgb) = crate::theme_preset::parse_hex_rgb(raw) {
                 self.custom_accent_hex = Some(crate::theme_preset::format_hex_rgb(rgb));
@@ -999,5 +1089,66 @@ mod tests {
         let dari_kosong: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(dari_kosong.default_page, DefaultPage::LastOpened);
         assert!(dari_kosong.focus_dnd);
+    }
+
+    #[test]
+    fn custom_font_size_defaults_compat_and_sanitize() {
+        let def = Settings::default();
+        assert_eq!(def.mini_font_scale, 1.0);
+        assert_eq!(def.lyric_font_size, 13.5);
+
+        let legacy: Settings = serde_json::from_str(r#"{"city":"Bandung"}"#).unwrap();
+        assert_eq!(legacy.mini_font_scale, 1.0);
+        assert_eq!(legacy.lyric_font_size, 13.5);
+
+        let mut s = Settings::default();
+        s.mini_font_scale = f32::NAN;
+        s.lyric_font_size = f32::INFINITY;
+        s.sanitize();
+        assert_eq!(s.mini_font_scale, 1.0);
+        assert_eq!(s.lyric_font_size, 13.5);
+
+        s.mini_font_scale = f32::NEG_INFINITY;
+        s.lyric_font_size = f32::NAN;
+        s.sanitize();
+        assert_eq!(s.mini_font_scale, 1.0);
+        assert_eq!(s.lyric_font_size, 13.5);
+
+        s.mini_font_scale = 0.25;
+        s.lyric_font_size = 4.0;
+        s.sanitize();
+        assert_eq!(s.mini_font_scale, Settings::MINI_FONT_SCALE_MIN);
+        assert_eq!(s.lyric_font_size, Settings::LYRIC_FONT_SIZE_MIN);
+
+        s.mini_font_scale = 2.5;
+        s.lyric_font_size = 42.0;
+        s.sanitize();
+        assert_eq!(s.mini_font_scale, Settings::MINI_FONT_SCALE_MAX);
+        assert_eq!(s.lyric_font_size, Settings::LYRIC_FONT_SIZE_MAX);
+    }
+
+    #[test]
+    fn lyrics_romaji_translate_defaults_and_target_resolution() {
+        let s = Settings::default();
+        assert!(!s.lyrics_romaji);
+        assert!(!s.lyrics_translate);
+        assert_eq!(s.lyrics_translate_lang, LyricTranslateTarget::App);
+        assert_eq!(s.lyrics_translate_lang.resolve(Lang::Id), Lang::Id);
+        assert_eq!(s.lyrics_translate_lang.resolve(Lang::En), Lang::En);
+        assert_eq!(LyricTranslateTarget::Id.resolve(Lang::En), Lang::Id);
+        assert_eq!(LyricTranslateTarget::En.resolve(Lang::Id), Lang::En);
+
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.lyrics_romaji);
+        assert!(!legacy.lyrics_translate);
+        assert_eq!(legacy.lyrics_translate_lang, LyricTranslateTarget::App);
+    }
+}
+
+fn clamp_finite(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback
     }
 }

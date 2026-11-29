@@ -91,7 +91,7 @@ fn setup_panic_logger() {
             let _ = f.write_all(log_line.as_bytes());
         }
 
-        infrastructure::logger::error(
+        infrastructure::logger::error_sync(
             "panic",
             &format!("thread '{}' at {}: {}", thread_name, location, payload),
         );

@@ -31,14 +31,14 @@ impl Noktah {
     /// selalu mengembalikan `None` agar memory trim saat idle tidak langsung memicu
     /// tangkap layar ulang di frame berikutnya.
     pub(crate) fn blur_capture_action(&self) -> BlurCaptureAction {
-        if !self.settings.glass_effect.uses_blur() {
+        if !self.settings.glass_effect.uses_blur() || self.glass_in_flight {
             return BlurCaptureAction::None;
         }
-        if self.open.target > 0.5 && (self.open.pos < 0.1 || self.glass_raw_capture.is_none()) {
+        if self.open.target > 0.5 && (self.open.pos < 0.1 || !self.glass_has_capture) {
             BlurCaptureAction::CaptureFresh
         } else if self.glass_dirty
             && (self.open.target > 0.5 || self.open.pos > 0.05)
-            && self.glass_raw_capture.is_some()
+            && self.glass_has_capture
         {
             BlurCaptureAction::ReprocessCached
         } else {
@@ -236,9 +236,24 @@ impl Noktah {
             }
         }
 
+        // Bangun tepat saat debounce input kalender .ics selesai (400 ms).
+        if let Some(at) = self.calendar_debounce_at {
+            let elapsed = at.elapsed();
+            let rem = Duration::from_millis(400)
+                .saturating_sub(elapsed)
+                .max(Duration::from_millis(16));
+            if rem < tunggu {
+                tunggu = rem;
+            }
+        }
+
         // Bangun lebih awal jika belum di-trim saat pertama kali masuk kondisi tertutup stabil
         if !self.trimmed && self.open.pos < 0.01 && !self.show_settings {
             tunggu = tunggu.min(Duration::from_millis(3200));
+        }
+
+        if self.shutdown_pending {
+            tunggu = tunggu.min(Duration::from_millis(50));
         }
 
         tunggu
@@ -288,13 +303,46 @@ impl Noktah {
             visuals.window_stroke = egui::Stroke::NONE;
 
             ctx.set_visuals(visuals);
-            crate::presentation::fonts::install(ctx);
+            crate::presentation::fonts::install_bundled(ctx);
+        }
+
+        if let Some(loaded) = self
+            .cjk_fonts_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok())
+        {
+            self.cjk_fonts_rx = None;
+            crate::presentation::fonts::apply_cjk_fallbacks(ctx, loaded);
         }
 
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32().clamp(0.0, 1.0 / 20.0);
         self.last_frame = now;
         self.frames += 1;
+
+        let quit_requested = match &self.quit_flag {
+            Some(flag) => flag.swap(false, Ordering::AcqRel),
+            None => crate::infrastructure::os::take_quit_requested(),
+        };
+        if quit_requested {
+            self.begin_shutdown(None);
+        }
+        if self.shutdown_pending {
+            self.poll_bg_io(ctx);
+            self.handle_shutdown_timeout(now);
+            if self.shutdown_pending {
+                ctx.request_repaint_after(Duration::from_millis(25));
+                return;
+            }
+            if self.allow_force_quit_until.is_none()
+                && !matches!(
+                    self.update_status,
+                    crate::infrastructure::updater::UpdateStatus::Error(_)
+                )
+            {
+                return;
+            }
+        }
 
         // Periksa status daya / baterai setiap 4 detik
         if self.last_power_check.elapsed() >= Duration::from_secs(4) {
@@ -675,6 +723,7 @@ impl Noktah {
         self.poll_calendar();
         self.poll_audio_device();
         self.poll_file_drop(ctx);
+        self.poll_bg_io(ctx);
 
         // Pembaruan fisika & ekspresi mascot Noki
         if self.mascot_visible()
@@ -717,49 +766,70 @@ impl Noktah {
             self.banner = None;
         }
 
-        // Mode Kaca: tangkap layar dan kaburkan untuk latar panel notch
+        // Tarik hasil blur latar belakang dari worker thread jika sudah siap dan cocok generasi
+        while let Ok(out) = self.blur_worker.rx.try_recv() {
+            if out.generation != self.glass_gen {
+                continue;
+            }
+            self.glass_in_flight = false;
+            self.glass_has_capture = out.has_capture;
+            if let Some(img) = out.image {
+                self.glass_tex = Some(ctx.load_texture(
+                    "glass-bg",
+                    img,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+        }
+
+        // Mode Kaca: tangkap layar dan kaburkan di worker thread untuk latar panel notch
         if !self.settings.glass_effect.uses_blur() {
+            if self.glass_has_capture || self.glass_tex.is_some() || self.glass_in_flight {
+                self.glass_gen = self.glass_gen.wrapping_add(1);
+                let _ = self
+                    .blur_worker
+                    .tx
+                    .send(crate::infrastructure::blur::BlurCmd::ClearCache);
+            }
             self.glass_tex = None;
-            self.glass_raw_capture = None;
+            self.glass_has_capture = false;
+            self.glass_in_flight = false;
             self.glass_dirty = false;
         } else {
             match self.blur_capture_action() {
                 BlurCaptureAction::CaptureFresh => {
                     if let Some((x, y, w, h)) = crate::infrastructure::platform::window_rect() {
-                        if let Some((dw, dh, raw)) =
-                            crate::infrastructure::blur::capture_raw(x, y, w, h)
+                        if self
+                            .blur_worker
+                            .tx
+                            .send(crate::infrastructure::blur::BlurCmd::CaptureAndProcess {
+                                generation: self.glass_gen,
+                                x,
+                                y,
+                                w,
+                                h,
+                                passes: self.settings.glass_blur_radius,
+                                saturation: self.settings.glass_saturation,
+                            })
+                            .is_ok()
                         {
-                            let img = crate::infrastructure::blur::process_raw(
-                                dw,
-                                dh,
-                                &raw,
-                                self.settings.glass_blur_radius,
-                                self.settings.glass_saturation,
-                            );
-                            self.glass_tex = Some(ctx.load_texture(
-                                "glass-bg",
-                                img,
-                                egui::TextureOptions::LINEAR,
-                            ));
-                            self.glass_raw_capture = Some((dw, dh, raw));
+                            self.glass_in_flight = true;
                         }
                     }
                     self.glass_dirty = false;
                 }
                 BlurCaptureAction::ReprocessCached => {
-                    if let Some((dw, dh, ref raw)) = self.glass_raw_capture {
-                        let img = crate::infrastructure::blur::process_raw(
-                            dw,
-                            dh,
-                            raw,
-                            self.settings.glass_blur_radius,
-                            self.settings.glass_saturation,
-                        );
-                        self.glass_tex = Some(ctx.load_texture(
-                            "glass-bg",
-                            img,
-                            egui::TextureOptions::LINEAR,
-                        ));
+                    if self
+                        .blur_worker
+                        .tx
+                        .send(crate::infrastructure::blur::BlurCmd::Reprocess {
+                            generation: self.glass_gen,
+                            passes: self.settings.glass_blur_radius,
+                            saturation: self.settings.glass_saturation,
+                        })
+                        .is_ok()
+                    {
+                        self.glass_in_flight = true;
                     }
                     self.glass_dirty = false;
                 }
@@ -809,7 +879,13 @@ impl Noktah {
             let since = *self.idle_since.get_or_insert(now);
             if since.elapsed() >= Duration::from_millis(3000) && !self.trimmed {
                 crate::infrastructure::os::trim_working_set();
-                self.glass_raw_capture = None;
+                self.glass_gen = self.glass_gen.wrapping_add(1);
+                let _ = self
+                    .blur_worker
+                    .tx
+                    .send(crate::infrastructure::blur::BlurCmd::ClearCache);
+                self.glass_has_capture = false;
+                self.glass_in_flight = false;
                 self.trimmed = true;
             }
         } else {
@@ -841,7 +917,8 @@ mod tests {
         app.settings.glass_effect = GlassEffect::Full;
         app.open.target = 0.0;
         app.open.pos = 0.0;
-        app.glass_raw_capture = None;
+        app.glass_has_capture = false;
+        app.glass_in_flight = false;
         app.trimmed = true;
         app.glass_dirty = false;
         assert_eq!(app.blur_capture_action(), BlurCaptureAction::None);
@@ -857,17 +934,70 @@ mod tests {
 
         // Already open with cached capture and glass_dirty triggers ReprocessCached (no recapture).
         app.open.pos = 1.0;
-        app.glass_raw_capture = Some((4, 4, vec![0; 64]));
+        app.glass_has_capture = true;
         app.glass_dirty = true;
         assert_eq!(app.blur_capture_action(), BlurCaptureAction::ReprocessCached);
+
+        // While a blur job is in flight, never spawn duplicate work.
+        app.glass_in_flight = true;
+        assert_eq!(app.blur_capture_action(), BlurCaptureAction::None);
+        app.glass_in_flight = false;
 
         // Open with clean cache triggers None.
         app.glass_dirty = false;
         assert_eq!(app.blur_capture_action(), BlurCaptureAction::None);
 
         // Open with missing cache triggers CaptureFresh.
-        app.glass_raw_capture = None;
+        app.glass_has_capture = false;
         assert_eq!(app.blur_capture_action(), BlurCaptureAction::CaptureFresh);
+    }
+
+    #[test]
+    fn stale_blur_output_after_clear_cache_is_ignored() {
+        use crate::infrastructure::blur::{BlurHandle, BlurOutput};
+        use std::sync::mpsc::channel;
+
+        let ctx = egui::Context::default();
+        let hover = Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        app.settings.glass_effect = GlassEffect::Full;
+        app.settings.calendar_enabled = false;
+        app.settings.audio_hud_enabled = false;
+
+        let (cmd_tx, _cmd_rx) = channel();
+        let (out_tx, out_rx) = channel();
+        app.blur_worker = BlurHandle {
+            tx: cmd_tx,
+            rx: out_rx,
+        };
+
+        // Simulasikan ClearCache saat trim / mode kaca dimatikan sehingga glass_gen naik ke 1.
+        app.glass_gen = 1;
+        app.glass_has_capture = false;
+        app.glass_in_flight = false;
+
+        // Output dari job generasi 0 tiba terlambat setelah ClearCache.
+        let img = egui::ColorImage::new([4, 4], egui::Color32::WHITE);
+        out_tx
+            .send(BlurOutput {
+                generation: 0,
+                image: Some(img),
+                has_capture: true,
+            })
+            .unwrap();
+
+        let _ = ctx.run(Default::default(), |ctx| {
+            app.update_frame(ctx);
+        });
+
+        assert!(
+            !app.glass_has_capture,
+            "BlurOutput generasi lama setelah ClearCache harus diabaikan"
+        );
+        assert!(
+            app.glass_tex.is_none(),
+            "tekstur kaca tidak boleh dipasang dari output generasi lama"
+        );
     }
 
     #[test]

@@ -475,7 +475,13 @@ impl Noktah {
                         self.media.position_ms + self.settings.lyric_offset_ms,
                     )
                     .and_then(|i| self.lyrics.get(i))
-                    .map(|l| l.text.as_str());
+                    .map(|l| {
+                        lrc::display_for_mini(
+                            l,
+                            self.settings.lyrics_romaji,
+                            self.settings.lyrics_translate,
+                        )
+                    });
 
                     if lyric != self.mini_curr_lyric.as_deref() {
                         self.mini_prev_lyric = self.mini_curr_lyric.take();

@@ -5,7 +5,6 @@
 //! penulisan.
 
 use serde::de::DeserializeOwned;
-use serde::Serialize;
 use std::path::{Path, PathBuf};
 
 pub fn data_dir() -> PathBuf {
@@ -49,15 +48,18 @@ pub fn load<T: DeserializeOwned + Default>(name: &str) -> T {
     }
 }
 
-pub fn save<T: Serialize>(name: &str, value: &T) {
-    let path = path_for(name);
+/// Menulis payload string JSON yang sudah diserialisasi secara atomik ke direktori tertentu via `.tmp`.
+pub fn save_raw_in(dir: &Path, name: &str, raw: &str) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let path = dir.join(name);
     let tmp = path.with_extension("tmp");
-    let Ok(raw) = serde_json::to_string_pretty(value) else {
-        return;
-    };
-    if std::fs::write(&tmp, raw).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
-    }
+    std::fs::write(&tmp, raw).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+}
+
+/// Menulis payload string JSON yang sudah diserialisasi secara atomik via `.tmp`.
+pub fn save_raw(name: &str, raw: &str) -> Result<(), String> {
+    save_raw_in(&data_dir(), name, raw)
 }
 
 /// Menghapus semua data milik aplikasi (dipakai tombol "Hapus semua data").

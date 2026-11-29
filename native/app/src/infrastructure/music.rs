@@ -17,11 +17,71 @@ pub enum Cmd {
     Seek(i64),
 }
 
+#[derive(Clone)]
+pub struct DecodedArt {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+    pub dominant: Option<[u8; 3]>,
+}
+
 pub struct Update {
     pub state: MediaState,
-    pub art: Option<Vec<u8>>,
+    pub art: Option<DecodedArt>,
     /// Penanda lagu, supaya artwork hanya diambil sekali per lagu.
     pub track_id: String,
+}
+
+/// Dekode byte sampul SMTC, resize maksimal 256×256, dan ekstraksi warna dominan
+/// di background worker agar UI thread tidak memblokir saat pergantian lagu.
+pub fn decode_art_bytes(bytes: &[u8]) -> Option<DecodedArt> {
+    let img = image::load_from_memory(bytes)
+        .ok()?
+        .thumbnail(256, 256)
+        .to_rgba8();
+    let dominant = extract_vibrant_rgb(&img);
+    let width = img.width() as usize;
+    let height = img.height() as usize;
+    Some(DecodedArt {
+        width,
+        height,
+        rgba: img.into_raw(),
+        dominant,
+    })
+}
+
+/// Ekstraksi warna aksen paling hidup dari sampul album (Mochy-Music AlbumGradient).
+pub fn extract_vibrant_rgb(img: &image::RgbaImage) -> Option<[u8; 3]> {
+    let mut best_score = 0.0_f32;
+    let mut best_color = None;
+
+    for pixel in img.pixels().step_by(4) {
+        let r = pixel[0] as f32 / 255.0;
+        let g = pixel[1] as f32 / 255.0;
+        let b = pixel[2] as f32 / 255.0;
+        let a = pixel[3] as f32 / 255.0;
+        if a < 0.6 {
+            continue;
+        }
+
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let delta = max - min;
+        let v = max;
+        let s = if max > 0.0 { delta / max } else { 0.0 };
+
+        if v < 0.28 || s < 0.28 || v > 0.98 {
+            continue;
+        }
+
+        let score = s * 1.8 + (v - 0.55).abs().mul_add(-0.6, 0.8);
+        if score > best_score {
+            best_score = score;
+            best_color = Some([pixel[0], pixel[1], pixel[2]]);
+        }
+    }
+
+    best_color
 }
 
 pub struct MusicHandle {
@@ -115,7 +175,7 @@ fn run(ctx: egui::Context, tx: Sender<Update>, rx: Receiver<Cmd>) {
         let track_id = format!("{}|{}", state.title, state.artist);
         let art = if state.active && track_id != last_art_for {
             last_art_for = track_id.clone();
-            unsafe { read_art(manager.as_ref()) }
+            unsafe { read_art(manager.as_ref()) }.and_then(|bytes| decode_art_bytes(&bytes))
         } else {
             None
         };
@@ -265,4 +325,26 @@ unsafe fn read_art(
     let mut buffer = vec![0u8; size as usize];
     reader.ReadBytes(&mut buffer).ok()?;
     Some(buffer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_art_bytes_mengekstrak_rgba_dan_warna_dominan() {
+        let mut img = image::RgbaImage::new(400, 400);
+        for px in img.pixels_mut() {
+            *px = image::Rgba([0x20, 0x90, 0xE0, 0xFF]);
+        }
+        let mut png_bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut png_bytes, image::ImageFormat::Png)
+            .unwrap();
+
+        let decoded = decode_art_bytes(&png_bytes.into_inner()).expect("PNG harus terdekode");
+        assert!(decoded.width <= 256 && decoded.height <= 256);
+        assert_eq!(decoded.rgba.len(), decoded.width * decoded.height * 4);
+        assert_eq!(decoded.dominant, Some([0x20, 0x90, 0xE0]));
+    }
 }

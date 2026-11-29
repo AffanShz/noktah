@@ -580,9 +580,11 @@ mod tests {
         let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
         app.current_page = NotchPage::Music;
         app.lyrics = (0..12)
-            .map(|i| noktah_core::lrc::LrcLine {
-                time: i as f64 * 10.0,
-                text: format!("baris lirik {i} untuk menguji hit-test"),
+            .map(|i| {
+                noktah_core::lrc::LrcLine::new(
+                    i as f64 * 10.0,
+                    format!("baris lirik {i} untuk menguji hit-test"),
+                )
             })
             .collect();
         app.media.active = true;
@@ -735,10 +737,7 @@ mod tests {
         app.lyrics = teks
             .iter()
             .enumerate()
-            .map(|(i, t)| noktah_core::lrc::LrcLine {
-                time: (i as f64 + 1.0) * 10.0,
-                text: (*t).to_string(),
-            })
+            .map(|(i, t)| noktah_core::lrc::LrcLine::new((i as f64 + 1.0) * 10.0, *t))
             .collect();
 
         let area = Rect::from_min_size(
@@ -1379,33 +1378,52 @@ mod tests {
     #[test]
     fn test_audio_device_hud_dan_focus_dnd() {
         use crate::app::Noktah;
-        use std::time::Instant;
 
         let ctx = egui::Context::default();
         let hover = crate::infrastructure::platform::Hover::new(false);
         let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        let (dev_tx, dev_rx) = std::sync::mpsc::channel();
+        app.bands.device_rx = dev_rx;
         app.settings = noktah_core::Settings::default();
         app.settings.audio_hud_enabled = true;
         app.settings.focus_dnd = true;
+        app.last_audio_dev_name = None;
 
-        // Simulasi deteksi pergantian perangkat audio saat DND tidak aktif
-        app.last_audio_dev_name = Some("speakers-guid".into());
-        let new_dev_id = "headphones-bluetooth-guid".to_string();
-        if app.last_audio_dev_name.as_deref() != Some(&new_dev_id) && !app.is_focus_dnd_active() {
-            app.banner = Some(("🎧 Output audio beralih".into(), Instant::now()));
-        }
-        assert!(app.banner.is_some());
-        assert_eq!(app.banner.as_ref().unwrap().0, "🎧 Output audio beralih");
+        // Perangkat pertama hanya mengisi baseline tanpa banner
+        dev_tx.send("speakers-guid".to_string()).unwrap();
+        app.poll_audio_device();
+        assert_eq!(app.last_audio_dev_name.as_deref(), Some("speakers-guid"));
+        assert!(app.banner.is_none());
 
-        // Saat fokus DND aktif, banner audio ditahan
+        // Pergantian perangkat nyata saat Focus DND tidak aktif menampilkan banner
+        dev_tx.send("headphones-bluetooth-guid".to_string()).unwrap();
+        app.poll_audio_device();
+        assert_eq!(
+            app.last_audio_dev_name.as_deref(),
+            Some("headphones-bluetooth-guid")
+        );
+        assert_eq!(
+            app.banner.as_ref().map(|(msg, _)| msg.as_str()),
+            Some("🎧 Output audio beralih")
+        );
+
+        // Saat Focus DND aktif, banner ditahan namun ID perangkat tetap diperbarui
         app.banner = None;
         app.pomodoro.running = true;
         app.pomodoro.mode = noktah_core::PomodoroMode::Focus;
         assert!(app.is_focus_dnd_active());
-        if app.last_audio_dev_name.as_deref() != Some("usb-dac-guid") && !app.is_focus_dnd_active() {
-            app.banner = Some(("🎧 Output audio beralih".into(), Instant::now()));
-        }
+        dev_tx.send("usb-dac-guid".to_string()).unwrap();
+        app.poll_audio_device();
         assert!(app.banner.is_none());
+        assert_eq!(app.last_audio_dev_name.as_deref(), Some("usb-dac-guid"));
+
+        // Saat audio_hud_enabled mati, event dikuras tanpa mengubah device terakhir atau menampilkan banner
+        app.settings.audio_hud_enabled = false;
+        app.pomodoro.running = false;
+        dev_tx.send("hdmi-guid".to_string()).unwrap();
+        app.poll_audio_device();
+        assert!(app.banner.is_none());
+        assert_eq!(app.last_audio_dev_name.as_deref(), Some("usb-dac-guid"));
     }
 
     #[test]
@@ -2068,19 +2086,34 @@ mod tests {
         let ctx = egui::Context::default();
         let hover = crate::infrastructure::platform::Hover::new(false);
         let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        app.calendar_worker = crate::infrastructure::calendar_worker::spawn_with_default_dir(
+            ctx.clone(),
+            Some(tmp_dir.clone()),
+        );
         app.lang = Lang::En;
         app.settings.language = Lang::En;
         app.settings.calendar_enabled = true;
         app.settings.calendar_ics_path = valid_ics.to_string_lossy().into_owned();
 
-        app.poll_calendar();
+        let wait_calendar = |app: &mut Noktah, done: &dyn Fn(&Noktah) -> bool| {
+            app.poll_calendar();
+            for _ in 0..100 {
+                if done(app) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                app.poll_calendar();
+            }
+        };
+
+        wait_calendar(&mut app, &|a| !a.calendar_events.is_empty());
         assert_eq!(app.calendar_events.len(), 1);
         assert_eq!(app.calendar_events[0].summary, "Sprint Sync");
         assert!(app.calendar_error.is_none());
 
         // Switch to missing .ics -> stale events cleared and error state surfaced.
         app.settings.calendar_ics_path = missing_ics.to_string_lossy().into_owned();
-        app.poll_calendar();
+        wait_calendar(&mut app, &|a| a.calendar_error.is_some());
         assert!(
             app.calendar_events.is_empty(),
             "stale calendar events must be cleared when switching to missing .ics"
@@ -2089,6 +2122,28 @@ mod tests {
             app.calendar_error.is_some(),
             "calendar_error should be set when custom .ics cannot be read"
         );
+
+        // Stale update for old path must be ignored.
+        let (stale_tx, stale_rx) = std::sync::mpsc::channel();
+        app.calendar_worker.rx = stale_rx;
+        stale_tx
+            .send(crate::infrastructure::calendar_worker::CalendarUpdate {
+                path_key: valid_ics.to_string_lossy().into_owned(),
+                events: vec![noktah_core::CalendarEvent {
+                    uid: "stale".into(),
+                    summary: "Stale Event".into(),
+                    description: None,
+                    location: None,
+                    start_timestamp: 0,
+                    end_timestamp: None,
+                    all_day: false,
+                }],
+                error: None,
+            })
+            .unwrap();
+        app.poll_calendar();
+        assert!(app.calendar_events.is_empty());
+        assert!(app.calendar_error.is_some());
 
         app.settings_tab = crate::app::SettingsTab::Display;
         let output = ctx.run(Default::default(), |ctx| {
@@ -2111,6 +2166,21 @@ mod tests {
         app.settings.calendar_ics_path.clear();
         app.poll_calendar();
         assert!(app.calendar_error.is_none());
+
+        // Debounce test: while calendar_debounce_at is < 400ms, poll_calendar must NOT dispatch worker request.
+        let (deb_tx, deb_rx) = std::sync::mpsc::channel();
+        app.calendar_worker.tx = deb_tx;
+        app.settings.calendar_ics_path = valid_ics.to_string_lossy().into_owned();
+        app.calendar_debounce_at = Some(std::time::Instant::now());
+        app.poll_calendar();
+        assert!(deb_rx.try_recv().is_err(), "debounced calendar edit must wait 400 ms before dispatch");
+        app.calendar_debounce_at = Some(
+            std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_millis(450))
+                .unwrap(),
+        );
+        app.poll_calendar();
+        assert!(deb_rx.try_recv().is_ok(), "debounced calendar edit must dispatch after 400 ms");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -2147,9 +2217,30 @@ mod tests {
         let ctx = egui::Context::default();
         let hover = crate::infrastructure::platform::Hover::new(false);
         let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        app.calendar_worker = crate::infrastructure::calendar_worker::spawn_with_default_dir(
+            ctx.clone(),
+            Some(tmp_dir.clone()),
+        );
         app.settings.calendar_enabled = true;
         app.settings.calendar_ics_path = ics_a.to_string_lossy().into_owned();
-        app.poll_calendar();
+
+        let wait_events = |app: &mut Noktah, expected_summary: &str| {
+            app.poll_calendar();
+            for _ in 0..100 {
+                if app
+                    .calendar_events
+                    .first()
+                    .map(|e| e.summary.as_str())
+                    == Some(expected_summary)
+                {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                app.poll_calendar();
+            }
+        };
+
+        wait_events(&mut app, "Event Alpha");
         assert_eq!(app.calendar_events.len(), 1);
         assert_eq!(app.calendar_events[0].summary, "Event Alpha");
 
@@ -2164,14 +2255,14 @@ mod tests {
         assert_eq!(app.calendar_events.len(), 1);
         assert_eq!(app.calendar_events[0].summary, "Event Alpha");
 
-        // 2. Import settings with a different calendar_ics_path: clears stale events and reloads immediately on poll_calendar().
+        // 2. Import settings with a different calendar_ics_path: clears stale events and reloads via worker on poll_calendar().
         let mut diff_path = Settings::default();
         diff_path.calendar_enabled = true;
         diff_path.calendar_ics_path = ics_b.to_string_lossy().into_owned();
         app.apply_imported_settings(diff_path);
         assert!(app.calendar_events.is_empty());
         assert!(app.last_calendar_check.elapsed() >= Duration::from_secs(45));
-        app.poll_calendar();
+        wait_events(&mut app, "Event Beta");
         assert_eq!(app.calendar_events.len(), 1);
         assert_eq!(app.calendar_events[0].summary, "Event Beta");
 
@@ -2184,12 +2275,12 @@ mod tests {
         assert!(app.calendar_events.is_empty());
         assert!(app.calendar_error.is_none());
 
-        // 4. Import settings re-enabling calendar with same path: invalidates throttle and reloads immediately.
+        // 4. Import settings re-enabling calendar with same path: invalidates throttle and reloads via worker.
         let mut reenabled = Settings::default();
         reenabled.calendar_enabled = true;
         reenabled.calendar_ics_path = ics_b.to_string_lossy().into_owned();
         app.apply_imported_settings(reenabled);
-        app.poll_calendar();
+        wait_events(&mut app, "Event Beta");
         assert_eq!(app.calendar_events.len(), 1);
         assert_eq!(app.calendar_events[0].summary, "Event Beta");
 
@@ -2352,10 +2443,9 @@ mod tests {
         use eframe::egui::{pos2, vec2, Rect};
         use noktah_core::{i18n, Lang};
 
-        let before_hook_path = crate::infrastructure::os::hook_in_user_path();
         let min_win = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 460.0));
 
-        for lang in [Lang::Id, Lang::En] {
+        for (lang, hook_fixture) in [(Lang::Id, false), (Lang::En, true)] {
             let ctx = egui::Context::default();
             let raw = || egui::RawInput {
                 screen_rect: Some(min_win),
@@ -2371,18 +2461,40 @@ mod tests {
 
             let hover = crate::infrastructure::platform::Hover::new(false);
             let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+            let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+            let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+            app.bg_io = crate::infrastructure::bg_io::BgIoHandle {
+                tx: cmd_tx,
+                rx: ev_rx,
+            };
             app.settings_tab = SettingsTab::Ai;
             app.lang = lang;
             app.settings.language = lang;
 
             // Check both initial cold-cache frame (frame 0) and settled frame (frame 1).
             for frame_idx in 0..2 {
+                if frame_idx == 1 {
+                    let _ = ev_tx.send(crate::infrastructure::bg_io::BgIoEvent::HookPathStatus(
+                        hook_fixture,
+                    ));
+                    app.poll_bg_io(&ctx);
+                }
+
                 let output = ctx.run(raw(), |ctx| {
                     let should_close = app.draw_settings_window(ctx);
                     assert!(!should_close);
                 });
 
-                assert!(app.hook_path_cached.is_some());
+                if frame_idx == 0 {
+                    assert!(app.hook_path_checking);
+                    assert!(matches!(
+                        cmd_rx.try_recv(),
+                        Ok(crate::infrastructure::bg_io::BgIoCmd::CheckHookPath)
+                    ));
+                } else {
+                    assert!(!app.hook_path_checking);
+                    assert_eq!(app.hook_path_cached, Some(hook_fixture));
+                }
 
                 let mut texts = Vec::new();
                 let mut rects = Vec::new();
@@ -2452,11 +2564,1165 @@ mod tests {
                 );
             }
         }
+    }
 
+    #[test]
+    fn test_reset_membatalkan_import_settings_dan_preset_terlambat() {
+        use crate::app::Noktah;
+        use crate::infrastructure::bg_io::{BgIoEvent, BgIoHandle};
+        use std::sync::mpsc::channel;
+
+        let ctx = egui::Context::default();
+        let hover = crate::infrastructure::platform::Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        let (cmd_tx, _cmd_rx) = channel();
+        let (ev_tx, ev_rx) = channel();
+        app.bg_io = BgIoHandle {
+            tx: cmd_tx,
+            rx: ev_rx,
+        };
+
+        // Simulasikan permintaan impor & preset dimulai pada epoch 0 lalu user menekan reset
+        let stale_epoch = app.settings_epoch;
+        app.settings_epoch = app.settings_epoch.wrapping_add(1);
+        app.ask_epoch = app.ask_epoch.wrapping_add(1);
+        app.settings = noktah_core::Settings::default();
+        app.save_at = None;
+        app.banner = None;
+
+        let mut lama = noktah_core::Settings::default();
+        lama.city = "KotaLama".into();
+        lama.focus_minutes = 77;
+        ev_tx
+            .send(BgIoEvent::SettingsImported {
+                epoch: stale_epoch,
+                result: Ok(lama),
+            })
+            .unwrap();
+        ev_tx
+            .send(BgIoEvent::ThemePresetImported {
+                epoch: stale_epoch,
+                preset: None,
+            })
+            .unwrap();
+
+        app.poll_bg_io(&ctx);
+        assert_eq!(app.settings.city, noktah_core::Settings::default().city);
         assert_eq!(
-            crate::infrastructure::os::hook_in_user_path(),
-            before_hook_path,
-            "rendering SettingsTab::Ai must never mutate HKCU\\Environment"
+            app.settings.focus_minutes,
+            noktah_core::Settings::default().focus_minutes
         );
+        assert!(
+            app.save_at.is_none(),
+            "hasil impor basi setelah reset tidak boleh menandai penyimpanan"
+        );
+        assert!(app.banner.is_none());
+    }
+
+    #[test]
+    fn test_ask_clipboard_batal_jika_provider_berubah_atau_chat_dihapus() {
+        use crate::app::Noktah;
+        use crate::infrastructure::bg_io::{
+            AskQuickAction, AskTargetSnapshot, BgIoEvent, BgIoHandle,
+        };
+        use std::sync::mpsc::channel;
+
+        let ctx = egui::Context::default();
+        let hover = crate::infrastructure::platform::Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        let (cmd_tx, _cmd_rx) = channel();
+        let (ev_tx, ev_rx) = channel();
+        app.bg_io = BgIoHandle {
+            tx: cmd_tx,
+            rx: ev_rx,
+        };
+        app.api_key = "test-key".into();
+
+        // 1. Target diambil saat OpenAI + gpt-4o-mini, lalu user mengganti provider/model sebelum event tiba
+        let snap1 = AskTargetSnapshot {
+            provider: app.settings.provider,
+            base_url: app.settings.base_url.clone(),
+            model: app.settings.model.clone(),
+            epoch: app.ask_epoch,
+        };
+        app.settings.switch_provider(noktah_core::Provider::Gemini);
+        app.ask_epoch = app.ask_epoch.wrapping_add(1);
+        ev_tx
+            .send(BgIoEvent::AskClipboardText {
+                action: AskQuickAction::Explain,
+                text: Some("teks rahasia".into()),
+                stale: false,
+                target: snap1,
+            })
+            .unwrap();
+        app.poll_bg_io(&ctx);
+        assert!(app.chat.is_empty());
+        assert!(!app.ai_busy);
+
+        // 2. Target sama namun user menekan Clear Chat (ask_epoch bertambah) sebelum event tiba
+        let snap2 = AskTargetSnapshot {
+            provider: app.settings.provider,
+            base_url: app.settings.base_url.clone(),
+            model: app.settings.model.clone(),
+            epoch: app.ask_epoch,
+        };
+        app.ask_epoch = app.ask_epoch.wrapping_add(1);
+        ev_tx
+            .send(BgIoEvent::AskClipboardText {
+                action: AskQuickAction::Summarize,
+                text: Some("teks lain".into()),
+                stale: false,
+                target: snap2,
+            })
+            .unwrap();
+        app.poll_bg_io(&ctx);
+        assert!(app.chat.is_empty());
+        assert!(!app.ai_busy);
+    }
+
+    #[test]
+    fn test_begin_shutdown_mengantrekan_debounce_dan_timeout_memulihkan_state() {
+        use crate::app::Noktah;
+        use crate::infrastructure::bg_io::{BgIoCmd, BgIoHandle};
+        use crate::infrastructure::updater::{UpdateError, UpdateStatus};
+        use std::sync::mpsc::channel;
+        use std::time::{Duration, Instant};
+
+        let ctx = egui::Context::default();
+        let hover = crate::infrastructure::platform::Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        let (cmd_tx, cmd_rx) = channel();
+        let (ev_tx, ev_rx) = channel();
+        app.bg_io = BgIoHandle {
+            tx: cmd_tx,
+            rx: ev_rx,
+        };
+
+        // Sentuh setelan & catatan (masih di dalam jendela debounce 400 ms)
+        app.touch_settings();
+        app.touch_notes();
+        assert!(app.save_at.is_some());
+        assert!(app.notes_save_at.is_some());
+
+        app.begin_shutdown(Some((std::path::PathBuf::from("new.exe"), None)));
+        assert!(app.shutdown_pending);
+        assert!(app.shutdown_staged_restart);
+        assert!(app.save_at.is_none());
+        assert!(app.notes_save_at.is_none());
+
+        let mut cmds = Vec::new();
+        while let Ok(c) = cmd_rx.try_recv() {
+            cmds.push(c);
+        }
+        assert_eq!(cmds.len(), 3);
+        assert!(matches!(
+            &cmds[0],
+            BgIoCmd::SaveJson {
+                name: "settings.json",
+                ..
+            }
+        ));
+        assert!(matches!(
+            &cmds[1],
+            BgIoCmd::SaveJson {
+                name: "notes.json",
+                ..
+            }
+        ));
+        let cancel_gate = match &cmds[2] {
+            BgIoCmd::PrepareShutdown {
+                attempt_id: 1,
+                staged_update: Some(_),
+                gate,
+            } => std::sync::Arc::clone(gate),
+            _ => panic!("expected PrepareShutdown"),
+        };
+        assert!(!cancel_gate.is_cancelled());
+
+        // Simulasikan timeout > 3 detik tanpa balasan ShutdownReady
+        app.shutdown_started_at = Some(Instant::now() - Duration::from_secs(4));
+        app.handle_shutdown_timeout(Instant::now());
+        assert!(!app.shutdown_pending);
+        assert!(
+            cancel_gate.is_cancelled(),
+            "timeout shutdown wajib membatalkan PrepareShutdown agar worker tidak melanjutkan restart"
+        );
+        assert!(matches!(
+            app.update_status,
+            UpdateStatus::Error(UpdateError::InstallError(_))
+        ));
+
+        // ShutdownReady terlambat yang tiba sesudah timeout harus diabaikan
+        app.banner = None;
+        ev_tx
+            .send(crate::infrastructure::bg_io::BgIoEvent::ShutdownReady {
+                attempt_id: 1,
+                staged_restart: false,
+                result: Err(UpdateError::InstallError("late failure".into())),
+            })
+            .unwrap();
+        app.poll_bg_io(&ctx);
+        assert!(app.banner.is_none());
+    }
+
+    #[test]
+    fn test_quit_dengan_catatan_tertunda_debounce_menulis_notes_sebelum_selesai() {
+        use crate::app::Noktah;
+        use crate::infrastructure::bg_io;
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "noktah_quit_notes_test_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let ctx = egui::Context::default();
+        let hover = crate::infrastructure::platform::Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        app.bg_io = bg_io::spawn_with_data_dir(ctx.clone(), Some(tmp_dir.clone()));
+        app.scratchpad.content = "catatan sebelum tray quit".into();
+        app.touch_notes();
+        assert!(app.notes_save_at.is_some());
+        assert!(!tmp_dir.join("notes.json").exists());
+
+        // Simulasikan tray MENU_QUIT membangunkan UI yang langsung memanggil update_frame
+        app.quit_flag
+            .as_ref()
+            .expect("new_for_test harus menyertakan quit_flag terisolasi")
+            .store(true, Ordering::Release);
+        let _ = ctx.run(Default::default(), |ctx| {
+            app.update_frame(ctx);
+        });
+        assert!(
+            app.notes_save_at.is_none(),
+            "catatan tertunda harus segera diantrekan tanpa menunggu 400ms"
+        );
+
+        assert!(bg_io::flush_on(&app.bg_io.tx, Duration::from_secs(2)));
+        let _ = ctx.run(Default::default(), |ctx| {
+            app.update_frame(ctx);
+        });
+
+        let saved_notes = std::fs::read_to_string(tmp_dir.join("notes.json")).unwrap();
+        assert!(saved_notes.contains("catatan sebelum tray quit"));
+        assert!(!app.shutdown_pending);
+        assert!(app.banner.is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_shutdown_membekukan_frame_dan_mengulang_jika_snapshot_usang() {
+        use crate::app::Noktah;
+        use crate::infrastructure::ai::{AiEvent, AiHandle};
+        use crate::infrastructure::bg_io::{BgIoCmd, BgIoEvent, BgIoHandle};
+        use std::sync::mpsc::channel;
+
+        let ctx = egui::Context::default();
+        let hover = crate::infrastructure::platform::Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        let (cmd_tx, cmd_rx) = channel();
+        let (ev_tx, ev_rx) = channel();
+        app.bg_io = BgIoHandle {
+            tx: cmd_tx,
+            rx: ev_rx,
+        };
+        let (ai_tx, ai_rx) = channel();
+        let (ai_req_tx, _) = channel();
+        app.ai = AiHandle {
+            tx: ai_req_tx,
+            rx: ai_rx,
+        };
+
+        // 1. Saat shutdown_pending aktif, frame harus membeku (tidak mengonsumsi AiEvent)
+        app.chat.push(noktah_core::model::ChatMessage {
+            id: "a1".into(),
+            role: noktah_core::model::Role::Assistant,
+            content: String::new(),
+            at: 0,
+        });
+        app.ai_busy = true;
+        app.begin_shutdown(None);
+        assert_eq!(app.active_shutdown_attempt, Some(1));
+        ai_tx.send(AiEvent::Delta("jangan masuk".into())).unwrap();
+
+        let _ = ctx.run(Default::default(), |ctx| {
+            app.update_frame(ctx);
+        });
+        assert!(
+            app.chat[0].content.is_empty(),
+            "update_frame tidak boleh mengonsumsi AI delta selama shutdown pending"
+        );
+        assert!(matches!(app.ai.rx.try_recv(), Ok(AiEvent::Delta(_))));
+
+        // 2. Jika persist_gen berubah di balik attempt 1, ShutdownReady(1) harus memicu attempt 2
+        app.save_chat();
+        ev_tx
+            .send(BgIoEvent::ShutdownReady {
+                attempt_id: 1,
+                staged_restart: false,
+                result: Ok(()),
+            })
+            .unwrap();
+        app.poll_bg_io(&ctx);
+        assert!(app.shutdown_pending);
+        assert_eq!(app.active_shutdown_attempt, Some(2));
+
+        let mut saw_attempt_2 = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if matches!(cmd, BgIoCmd::PrepareShutdown { attempt_id: 2, .. }) {
+                saw_attempt_2 = true;
+            }
+        }
+        assert!(saw_attempt_2, "perubahan sesudah barrier wajib memicu flush ulang");
+    }
+
+    #[test]
+    fn test_shutdown_gate_committed_kebal_timeout_dan_attempt_id_terisolasi() {
+        use crate::app::Noktah;
+        use crate::infrastructure::bg_io::{BgIoCmd, BgIoEvent, BgIoHandle};
+        use std::sync::mpsc::channel;
+        use std::time::{Duration, Instant};
+
+        let ctx = egui::Context::default();
+        let hover = crate::infrastructure::platform::Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        let (cmd_tx, cmd_rx) = channel();
+        let (ev_tx, ev_rx) = channel();
+        app.bg_io = BgIoHandle {
+            tx: cmd_tx,
+            rx: ev_rx,
+        };
+
+        app.begin_shutdown(Some((std::path::PathBuf::from("new.exe"), None)));
+        let gate1 = match cmd_rx.try_recv().unwrap() {
+            BgIoCmd::PrepareShutdown {
+                attempt_id: 1,
+                gate,
+                ..
+            } => gate,
+            _ => panic!("expected PrepareShutdown attempt 1"),
+        };
+
+        // Worker berhasil commit sebelum timeout -> handle_shutdown_timeout tidak boleh membatalkan
+        assert!(gate1.try_commit());
+        app.shutdown_started_at = Some(Instant::now() - Duration::from_secs(5));
+        app.handle_shutdown_timeout(Instant::now());
+        assert!(
+            app.shutdown_pending,
+            "shutdown yang sudah commit di worker harus tetap menunggu ShutdownReady"
+        );
+
+        // Uji isolasi attempt_id pada attempt 2: event attempt 1 yang nyasar wajib diabaikan
+        app.shutdown_pending = false;
+        app.active_shutdown_attempt = None;
+        app.shutdown_gate = None;
+        app.begin_shutdown(None);
+        assert_eq!(app.active_shutdown_attempt, Some(2));
+        ev_tx
+            .send(BgIoEvent::ShutdownReady {
+                attempt_id: 1,
+                staged_restart: false,
+                result: Ok(()),
+            })
+            .unwrap();
+        app.poll_bg_io(&ctx);
+        assert!(
+            app.shutdown_pending,
+            "ShutdownReady dengan attempt_id usang tidak boleh menutup attempt aktif"
+        );
+    }
+
+    #[test]
+    fn test_mini_font_scale_ekstrem_aman_di_dalam_pill_h() {
+        use crate::presentation::layout;
+        use crate::presentation::mascot::MascotState;
+        use crate::presentation::mini::{self, MiniCtx};
+        use crate::presentation::theme::Theme;
+        use eframe::egui::{pos2, vec2, Rect};
+        use noktah_core::model::{AgentState, MediaState};
+        use noktah_core::Settings;
+
+        fn collect_min_font_size(shape: &egui::epaint::Shape, out: &mut Vec<f32>) {
+            match shape {
+                egui::epaint::Shape::Text(ts) => {
+                    for row in &ts.galley.rows {
+                        for g in &row.glyphs {
+                            out.push(g.size().y);
+                        }
+                    }
+                }
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        collect_min_font_size(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut avg_glyph_h = Vec::new();
+        for scale in [0.80_f32, 1.0, 1.25] {
+            for show_media in [true, false] {
+                let mut settings = Settings::default();
+                settings.mini_font_scale = scale;
+                settings.mini_art = true;
+                settings.mini_title = true;
+                settings.mini_lyrics = true;
+                settings.mini_controls = true;
+                settings.mini_wave = true;
+                settings.mini_clock = true;
+                settings.mini_cpu = true;
+                settings.mini_ram = true;
+                settings.sanitize();
+
+                let pill_w = settings.mini_width(show_media, show_media);
+                let pill_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(pill_w, layout::PILL_H));
+                let theme = Theme::from_settings(&settings);
+                let mut media = MediaState::default();
+                media.active = show_media;
+                media.playing = show_media;
+                media.title = "Judul Lagu Panjang".into();
+                media.artist = "Artis".into();
+                let agent = AgentState::default();
+                let mascot = MascotState::new();
+
+                let ctx = egui::Context::default();
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(pill_rect),
+                    ..Default::default()
+                };
+                let output = ctx.run(raw_input, |ctx| {
+                    let painter = ctx
+                        .layer_painter(egui::LayerId::background())
+                        .with_clip_rect(pill_rect);
+                    let mini_ctx = MiniCtx {
+                        theme: &theme,
+                        settings: &settings,
+                        media: &media,
+                        show_media,
+                        lyric: Some("Baris lirik tengah pill saat minimize"),
+                        prev_lyric: Some("Baris sebelumnya"),
+                        lyric_trans: 0.5,
+                        lyric_t: 0.25,
+                        has_lyrics: show_media,
+                        cpu: 42.0,
+                        ram: 68.0,
+                        art: None,
+                        clock: "09:45".into(),
+                        weather: None,
+                        t: 1.0,
+                        levels: [0.3; 4],
+                        alpha: 1.0,
+                        is_charging: false,
+                        battery_pct: 90,
+                        album_color: theme.accent,
+                        reduce_motion: false,
+                        agent: &agent,
+                        mascot: &mascot,
+                        banner: None,
+                        pending_approval_count: 0,
+                        focus_dnd_rem: None,
+                        custom_tile: None,
+                    };
+                    mini::draw(&painter, pill_rect, &mini_ctx);
+                });
+
+                let mut texts = Vec::new();
+                let mut glyph_heights = Vec::new();
+                for cs in &output.shapes {
+                    collect_text_shapes(&cs.shape, &mut texts);
+                    collect_min_font_size(&cs.shape, &mut glyph_heights);
+                    if !matches!(cs.shape, egui::epaint::Shape::Noop) {
+                        assert!(
+                            cs.clip_rect.top() >= pill_rect.top() - 0.5
+                                && cs.clip_rect.bottom() <= pill_rect.bottom() + 0.5,
+                            "scale={scale} show_media={show_media}: clip {:?} keluar dari PILL_H {:?}",
+                            cs.clip_rect,
+                            pill_rect
+                        );
+                    }
+                }
+                assert!(
+                    !texts.is_empty(),
+                    "mode mini scale={scale} show_media={show_media} wajib merender teks"
+                );
+                for (txt, rect) in &texts {
+                    assert!(
+                        rect.top() >= pill_rect.top() - 6.0
+                            && rect.bottom() <= pill_rect.bottom() + 6.0,
+                        "teks '{txt}' terlalu besar ({rect:?}) untuk pill_rect={pill_rect:?}"
+                    );
+                }
+                if show_media {
+                    let sum: f32 = glyph_heights.iter().sum();
+                    avg_glyph_h.push(sum / glyph_heights.len().max(1) as f32);
+                }
+            }
+        }
+        assert!(
+            avg_glyph_h[0] < avg_glyph_h[1] && avg_glyph_h[1] < avg_glyph_h[2],
+            "tinggi huruf rata-rata mini harus naik monoton terhadap skala: {avg_glyph_h:?}"
+        );
+    }
+
+    #[test]
+    fn test_lyric_font_size_ekstrem_invarian_dan_muat_di_content_bottom() {
+        use crate::app::{Noktah, NotchPage};
+        use crate::presentation::pages::music::{
+            lyric_row_centers_for_size, lyric_size_big_for, lyric_size_with,
+        };
+        use crate::presentation::{layout, style};
+        use eframe::egui::{pos2, vec2, Rect};
+        use noktah_core::lrc::LrcLine;
+
+        let panel_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(layout::OPEN_W, layout::OPEN_H));
+        let content_rect = Rect::from_min_max(
+            pos2(panel_rect.left() + 18.0, panel_rect.top() + style::S2),
+            pos2(
+                panel_rect.right() - 18.0,
+                panel_rect.top() + layout::CONTENT_BOTTOM,
+            ),
+        );
+        let col_right_w = content_rect.width() - 192.0 - style::S3;
+        let sample_lines = vec![
+            LrcLine::new(0.0, "Baris pertama yang cukup panjang untuk wrap rapi"),
+            LrcLine::new(3.0, "Baris kedua aktif atau tidak"),
+            LrcLine::new(6.0, "Baris ketiga tetap muat dalam batas"),
+        ];
+        let texts: Vec<String> = sample_lines.iter().map(|l| l.text.clone()).collect();
+
+        let mut last_total = 0.0_f32;
+        for base in [11.0_f32, 13.5, 20.0] {
+            assert_eq!(lyric_size_big_for(base), base + 2.5);
+            assert_eq!(lyric_size_with(base, 0.0), base + 2.5);
+            assert_eq!(lyric_size_with(base, 1.0), base);
+
+            let ctx = egui::Context::default();
+            let hover = crate::infrastructure::platform::Hover::new(false);
+            let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+            app.current_page = NotchPage::Music;
+            app.settings.lyrics_enabled = true;
+            app.settings.lyric_font_size = base;
+            app.media.active = true;
+            app.media.playing = true;
+            app.media.title = "Track".into();
+            app.media.artist = "Artist".into();
+            app.media.duration_ms = 60_000;
+            app.media.position_ms = 3_100;
+            app.lyrics = sample_lines.clone();
+            app.lyrics_synced = true;
+            app.open.pos = 1.0;
+            app.open.target = 1.0;
+            app.open_h.pos = 1.0;
+            app.open_h.target = 1.0;
+            app.lyrics_anim.pos = 1.0;
+            app.lyrics_anim.target = 1.0;
+
+            let raw_input = egui::RawInput {
+                screen_rect: Some(panel_rect),
+                ..Default::default()
+            };
+            let output = ctx.run(raw_input, |ctx| {
+                egui::Area::new(egui::Id::new("music_font_test"))
+                    .fixed_pos(content_rect.min)
+                    .show(ctx, |ui| {
+                        let mut page_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(content_rect)
+                                .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                        );
+                        page_ui.set_clip_rect(content_rect);
+                        app.draw_page_music(&mut page_ui, content_rect);
+                        assert!(
+                            page_ui.min_rect().bottom() <= content_rect.bottom() + 0.5,
+                            "base={base}: halaman Musik melampaui CONTENT_BOTTOM"
+                        );
+                    });
+            });
+
+            let centers = lyric_row_centers_for_size(&ctx, &texts, col_right_w, base);
+            assert_eq!(centers.len(), 3);
+            assert!(
+                *centers.last().unwrap() > last_total,
+                "base={base}: pusat baris lirik harus ikut menskalakan ukuran dasar"
+            );
+            last_total = *centers.last().unwrap();
+
+            for cs in &output.shapes {
+                if !matches!(cs.shape, egui::epaint::Shape::Noop) {
+                    assert!(
+                        cs.clip_rect.bottom() <= content_rect.bottom() + 0.5,
+                        "base={base}: clip {:?} melewati CONTENT_BOTTOM {:?}",
+                        cs.clip_rect,
+                        content_rect
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_settings_music_tab_font_sliders_dan_reset_muat_di_viewport_minimum() {
+        use crate::app::{Noktah, SettingsTab};
+        use eframe::egui::{pos2, vec2, Event, MouseWheelUnit, PointerButton, Pos2, Rect};
+        use noktah_core::{i18n, Lang};
+
+        let min_win = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 460.0));
+
+        for lang in [Lang::Id, Lang::En] {
+            let ctx = egui::Context::default();
+            let hover = crate::infrastructure::platform::Hover::new(false);
+            let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+            app.settings_tab = SettingsTab::Music;
+            app.lang = lang;
+            app.settings.language = lang;
+            app.settings.mini_font_scale = 1.25;
+            app.settings.lyric_font_size = 20.0;
+            app.save_at = None;
+
+            let raw = |events: Vec<Event>| egui::RawInput {
+                screen_rect: Some(min_win),
+                events,
+                ..Default::default()
+            };
+
+            let click_at = |app: &mut Noktah, pos: Pos2| {
+                let _ = ctx.run(
+                    raw(vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed: true,
+                            modifiers: Default::default(),
+                        },
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed: false,
+                            modifiers: Default::default(),
+                        },
+                    ]),
+                    |ctx| {
+                        let _ = app.draw_settings_window(ctx);
+                    },
+                );
+            };
+
+            // 1. Bagian atas tab Musik di viewport minimum 640x460: `lyric_font_size` + tombol Reset
+            let mut output = egui::FullOutput::default();
+            for _ in 0..2 {
+                output = ctx.run(raw(Vec::new()), |ctx| {
+                    assert!(!app.draw_settings_window(ctx));
+                });
+            }
+            let mut texts = Vec::new();
+            for cs in &output.shapes {
+                collect_text_shapes(&cs.shape, &mut texts);
+            }
+
+            let lyric_label = i18n::t(lang, "settings.lyric_font_size");
+            let mini_label = i18n::t(lang, "settings.mini_font_scale");
+            let reset_label = i18n::t(lang, "settings.font_reset");
+
+            let (_, lyric_rect) = texts
+                .iter()
+                .find(|(t, _)| t == lyric_label)
+                .unwrap_or_else(|| panic!("lang={lang:?}: label {lyric_label} tidak ditemukan"));
+            let (_, lyric_reset_rect) = texts
+                .iter()
+                .filter(|(t, _)| t == reset_label)
+                .min_by(|(_, a), (_, b)| a.top().total_cmp(&b.top()))
+                .unwrap_or_else(|| panic!("lang={lang:?}: tombol reset lirik tidak ditemukan"));
+            assert!(min_win.contains_rect(*lyric_rect));
+            assert!(min_win.contains_rect(*lyric_reset_rect));
+            assert!(
+                !lyric_rect.intersects(*lyric_reset_rect)
+                    && lyric_rect.right() <= lyric_reset_rect.left(),
+                "lang={lang:?}: label lirik menimpa tombol reset"
+            );
+
+            click_at(&mut app, lyric_reset_rect.center());
+            assert_eq!(
+                app.settings.lyric_font_size,
+                noktah_core::Settings::DEFAULT_LYRIC_FONT_SIZE
+            );
+            assert!(app.save_at.is_some());
+            app.save_at = None;
+
+            // 2. Gulir panel kanan ke bawah di viewport 640x460 untuk memeriksa `mini_font_scale` + Reset
+            let scroll_pos = pos2(420.0, 260.0);
+            for _ in 0..3 {
+                let _ = ctx.run(
+                    raw(vec![
+                        Event::PointerMoved(scroll_pos),
+                        Event::MouseWheel {
+                            unit: MouseWheelUnit::Point,
+                            delta: vec2(0.0, -240.0),
+                            modifiers: Default::default(),
+                        },
+                    ]),
+                    |ctx| {
+                        assert!(!app.draw_settings_window(ctx));
+                    },
+                );
+            }
+            // Stabilkan satu frame tanpa event roda supaya layout kontrol kanan ter-cache rapi
+            output = ctx.run(raw(Vec::new()), |ctx| {
+                assert!(!app.draw_settings_window(ctx));
+            });
+
+            texts.clear();
+            for cs in &output.shapes {
+                collect_text_shapes(&cs.shape, &mut texts);
+            }
+            let (_, mini_rect) = texts
+                .iter()
+                .find(|(t, _)| t == mini_label)
+                .unwrap_or_else(|| panic!("lang={lang:?}: label {mini_label} tidak ditemukan setelah scroll"));
+            let (_, mini_reset_rect) = texts
+                .iter()
+                .filter(|(t, _)| t == reset_label)
+                .max_by(|(_, a), (_, b)| a.top().total_cmp(&b.top()))
+                .unwrap_or_else(|| panic!("lang={lang:?}: tombol reset mini tidak ditemukan setelah scroll"));
+            assert!(min_win.contains_rect(*mini_rect));
+            assert!(min_win.contains_rect(*mini_reset_rect));
+            assert!(
+                !mini_rect.intersects(*mini_reset_rect)
+                    && mini_rect.right() <= mini_reset_rect.left(),
+                "lang={lang:?}: label mini scale menimpa tombol reset"
+            );
+
+            click_at(&mut app, mini_reset_rect.center());
+            assert_eq!(
+                app.settings.mini_font_scale,
+                noktah_core::Settings::DEFAULT_MINI_FONT_SCALE
+            );
+            assert!(app.save_at.is_some());
+        }
+    }
+
+    #[test]
+    fn test_music_quick_toggle_rt_hanya_tampil_untuk_hangul_atau_kana() {
+        use crate::app::{LyricsStatus, Noktah};
+        use crate::presentation::layout;
+        use eframe::egui::{pos2, vec2, Event, PointerButton, Pos2, Rect};
+        use noktah_core::lrc::LrcLine;
+
+        let content_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, layout::CONTENT_BOTTOM));
+        let ctx = egui::Context::default();
+        let hover = crate::infrastructure::platform::Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        app.media.active = true;
+        app.media.playing = true;
+        app.media.duration_ms = 60_000;
+        app.settings.lyrics_enabled = true;
+        app.settings.lyrics_romaji = false;
+        app.settings.lyrics_translate = false;
+        app.lyrics_anim.target = 1.0;
+        app.lyrics_anim.pos = 1.0;
+        app.lyrics_status = LyricsStatus::Found;
+        app.save_at = None;
+
+        let run_music = |app: &mut Noktah, events: Vec<Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(content_rect),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::Area::new(egui::Id::new("music_rt_toggle_test"))
+                        .fixed_pos(content_rect.min)
+                        .show(ctx, |ui| {
+                            let mut page_ui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(content_rect)
+                                    .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                            );
+                            page_ui.set_clip_rect(content_rect);
+                            app.draw_page_music(&mut page_ui, content_rect);
+                        });
+                },
+            )
+        };
+        let click_at = |app: &mut Noktah, pos: Pos2| {
+            let _ = run_music(
+                app,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Default::default(),
+                    },
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        };
+
+        // 1. Lirik Latin murni: lirik tampil, namun chip R dan T TIDAK boleh tampil
+        app.lyrics = vec![
+            LrcLine::new(0.0, "Never gonna give you up"),
+            LrcLine::new(3.0, "Never gonna let you down"),
+        ];
+        let _ = run_music(&mut app, Vec::new());
+        let out_en = run_music(&mut app, Vec::new());
+        let mut texts = Vec::new();
+        for cs in &out_en.shapes {
+            collect_text_shapes(&cs.shape, &mut texts);
+        }
+        assert!(
+            texts.iter().any(|(t, _)| t == "Never gonna give you up"),
+            "lirik Latin harus terender sebelum memastikan R/T tidak tampil: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|(t, _)| t == "R" || t == "T"),
+            "lirik Latin tidak boleh menampilkan quick toggle R/T: {:?}",
+            texts
+        );
+
+        // 2. Lirik Hangul Korea: R dan T wajib tampil, tidak bertabrakan, dan bisa diklik
+        app.lyrics = vec![
+            LrcLine::new(0.0, "안녕 세상"),
+            LrcLine::new(3.0, "사랑해요"),
+        ];
+        let _ = run_music(&mut app, Vec::new());
+        let out_ko = run_music(&mut app, Vec::new());
+        texts.clear();
+        for cs in &out_ko.shapes {
+            collect_text_shapes(&cs.shape, &mut texts);
+        }
+        let (_, r_rect) = texts
+            .iter()
+            .find(|(t, _)| t == "R")
+            .expect("chip R harus tampil untuk lirik Hangul");
+        let (_, t_rect) = texts
+            .iter()
+            .find(|(t, _)| t == "T")
+            .expect("chip T harus tampil untuk lirik Hangul");
+        assert!(content_rect.contains_rect(*r_rect));
+        assert!(content_rect.contains_rect(*t_rect));
+        assert!(
+            !r_rect.intersects(*t_rect) && r_rect.right() <= t_rect.left(),
+            "chip R {:?} dan T {:?} tidak boleh tumpang tindih",
+            r_rect,
+            t_rect
+        );
+
+        click_at(&mut app, r_rect.center());
+        assert!(app.settings.lyrics_romaji);
+        assert!(app.save_at.is_some());
+        assert!(
+            app.lyrics[0]
+                .romaji
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "klik chip R wajib langsung mengisi romaji deterministik untuk Hangul"
+        );
+
+        click_at(&mut app, t_rect.center());
+        assert!(app.settings.lyrics_translate);
+
+        // 3. Lirik Kana Jepang: R dan T tetap tampil
+        app.lyrics = vec![LrcLine::new(0.0, "さくら ひらひら")];
+        let out_ja = run_music(&mut app, Vec::new());
+        texts.clear();
+        for cs in &out_ja.shapes {
+            collect_text_shapes(&cs.shape, &mut texts);
+        }
+        assert!(texts.iter().any(|(t, _)| t == "R"));
+        assert!(texts.iter().any(|(t, _)| t == "T"));
+    }
+
+    #[test]
+    fn test_music_stacked_lyrics_romaji_dan_translate_muat_di_content_bottom() {
+        use crate::app::{LyricsStatus, Noktah};
+        use crate::presentation::layout;
+        use eframe::egui::{pos2, vec2, Rect};
+        use noktah_core::lrc::LrcLine;
+
+        let content_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, layout::CONTENT_BOTTOM));
+        for base in [13.5_f32, 20.0_f32] {
+            let ctx = egui::Context::default();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(content_rect),
+                    ..Default::default()
+                },
+                |ctx| {
+                    crate::presentation::fonts::install(ctx);
+                },
+            );
+            let hover = crate::infrastructure::platform::Hover::new(false);
+            let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+            app.media.active = true;
+            app.media.playing = true;
+            app.media.duration_ms = 60_000;
+            app.media.position_ms = 0;
+            app.settings.lyrics_enabled = true;
+            app.settings.lyric_font_size = base;
+            app.settings.lyrics_romaji = true;
+            app.settings.lyrics_translate = true;
+            app.lyrics_anim.target = 1.0;
+            app.lyrics_anim.pos = 1.0;
+            app.lyrics_status = LyricsStatus::Found;
+            app.lyrics = vec![LrcLine {
+                time: 0.0,
+                text: "さくら".into(),
+                romaji: Some("sakura".into()),
+                translation: Some("cherry blossom".into()),
+            }];
+
+            let mut output = egui::FullOutput::default();
+            for _ in 0..2 {
+                output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(content_rect),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::Area::new(egui::Id::new("music_stacked_lyrics_test"))
+                            .fixed_pos(content_rect.min)
+                            .show(ctx, |ui| {
+                                let mut page_ui = ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .max_rect(content_rect)
+                                        .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                                );
+                                page_ui.set_clip_rect(content_rect);
+                                app.draw_page_music(&mut page_ui, content_rect);
+                                assert!(
+                                    page_ui.min_rect().bottom() <= content_rect.bottom() + 0.5,
+                                    "base={base}: halaman Musik bertumpuk melebihi CONTENT_BOTTOM"
+                                );
+                            });
+                    },
+                );
+            }
+
+            let mut texts = Vec::new();
+            for cs in &output.shapes {
+                collect_text_shapes(&cs.shape, &mut texts);
+                if !matches!(cs.shape, egui::epaint::Shape::Noop) {
+                    assert!(
+                        cs.clip_rect.bottom() <= content_rect.bottom() + 0.5,
+                        "base={base}: clip {:?} melewati CONTENT_BOTTOM",
+                        cs.clip_rect
+                    );
+                }
+            }
+            let (_, orig_r) = texts
+                .iter()
+                .find(|(t, _)| t == "さくら")
+                .unwrap_or_else(|| panic!("baris asli wajib dirender; texts={texts:?}"));
+            let (_, rom_r) = texts
+                .iter()
+                .find(|(t, _)| t == "sakura")
+                .unwrap_or_else(|| panic!("sub-baris romaji wajib dirender; texts={texts:?}"));
+            let (_, tr_r) = texts
+                .iter()
+                .find(|(t, _)| t == "cherry blossom")
+                .unwrap_or_else(|| panic!("sub-baris terjemahan wajib dirender; texts={texts:?}"));
+            assert!(
+                orig_r.bottom() <= rom_r.top() + 0.5 && rom_r.bottom() <= tr_r.top() + 0.5,
+                "base={base}: urutan vertikal harus Asli -> Romaji -> Terjemahan ({orig_r:?}, {rom_r:?}, {tr_r:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_mini_pill_priority_translate_romaji_asli() {
+        use crate::presentation::{layout, mascot::MascotState, mini, theme::Theme};
+        use eframe::egui::{pos2, vec2, Rect};
+        use noktah_core::lrc::{display_for_mini, LrcLine};
+        use noktah_core::model::{AgentState, MediaState};
+        use noktah_core::Settings;
+
+        let line = LrcLine {
+            time: 0.0,
+            text: "사랑해요".into(),
+            romaji: Some("saranghaeyo".into()),
+            translation: Some("Cinta sejati".into()),
+        };
+
+        let cases = [
+            (true, true, "Cinta sejati", &["saranghaeyo", "사랑해요"][..]),
+            (true, false, "saranghaeyo", &["Cinta sejati", "사랑해요"][..]),
+            (false, false, "사랑해요", &["saranghaeyo", "Cinta sejati"][..]),
+        ];
+
+        for (want_r, want_t, expected, forbidden) in cases {
+            let mut settings = Settings::default();
+            settings.lyrics_romaji = want_r;
+            settings.lyrics_translate = want_t;
+            settings.sanitize();
+
+            let pill_w = settings.mini_width(true, true);
+            let pill_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(pill_w, layout::PILL_H));
+            let theme = Theme::from_settings(&settings);
+            let mut media = MediaState::default();
+            media.active = true;
+            media.playing = true;
+            media.title = "Judul".into();
+            media.artist = "Artis".into();
+            let agent = AgentState::default();
+            let mascot = MascotState::new();
+            let selected = display_for_mini(&line, want_r, want_t);
+            assert_eq!(selected, expected);
+
+            let ctx = egui::Context::default();
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(pill_rect),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let painter = ctx
+                        .layer_painter(egui::LayerId::background())
+                        .with_clip_rect(pill_rect);
+                    let mini_ctx = mini::MiniCtx {
+                        theme: &theme,
+                        settings: &settings,
+                        media: &media,
+                        show_media: true,
+                        lyric: Some(selected),
+                        prev_lyric: None,
+                        lyric_trans: 0.0,
+                        lyric_t: 0.25,
+                        has_lyrics: true,
+                        cpu: 25.0,
+                        ram: 50.0,
+                        art: None,
+                        clock: "09:45".into(),
+                        weather: None,
+                        t: 1.0,
+                        levels: [0.3; 4],
+                        alpha: 1.0,
+                        is_charging: false,
+                        battery_pct: 90,
+                        album_color: theme.accent,
+                        reduce_motion: false,
+                        agent: &agent,
+                        mascot: &mascot,
+                        banner: None,
+                        pending_approval_count: 0,
+                        focus_dnd_rem: None,
+                        custom_tile: None,
+                    };
+                    mini::draw(&painter, pill_rect, &mini_ctx);
+                },
+            );
+
+            let mut texts = Vec::new();
+            for cs in &output.shapes {
+                collect_text_shapes(&cs.shape, &mut texts);
+                if !matches!(cs.shape, egui::epaint::Shape::Noop) {
+                    assert!(
+                        cs.clip_rect.top() >= pill_rect.top() - 0.5
+                            && cs.clip_rect.bottom() <= pill_rect.bottom() + 0.5,
+                        "clip mini keluar dari PILL_H: {:?}",
+                        cs.clip_rect
+                    );
+                }
+            }
+            assert!(
+                texts.iter().any(|(t, _)| t == expected),
+                "mini pill harus merender '{expected}', ditemukan: {texts:?}"
+            );
+            for hidden in forbidden {
+                assert!(
+                    !texts.iter().any(|(t, _)| t == hidden),
+                    "mini pill 1-baris tidak boleh merender '{hidden}' saat prioritas='{expected}'"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_poll_media_mengabaikan_lyrics_result_request_id_usang() {
+        use crate::app::{LyricsStatus, Noktah};
+        use crate::infrastructure::lyrics_client::{LyricsHandle, LyricsResult};
+        use noktah_core::lrc::LrcLine;
+
+        let ctx = egui::Context::default();
+        let hover = crate::infrastructure::platform::Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+
+        let (tx_res, rx_res) = std::sync::mpsc::channel();
+        let (tx_req, rx_req) = std::sync::mpsc::channel();
+        app.lyrics_client = LyricsHandle {
+            rx: rx_res,
+            tx: tx_req,
+        };
+        app.media.active = true;
+        app.media.title = "Track".into();
+        app.media.artist = "Artist".into();
+        app.lyrics_for = "Track|Artist".into();
+        app.lyrics_status = LyricsStatus::Found;
+        app.settings.lyrics_enabled = true;
+        app.settings.lyrics_translate = true;
+        app.lyrics = vec![LrcLine::new(0.0, "안녕")];
+
+        let req_old = app.build_lyrics_request("Track|Artist".into());
+        let stale_gen = req_old.request_id;
+        // User mengganti bahasa target -> generasi naik, terjemahan lama dibersihkan
+        app.settings.lyrics_translate_lang = noktah_core::LyricTranslateTarget::En;
+        app.clear_lyrics_translations_and_refresh();
+        let current_gen = app.lyrics_req_gen;
+        assert!(current_gen > stale_gen);
+
+        let newer_req = rx_req.try_recv().expect("request baru harus terkirim ke worker");
+        assert_eq!(newer_req.request_id, current_gen);
+
+        // Kirim hasil generasi lama lebih dulu -> wajib diabaikan
+        let mut stale_line = LrcLine::new(0.0, "안녕");
+        stale_line.translation = Some("Terjemahan lama".into());
+        tx_res
+            .send(LyricsResult {
+                track_id: "Track|Artist".into(),
+                request_id: stale_gen,
+                lines: vec![stale_line],
+                synced: true,
+                provider: "NetEase".into(),
+            })
+            .unwrap();
+
+        // Jangan biarkan poll_media() reset status karena SMTC idle di unit test:
+        // set `media.active = false` tidak ada di worker saat recv None, tetapi poll_media
+        // memanggil `music.rx.try_recv()` yang kosong -> aman memanggil poll_media langsung.
+        app.poll_media(&ctx);
+        assert_eq!(
+            app.lyrics[0].translation, None,
+            "hasil request_id lama tidak boleh menimpa lirik generasi terbaru"
+        );
+
+        // Kirim hasil generasi aktif -> wajib diterima
+        let mut fresh_line = LrcLine::new(0.0, "안녕");
+        fresh_line.translation = Some("Hello".into());
+        tx_res
+            .send(LyricsResult {
+                track_id: "Track|Artist".into(),
+                request_id: current_gen,
+                lines: vec![fresh_line],
+                synced: true,
+                provider: "NetEase".into(),
+            })
+            .unwrap();
+        app.poll_media(&ctx);
+        assert_eq!(app.lyrics[0].translation.as_deref(), Some("Hello"));
     }
 }

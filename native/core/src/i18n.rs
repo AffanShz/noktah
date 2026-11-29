@@ -171,6 +171,35 @@ pub const STRINGS: &[(&str, &str, &str)] = &[
     ("settings.lyrics", "Lirik", "Lyrics"),
     ("settings.lyrics_enabled", "Tampilkan lirik", "Show lyrics"),
     ("settings.lyric_offset", "Geser lirik", "Lyric offset"),
+    ("settings.lyric_font_size", "Ukuran font lirik", "Lyrics font size"),
+    (
+        "settings.lyric_font_size_desc",
+        "Ukuran dasar baris lirik di halaman Musik (baris aktif otomatis lebih besar)",
+        "Base font size for lyrics on the Music page (active line scales up automatically)",
+    ),
+    ("settings.font_reset", "Atur ulang", "Reset"),
+    ("settings.lyrics_romaji", "Mode Romaji", "Romaji mode"),
+    (
+        "settings.lyrics_romaji_desc",
+        "Tampilkan transliterasi aksara Korea (Hangul) dan Jepang (Kana)",
+        "Show romanized transliteration for Korean (Hangul) and Japanese (Kana)",
+    ),
+    ("settings.lyrics_translate", "Terjemahkan lirik", "Translate lyrics"),
+    (
+        "settings.lyrics_translate_desc",
+        "Tampilkan terjemahan baris lirik dari sumber lirik atau AI",
+        "Show translated lyric lines from lyrics provider or AI",
+    ),
+    (
+        "settings.lyrics_translate_lang",
+        "Bahasa terjemahan",
+        "Translation language",
+    ),
+    (
+        "settings.lyrics_translate_lang_desc",
+        "Pilih bahasa target terjemahan lirik atau ikuti bahasa aplikasi",
+        "Choose target language for lyric translations or follow app language",
+    ),
     ("settings.glass", "Efek kaca", "Glass effect"),
     ("settings.glass_effect", "Jenis kaca", "Glass type"),
     ("settings.ears", "Telinga cair", "Liquid ears"),
@@ -194,6 +223,12 @@ pub const STRINGS: &[(&str, &str, &str)] = &[
     ("settings.mini_ram", "Monitor RAM", "RAM monitor"),
     ("settings.mini_agent", "Status Agent & Noki", "Agent Status & Noki"),
     ("settings.mini_idle_on_pause", "Kembali ke mode idle saat jeda", "Return to idle when paused"),
+    ("settings.mini_font_scale", "Ukuran teks mode minimize", "Minimized mode text size"),
+    (
+        "settings.mini_font_scale_desc",
+        "Skala ukuran huruf pada baris pill saat notch tertutup",
+        "Font scale for the pill bar when the notch is minimized",
+    ),
     (
         "settings.mini_idle_on_pause_desc",
         "Ciutkan pill ke tampilan jam & Noki saat musik di-pause atau tidak ada audio",

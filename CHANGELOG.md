@@ -3,6 +3,15 @@
 Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/),
 versi mengikuti [SemVer](https://semver.org/lang/id/).
 
+## [2.1.0] - 2026-11-29
+
+### Ditambahkan
+- **Mode Romaji & Terjemahan Lirik (`noktah-core::translit`, `lyrics_client`, `music`, `settings`)** — transliterasi offline *Revised Romanization* Hangul dan *Hepburn* Hiragana/Katakana dengan deteksi otomatis skrip Latin/non-Latin (`lyrics_need_quick_toggles`), pengayaan lirik terjemahan/romaji via NetEase (`tv=1&rv=1`) dan fallback batch AI (40 baris per batch, `stream: false`, guard bahasa target `looks_like_target_lang`), cache disk multi-bahasa backward-compatible, chip toggle kontekstual `R`/`T` di halaman Music, prioritas tampilan 1 baris pill minimize (*Terjemahan → Romaji → Asli*), serta toggle dan pilihan bahasa target terjemahan (`App`/`Id`/`En`) di *Settings → Music & Lyrics* (#27).
+- **Kustomisasi Ukuran Font Mode Minimize & Lirik Expand (`settings`, `mini`, `music`)** — pengaturan ukuran font terpisah untuk baris minimized dan lirik pada tampilan expand beserta kontrolnya di *Settings* dan cakupan unit/layout test (#26).
+
+### Diperbaiki
+- **Penghapusan UI-Thread Blocking & Stabilisasi Shutdown (`bg_io`, `blur`, `calendar_worker`, `audio`, `os`, `fonts`)** — memindahkan operasi I/O disk, pembacaan/penulisan Registry Windows, inisialisasi/event COM audio, pemrosesan backdrop blur, parsing kalender `.ics`, pemuatan font, dan alur shutdown keluar dari UI thread ke background worker serta menyempurnakan isolasi test & logger (#25).
+
 ## [2.0.0] - 2026-11-27
 
 ### Ditambahkan
