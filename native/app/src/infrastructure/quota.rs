@@ -384,10 +384,11 @@ fn fetch_connection(
     let url = format!("{base}/api/usage/{id}");
     agent
         .get(&url)
-        .set("x-9r-cli-token", token)
+        .header("x-9r-cli-token", token)
         .call()
         .map_err(|_| "home.quota.err.server")?
-        .into_json::<UsageResponse>()
+        .into_body()
+        .read_json::<UsageResponse>()
         .map_err(|_| "home.quota.err.server")
 }
 
@@ -510,9 +511,10 @@ fn fetch_partial() -> QuotaSnapshot {
     // Port bawaan 9Router. Kalau server tidak menyala, `call()` gagal cepat
     // dan snapshot kosong — halaman menampilkan sebabnya, bukan angka palsu.
     let base = "http://127.0.0.1:20128";
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(20))
-        .build();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(20)))
+        .build()
+        .into();
 
     let akun = match akun_aktif(&dir) {
         Ok(a) if !a.is_empty() => a,
