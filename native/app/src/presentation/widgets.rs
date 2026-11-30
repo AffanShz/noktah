@@ -115,8 +115,16 @@ pub fn row_desc(
     theme: &Theme,
     isi: impl FnOnce(&mut egui::Ui),
 ) {
+    let row_id = ui.next_auto_id().with(label);
+    let avail_w = ui.available_width();
+    let cached_ctrl_w = ui.ctx().data(|d| d.get_temp::<f32>(row_id));
+    let reserve_w = cached_ctrl_w.unwrap_or_else(|| (avail_w * 0.45).clamp(36.0, 180.0));
+    let left_max_w = (avail_w - reserve_w - S3).max(80.0);
+
+    let mut ctrl_w = 0.0_f32;
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
+            ui.set_max_width(left_max_w);
             ui.label(style::text(label, theme.ink));
             if !ket.is_empty() {
                 ui.label(style::cap(ket, theme.faint));
@@ -124,8 +132,14 @@ pub fn row_desc(
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             isi(ui);
+            ctrl_w = ui.min_rect().width();
         });
     });
+
+    if ctrl_w > 0.0 && cached_ctrl_w.map(|c| (c - ctrl_w).abs() > 0.5).unwrap_or(true) {
+        ui.ctx().data_mut(|d| d.insert_temp(row_id, ctrl_w));
+        ui.ctx().request_repaint();
+    }
     ui.add_space(S3);
 }
 
@@ -168,6 +182,7 @@ pub fn chip_button(ui: &mut egui::Ui, label: &str, aktif: bool, theme: &Theme) -
 }
 
 /// Tombol bulat bergaya kaca, dipakai untuk kontrol pemutar.
+#[allow(dead_code)]
 pub fn circle_button(
     ui: &mut egui::Ui,
     glyph: &str,
@@ -221,12 +236,13 @@ pub fn circle_button(
 }
 
 /// Tombol kontrol media bergaya Spotify dengan ikon vektor dan efek hover/tekan tactile.
+#[allow(dead_code)]
 pub fn spotify_media_button(
     ui: &mut egui::Ui,
     icon: Icon,
     diameter: f32,
     utama: bool,
-    theme: &Theme,
+    _theme: &Theme,
 ) -> bool {
     let (rect, resp) =
         ui.allocate_exact_size(egui::vec2(diameter, diameter), egui::Sense::click());
@@ -289,6 +305,7 @@ pub fn spotify_media_button(
 }
 
 /// Tombol ikon polos (tanpa latar) untuk tombol tutup dan aksi header.
+#[allow(dead_code)]
 pub fn icon_hit(
     ui: &mut egui::Ui,
     icon: Icon,
@@ -315,6 +332,7 @@ pub fn icon_hit(
 }
 
 /// Satu tab di bilah header: tombol ikon bersih berukuran 28×28 px tanpa tag teks keterangan.
+#[allow(dead_code)]
 pub fn tab_button(
     ui: &mut egui::Ui,
     icon: Icon,
@@ -376,6 +394,7 @@ pub fn tab_button(
 
 
 /// Pil filter (Semua / Aktif / Selesai) dengan latar aksen saat aktif.
+#[allow(dead_code)]
 pub fn pill(ui: &mut egui::Ui, label: &str, aktif: bool, theme: &Theme) -> bool {
     let font = egui::FontId::proportional(T_BODY);
     let g = ui.painter().layout_no_wrap(label.to_owned(), font, theme.ink);
@@ -426,6 +445,7 @@ pub fn pill(ui: &mut egui::Ui, label: &str, aktif: bool, theme: &Theme) -> bool 
 }
 
 /// Tombol terisi aksen penuh, dipakai untuk aksi utama (mis. "Tambah").
+#[allow(dead_code)]
 pub fn solid_button(ui: &mut egui::Ui, label: &str, theme: &Theme) -> bool {
     let font = egui::FontId::proportional(T_BODY);
     let g = ui.painter().layout_no_wrap(label.to_owned(), font, theme.ink);
@@ -462,6 +482,7 @@ pub fn solid_button(ui: &mut egui::Ui, label: &str, theme: &Theme) -> bool {
 }
 
 /// Tombol utama berikon (mis. "Mulai" di tab Fokus).
+#[allow(dead_code)]
 pub fn primary_button(ui: &mut egui::Ui, icon: Icon, label: &str, theme: &Theme) -> bool {
     let font = egui::FontId::proportional(T_BODY);
     let g = ui.painter().layout_no_wrap(label.to_owned(), font, theme.ink);
@@ -498,6 +519,7 @@ pub fn primary_button(ui: &mut egui::Ui, icon: Icon, label: &str, theme: &Theme)
 }
 
 /// Tombol sekunder bergaris (mis. "Ulang" di tab Fokus).
+#[allow(dead_code)]
 pub fn ghost_button(ui: &mut egui::Ui, icon: Icon, label: &str, theme: &Theme) -> bool {
     let font = egui::FontId::proportional(T_BODY);
     let g = ui.painter().layout_no_wrap(label.to_owned(), font, theme.dim);
@@ -734,11 +756,13 @@ pub fn play_button(ui: &mut egui::Ui, icon: Icon, size: f32, _theme: &Theme) -> 
 
 /// Headline untuk kartu surface besar — angka satu baris yang jadi alasan
 /// halaman ini ada (stat Metrik sistem, sisa waktu Pomodoro, hitungan air).
+#[allow(dead_code)]
 pub fn card_headline(s: impl Into<String>, color: egui::Color32) -> egui::RichText {
     style::card_headline(s, color)
 }
 
 /// Tombol lebar penuh dengan ikon di kiri dan label di tengah.
+#[allow(dead_code)]
 pub fn wide_button(ui: &mut egui::Ui, icon: Icon, label: &str, theme: &Theme) -> bool {
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 40.0), egui::Sense::click());
@@ -769,6 +793,7 @@ pub fn wide_button(ui: &mut egui::Ui, icon: Icon, label: &str, theme: &Theme) ->
 }
 
 /// Menampilkan waktu mm:ss dengan animasi rolling digit mekanis untuk detik yang berganti (Odometer effect ala Mochy).
+#[allow(dead_code)]
 pub fn odometer_time(
     ui: &mut egui::Ui,
     time_s: f32,
@@ -993,6 +1018,7 @@ pub fn spark_tile(
 ///
 /// Dipakai Metrik sistem, sisa waktu Pomodoro, dan hitungan air. Satu bentuk
 /// untuk satu peran: "satu angka yang jadi alasan halaman ini ada".
+#[allow(dead_code)]
 pub fn stat_tile(
     ui: &mut egui::Ui,
     lebar: f32,
@@ -1160,4 +1186,124 @@ pub fn marquee_title(
     painter.galley(egui::pos2(rect.left() - offset, rect.top()), galley, color);
 
     resp
+}
+
+/// Berkas yang ditampung sementara di File Drop Shelf.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ShelfFile {
+    pub name: String,
+    pub path: std::path::PathBuf,
+    pub size_bytes: u64,
+}
+
+/// Menampilkan rak berkas sementara (File Drop Shelf).
+pub fn render_drop_shelf(
+    ui: &mut egui::Ui,
+    files: &mut Vec<ShelfFile>,
+    theme: &Theme,
+    accent: Color32,
+) {
+    if files.is_empty() {
+        return;
+    }
+
+    ui.add_space(4.0);
+    egui::Frame::none()
+        .fill(Color32::from_rgba_premultiplied(20, 20, 24, 220))
+        .stroke(Stroke::new(1.0, Color32::from_white_alpha(30)))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("📁 Drop Shelf")
+                        .size(11.0)
+                        .strong()
+                        .color(accent),
+                );
+                ui.label(
+                    egui::RichText::new(format!("({} berkas)", files.len()))
+                        .size(10.0)
+                        .color(theme.dim),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("Bersihkan")
+                                    .size(10.0)
+                                    .color(theme.dim),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        files.clear();
+                    }
+                });
+            });
+
+            ui.add_space(4.0);
+            let mut to_remove = None;
+            for (idx, f) in files.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("📄 {}", f.name))
+                            .size(11.0)
+                            .color(theme.ink),
+                    );
+                    let size_str = noktah_core::format::bytes(f.size_bytes);
+                    ui.label(
+                        egui::RichText::new(size_str)
+                            .size(10.0)
+                            .color(theme.dim),
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("✕")
+                                        .size(10.0)
+                                        .color(Color32::from_rgb(239, 68, 68)),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            to_remove = Some(idx);
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("📋 Salin").size(10.0).color(accent),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            ui.output_mut(|o| o.copied_text = f.path.to_string_lossy().to_string());
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("📂 Buka")
+                                        .size(10.0)
+                                        .color(theme.dim),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            let _ = std::process::Command::new("explorer.exe")
+                                .arg(format!("/select,{}", f.path.display()))
+                                .spawn();
+                        }
+                    });
+                });
+            }
+            if let Some(idx) = to_remove {
+                files.remove(idx);
+            }
+        });
 }

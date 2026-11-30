@@ -3,11 +3,28 @@
 //! Satu baris bisa punya beberapa timestamp, dan pecahannya bisa 2 atau 3
 //! digit: `[00:12.34]`, `[00:12.340]`, `[0:12]`.
 
-#[derive(Clone, Debug, PartialEq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LrcLine {
     /// detik
     pub time: f64,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub romaji: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translation: Option<String>,
+}
+
+impl LrcLine {
+    pub fn new(time: f64, text: impl Into<String>) -> Self {
+        Self {
+            time,
+            text: text.into(),
+            romaji: None,
+            translation: None,
+        }
+    }
 }
 
 /// Membaca `mm:ss`, `mm:ss.ff`, atau `mm:ss:fff` menjadi detik.
@@ -81,10 +98,7 @@ pub fn parse_lrc(raw: &str) -> Vec<LrcLine> {
         }
 
         for time in stamps {
-            out.push(LrcLine {
-                time,
-                text: text.clone(),
-            });
+            out.push(LrcLine::new(time, text.clone()));
         }
     }
 
@@ -127,6 +141,89 @@ pub fn active_line(lines: &[LrcLine], position_ms: i64) -> Option<usize> {
 /// mendarat tepat di baris itu posisinya harus `waktu - offset`.
 pub fn seek_target_ms(line_time_sec: f64, offset_ms: i64) -> i64 {
     (line_time_sec * 1000.0).round() as i64 - offset_ms
+}
+
+/// Menyelaraskan LRC sekunder (`romalrc` atau `tlyric`) ke daftar baris utama
+/// berdasarkan kecocokan timestamp terdekat dalam toleransi 150 ms.
+pub fn align_secondary_lrc(primary: &mut [LrcLine], secondary_raw: &str, as_romaji: bool) {
+    let parsed = parse_lrc(secondary_raw);
+    if !parsed.is_empty() && primary.iter().any(|l| l.time >= 0.0) {
+        const TOLERANCE_SEC: f64 = 0.15;
+        for line in primary.iter_mut() {
+            if line.time < 0.0 {
+                continue;
+            }
+            let best = parsed
+                .iter()
+                .filter(|s| {
+                    let t = s.text.trim();
+                    !t.is_empty() && t != line.text.trim()
+                })
+                .filter_map(|s| {
+                    let diff = (s.time - line.time).abs();
+                    if diff <= TOLERANCE_SEC {
+                        Some((diff, s.text.trim()))
+                    } else {
+                        None
+                    }
+                })
+                .min_by(|(a, _), (b, _)| a.total_cmp(b));
+
+            if let Some((_, txt)) = best {
+                if as_romaji {
+                    line.romaji = Some(txt.to_string());
+                } else {
+                    line.translation = Some(txt.to_string());
+                }
+            }
+        }
+        return;
+    }
+
+    if !primary.is_empty() && primary.iter().all(|l| l.time < 0.0) {
+        let plain: Vec<&str> = secondary_raw
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if plain.len() == primary.len() {
+            for (line, sec) in primary.iter_mut().zip(plain.into_iter()) {
+                if sec != line.text.trim() {
+                    if as_romaji {
+                        line.romaji = Some(sec.to_string());
+                    } else {
+                        line.translation = Some(sec.to_string());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Memilih teks satu baris untuk mini pill dengan urutan prioritas ketat:
+/// `Terjemahan -> Romaji -> Asli`.
+pub fn display_for_mini(line: &LrcLine, show_romaji: bool, show_translate: bool) -> &str {
+    if show_translate {
+        if let Some(tr) = line
+            .translation
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return tr;
+        }
+    }
+    if show_romaji {
+        if let Some(ro) = line
+            .romaji
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return ro;
+        }
+    }
+    &line.text
 }
 
 #[cfg(test)]
@@ -205,8 +302,8 @@ mod tests {
     #[test]
     fn baris_aktif_lirik_polos_tanpa_timestamp_menghasilkan_none() {
         let plain = vec![
-            LrcLine { time: -1.0, text: "Di sore hari yang lucu".into() },
-            LrcLine { time: -1.0, text: "Kita".into() },
+            LrcLine::new(-1.0, "Di sore hari yang lucu"),
+            LrcLine::new(-1.0, "Kita"),
         ];
         assert_eq!(active_line(&plain, 0), None);
         assert_eq!(active_line(&plain, 76_000), None);
@@ -225,5 +322,30 @@ mod tests {
         let lines = parse_lrc("[xx:yy]bukan\n[00:05.00]asli");
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].text, "asli");
+    }
+
+    #[test]
+    fn align_secondary_lrc_dan_display_mini_serta_serde_kompatibel() {
+        let legacy: LrcLine = serde_json::from_str(r#"{"time":12.5,"text":"사랑해"}"#).unwrap();
+        assert_eq!(legacy.romaji, None);
+        assert_eq!(legacy.translation, None);
+
+        let mut lines = parse_lrc("[00:10.00]사랑해\n[00:15.00]밤하늘");
+        align_secondary_lrc(
+            &mut lines,
+            "[00:10.12]saranghae\n[00:15.50]terlalu jauh",
+            true,
+        );
+        align_secondary_lrc(&mut lines, "[00:09.95]Aku cinta kamu", false);
+
+        assert_eq!(lines[0].romaji.as_deref(), Some("saranghae"));
+        assert_eq!(lines[0].translation.as_deref(), Some("Aku cinta kamu"));
+        assert_eq!(lines[1].romaji, None, "selisih 500ms di luar toleransi 150ms");
+
+        assert_eq!(display_for_mini(&lines[0], true, true), "Aku cinta kamu");
+        assert_eq!(display_for_mini(&lines[0], false, true), "Aku cinta kamu");
+        assert_eq!(display_for_mini(&lines[0], true, false), "saranghae");
+        assert_eq!(display_for_mini(&lines[0], false, false), "사랑해");
+        assert_eq!(display_for_mini(&lines[1], true, true), "밤하늘");
     }
 }

@@ -100,11 +100,14 @@ impl Default for GlassEffect {
 impl GlassEffect {
     pub const ALL: [GlassEffect; 3] = [GlassEffect::Off, GlassEffect::Light, GlassEffect::Full];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            GlassEffect::Off => "Mati",
-            GlassEffect::Light => "Ringan",
-            GlassEffect::Full => "Penuh",
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (GlassEffect::Off, Lang::Id) => "Mati",
+            (GlassEffect::Off, Lang::En) => "Off",
+            (GlassEffect::Light, Lang::Id) => "Ringan",
+            (GlassEffect::Light, Lang::En) => "Light",
+            (GlassEffect::Full, Lang::Id) => "Penuh",
+            (GlassEffect::Full, Lang::En) => "Full",
         }
     }
 
@@ -171,14 +174,15 @@ impl Provider {
         Provider::Ollama,
     ];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Provider::Openai => "OpenAI",
-            Provider::Gemini => "Google Gemini",
-            Provider::Openrouter => "OpenRouter",
-            Provider::Groq => "Groq",
-            Provider::Deepseek => "DeepSeek",
-            Provider::Ollama => "Ollama (lokal)",
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (Provider::Openai, _) => "OpenAI",
+            (Provider::Gemini, _) => "Google Gemini",
+            (Provider::Openrouter, _) => "OpenRouter",
+            (Provider::Groq, _) => "Groq",
+            (Provider::Deepseek, _) => "DeepSeek",
+            (Provider::Ollama, Lang::Id) => "Ollama (lokal)",
+            (Provider::Ollama, Lang::En) => "Ollama (local)",
         }
     }
 
@@ -210,14 +214,157 @@ impl Provider {
     }
 }
 
-fn default_true() -> bool {
+pub(crate) fn default_true() -> bool {
     true
+}
+
+fn default_theme_preset() -> String {
+    "obsidian".to_string()
+}
+
+fn default_glass_blur_radius() -> u8 {
+    3
+}
+
+fn default_glass_saturation() -> f32 {
+    1.35
 }
 
 /// Bawaan jeda hover: 240 ms, cukup membedakan "lewat sambil menunjuk" dari
 /// "sengaja membuka" tanpa terasa lambat.
 fn default_hover_delay() -> u32 {
     240
+}
+
+fn default_mini_font_scale() -> f32 {
+    Settings::DEFAULT_MINI_FONT_SCALE
+}
+
+fn default_lyric_font_size() -> f32 {
+    Settings::DEFAULT_LYRIC_FONT_SIZE
+}
+
+/// Pilihan bahasa target untuk terjemahan lirik.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LyricTranslateTarget {
+    #[default]
+    App,
+    Id,
+    En,
+}
+
+impl LyricTranslateTarget {
+    pub const ALL: [LyricTranslateTarget; 3] = [
+        LyricTranslateTarget::App,
+        LyricTranslateTarget::Id,
+        LyricTranslateTarget::En,
+    ];
+
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (LyricTranslateTarget::App, Lang::Id) => "Ikuti aplikasi",
+            (LyricTranslateTarget::App, Lang::En) => "Follow app language",
+            (LyricTranslateTarget::Id, Lang::Id) => "Indonesia",
+            (LyricTranslateTarget::Id, Lang::En) => "Indonesian",
+            (LyricTranslateTarget::En, Lang::Id) => "Inggris",
+            (LyricTranslateTarget::En, Lang::En) => "English",
+        }
+    }
+
+    pub fn resolve(self, ui_lang: Lang) -> Lang {
+        match self {
+            LyricTranslateTarget::App => ui_lang,
+            LyricTranslateTarget::Id => Lang::Id,
+            LyricTranslateTarget::En => Lang::En,
+        }
+    }
+}
+
+/// Pilihan halaman bawaan saat panel notch dibuka.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultPage {
+    LastOpened,
+    Home,
+    Music,
+    Pomodoro,
+    Tasks,
+    System,
+    Ask,
+    Agent,
+}
+
+impl Default for DefaultPage {
+    fn default() -> Self {
+        DefaultPage::LastOpened
+    }
+}
+
+/// Mode penempatan monitor untuk notch.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MonitorMode {
+    Primary,
+    Cursor,
+    Index(u32),
+}
+
+impl Default for MonitorMode {
+    fn default() -> Self {
+        MonitorMode::Primary
+    }
+}
+
+impl MonitorMode {
+    pub const ALL: [MonitorMode; 2] = [
+        MonitorMode::Primary,
+        MonitorMode::Cursor,
+    ];
+
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (MonitorMode::Primary, Lang::Id) => "Layar Utama",
+            (MonitorMode::Primary, Lang::En) => "Primary Screen",
+            (MonitorMode::Cursor, Lang::Id) => "Ikuti Kursor",
+            (MonitorMode::Cursor, Lang::En) => "Follow Cursor",
+            (MonitorMode::Index(_), Lang::Id) => "Monitor Tertentu",
+            (MonitorMode::Index(_), Lang::En) => "Specific Monitor",
+        }
+    }
+}
+
+impl DefaultPage {
+    pub const ALL: [DefaultPage; 8] = [
+        DefaultPage::LastOpened,
+        DefaultPage::Home,
+        DefaultPage::Music,
+        DefaultPage::Pomodoro,
+        DefaultPage::Tasks,
+        DefaultPage::System,
+        DefaultPage::Ask,
+        DefaultPage::Agent,
+    ];
+
+    pub fn label(&self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (DefaultPage::LastOpened, Lang::Id) => "Terakhir dibuka",
+            (DefaultPage::LastOpened, Lang::En) => "Last opened",
+            (DefaultPage::Home, Lang::Id) => "Beranda",
+            (DefaultPage::Home, Lang::En) => "Home",
+            (DefaultPage::Music, Lang::Id) => "Musik",
+            (DefaultPage::Music, Lang::En) => "Music",
+            (DefaultPage::Pomodoro, Lang::Id) => "Fokus",
+            (DefaultPage::Pomodoro, Lang::En) => "Focus",
+            (DefaultPage::Tasks, Lang::Id) => "Tugas",
+            (DefaultPage::Tasks, Lang::En) => "Tasks",
+            (DefaultPage::System, Lang::Id) => "Sistem",
+            (DefaultPage::System, Lang::En) => "System",
+            (DefaultPage::Ask, Lang::Id) => "Tanya AI",
+            (DefaultPage::Ask, Lang::En) => "Ask AI",
+            (DefaultPage::Agent, _) => "Agent",
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -264,6 +411,18 @@ pub struct Settings {
     #[serde(default = "default_hover_delay")]
     pub hover_delay_ms: u32,
     pub glass_effect: GlassEffect,
+    #[serde(default = "default_theme_preset")]
+    pub theme_preset: String,
+    #[serde(default)]
+    pub custom_accent_hex: Option<String>,
+    #[serde(default)]
+    pub glass_tint_rgb: [u8; 3],
+    #[serde(default)]
+    pub glass_specular: f32,
+    #[serde(default = "default_glass_blur_radius")]
+    pub glass_blur_radius: u8,
+    #[serde(default = "default_glass_saturation")]
+    pub glass_saturation: f32,
     // Baris minimized: item mana yang tampil.
     pub mini_art: bool,
     pub mini_title: bool,
@@ -282,6 +441,17 @@ pub struct Settings {
     /// Maskot / status Agent Claude Code di baris minimized.
     #[serde(default = "default_true")]
     pub mini_agent: bool,
+    /// Kembali ke mode idle (`[Noki] + [Jam] + [||||]`) saat musik di-pause
+    /// atau tidak ada audio yang diputar. Bila `false`, pill tetap menahan
+    /// tampilan lagu terakhir selama sesi SMTC aktif.
+    #[serde(default = "default_true")]
+    pub mini_idle_on_pause: bool,
+    /// Halaman bawaan yang ditampilkan setiap kali panel notch dibuka.
+    #[serde(default)]
+    pub default_page: DefaultPage,
+    /// Tahan banner non-esensial saat timer Fokus sedang berjalan.
+    #[serde(default = "default_true")]
+    pub focus_dnd: bool,
     pub start_with_windows: bool,
     /// Durasi pomodoro dalam menit.
     pub focus_minutes: u32,
@@ -301,6 +471,42 @@ pub struct Settings {
     pub nav_ask: bool,
     #[serde(default = "default_true")]
     pub nav_agent: bool,
+    /// Sembunyikan notch otomatis saat mendeteksi jendela layar penuh (game, video).
+    #[serde(default)]
+    pub fullscreen_autohide: bool,
+    /// Mode penempatan monitor (Layar Utama atau Ikuti Kursor).
+    #[serde(default)]
+    pub monitor_mode: MonitorMode,
+    /// Mengaktifkan kalender lokal .ics.
+    #[serde(default = "default_true")]
+    pub calendar_enabled: bool,
+    /// Lokasi custom berkas kalender .ics (kosong = bawaan %APPDATA%\Noktah\calendar.ics).
+    #[serde(default)]
+    pub calendar_ics_path: String,
+    /// Mengaktifkan File Drop Shelf (rak penampung berkas sementara).
+    #[serde(default = "default_true")]
+    pub file_shelf_enabled: bool,
+    /// Menampilkan HUD banner saat perangkat audio beralih / tersambung.
+    #[serde(default = "default_true")]
+    pub audio_hud_enabled: bool,
+    /// Menerima custom status tile dari noktah-hook.
+    #[serde(default = "default_true")]
+    pub custom_tiles_enabled: bool,
+    /// Skala ukuran font untuk elemen baris minimized / pill (`0.80 ..= 1.25`).
+    #[serde(default = "default_mini_font_scale")]
+    pub mini_font_scale: f32,
+    /// Ukuran font dasar lirik pada halaman Musik expand (`11.0 ..= 20.0 px`).
+    #[serde(default = "default_lyric_font_size")]
+    pub lyric_font_size: f32,
+    /// Tampilkan transliterasi Romaji untuk lirik Korea (Hangul) / Jepang (Kana).
+    #[serde(default)]
+    pub lyrics_romaji: bool,
+    /// Tampilkan terjemahan lirik lagu.
+    #[serde(default)]
+    pub lyrics_translate: bool,
+    /// Target bahasa terjemahan lirik (`app` mengikuti bahasa aplikasi).
+    #[serde(default)]
+    pub lyrics_translate_lang: LyricTranslateTarget,
 }
 
 impl Default for Settings {
@@ -340,6 +546,9 @@ impl Default for Settings {
             mini_cpu: true,
             mini_ram: true,
             mini_agent: true,
+            mini_idle_on_pause: true,
+            default_page: DefaultPage::LastOpened,
+            focus_dnd: true,
             start_with_windows: false,
             focus_minutes: 25,
             break_minutes: 5,
@@ -350,6 +559,24 @@ impl Default for Settings {
             nav_system: true,
             nav_ask: true,
             nav_agent: true,
+            fullscreen_autohide: false,
+            monitor_mode: MonitorMode::Primary,
+            calendar_enabled: true,
+            calendar_ics_path: String::new(),
+            file_shelf_enabled: true,
+            audio_hud_enabled: true,
+            custom_tiles_enabled: true,
+            theme_preset: "obsidian".into(),
+            custom_accent_hex: None,
+            glass_tint_rgb: [0, 0, 0],
+            glass_specular: 0.0,
+            glass_blur_radius: 3,
+            glass_saturation: 1.35,
+            mini_font_scale: Self::DEFAULT_MINI_FONT_SCALE,
+            lyric_font_size: Self::DEFAULT_LYRIC_FONT_SIZE,
+            lyrics_romaji: false,
+            lyrics_translate: false,
+            lyrics_translate_lang: LyricTranslateTarget::App,
         }
     }
 }
@@ -371,22 +598,66 @@ impl MiniPreset {
         MiniPreset::Lengkap,
     ];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            MiniPreset::Standar => "Standar",
-            MiniPreset::ModeLirik => "Mode Lirik",
-            MiniPreset::FokusLirik => "Fokus Lirik",
-            MiniPreset::Lengkap => "Lengkap",
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (MiniPreset::Standar, Lang::Id) => "Standar",
+            (MiniPreset::Standar, Lang::En) => "Standard",
+            (MiniPreset::ModeLirik, Lang::Id) => "Mode Lirik",
+            (MiniPreset::ModeLirik, Lang::En) => "Lyrics Mode",
+            (MiniPreset::FokusLirik, Lang::Id) => "Fokus Lirik",
+            (MiniPreset::FokusLirik, Lang::En) => "Lyrics Focus",
+            (MiniPreset::Lengkap, Lang::Id) => "Lengkap",
+            (MiniPreset::Lengkap, Lang::En) => "Full",
         }
     }
 }
 
 impl Settings {
+    pub const DEFAULT_MINI_FONT_SCALE: f32 = 1.0;
+    pub const MINI_FONT_SCALE_MIN: f32 = 0.80;
+    pub const MINI_FONT_SCALE_MAX: f32 = 1.25;
+    pub const DEFAULT_LYRIC_FONT_SIZE: f32 = 13.5;
+    pub const LYRIC_FONT_SIZE_MIN: f32 = 11.0;
+    pub const LYRIC_FONT_SIZE_MAX: f32 = 20.0;
+
+    /// Mengembalikan skala font mode minimize yang sudah di-clamp pada rentang aman.
+    pub fn clamped_mini_font_scale(&self) -> f32 {
+        clamp_finite(
+            self.mini_font_scale,
+            Self::MINI_FONT_SCALE_MIN,
+            Self::MINI_FONT_SCALE_MAX,
+            Self::DEFAULT_MINI_FONT_SCALE,
+        )
+    }
+
+    /// Mengembalikan ukuran dasar font lirik expand yang sudah di-clamp pada rentang aman.
+    pub fn clamped_lyric_font_size(&self) -> f32 {
+        clamp_finite(
+            self.lyric_font_size,
+            Self::LYRIC_FONT_SIZE_MIN,
+            Self::LYRIC_FONT_SIZE_MAX,
+            Self::DEFAULT_LYRIC_FONT_SIZE,
+        )
+    }
+
     /// Memakai penyedia baru sekaligus menimpa model dan alamat dasarnya.
     pub fn switch_provider(&mut self, provider: Provider) {
         self.provider = provider;
         self.model = provider.default_model().into();
         self.base_url = provider.base_url().into();
+    }
+
+    /// Menentukan apakah baris minimized menampilkan mode pemutar musik
+    /// atau kembali ke mode idle.
+    pub fn show_media_in_mini(&self, media_active: bool, media_playing: bool) -> bool {
+        if !media_active {
+            return false;
+        }
+        if self.mini_idle_on_pause {
+            media_playing
+        } else {
+            true
+        }
     }
 
     pub fn apply_preset(&mut self, preset: MiniPreset) {
@@ -505,6 +776,25 @@ impl Settings {
         }
         if self.city.trim().is_empty() {
             self.city = "Jakarta".into();
+        }
+        self.glass_specular = if self.glass_specular.is_finite() {
+            self.glass_specular.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.glass_blur_radius = self.glass_blur_radius.clamp(1, 5);
+        self.glass_saturation = clamp_finite(self.glass_saturation, 0.8, 2.0, 1.35);
+        self.mini_font_scale = self.clamped_mini_font_scale();
+        self.lyric_font_size = self.clamped_lyric_font_size();
+        if let Some(raw) = &self.custom_accent_hex {
+            if let Some(rgb) = crate::theme_preset::parse_hex_rgb(raw) {
+                self.custom_accent_hex = Some(crate::theme_preset::format_hex_rgb(rgb));
+            } else {
+                self.custom_accent_hex = None;
+            }
+        }
+        if self.theme_preset.trim().is_empty() {
+            self.theme_preset = "obsidian".into();
         }
     }
 }
@@ -764,5 +1054,101 @@ mod tests {
     fn bahasa_bisa_dibolak_balik() {
         assert_eq!(Lang::Id.toggle(), Lang::En);
         assert_eq!(Lang::En.toggle(), Lang::Id);
+    }
+
+    #[test]
+    fn show_media_in_mini_mengikuti_setelan_idle_saat_pause() {
+        let mut s = Settings::default();
+        assert!(s.mini_idle_on_pause);
+        let dari_kosong: Settings = serde_json::from_str("{}").unwrap();
+        assert!(dari_kosong.mini_idle_on_pause);
+
+        // Bawaan: kembali ke mode idle saat tidak aktif atau pause
+        assert!(!s.show_media_in_mini(false, false));
+        assert!(s.show_media_in_mini(true, true));
+        assert!(!s.show_media_in_mini(true, false));
+
+        // Jika dimatikan: tetap pertahankan tampilan lagu terakhir saat pause
+        s.mini_idle_on_pause = false;
+        assert!(!s.show_media_in_mini(false, false));
+        assert!(s.show_media_in_mini(true, true));
+        assert!(s.show_media_in_mini(true, false));
+    }
+
+    #[test]
+    fn default_page_dan_focus_dnd_bawaan() {
+        let s = Settings::default();
+        assert_eq!(s.default_page, DefaultPage::LastOpened);
+        assert!(s.focus_dnd);
+
+        let raw = serde_json::to_string(&DefaultPage::Pomodoro).unwrap();
+        assert_eq!(raw, "\"pomodoro\"");
+        let back: DefaultPage = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back, DefaultPage::Pomodoro);
+
+        let dari_kosong: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(dari_kosong.default_page, DefaultPage::LastOpened);
+        assert!(dari_kosong.focus_dnd);
+    }
+
+    #[test]
+    fn custom_font_size_defaults_compat_and_sanitize() {
+        let def = Settings::default();
+        assert_eq!(def.mini_font_scale, 1.0);
+        assert_eq!(def.lyric_font_size, 13.5);
+
+        let legacy: Settings = serde_json::from_str(r#"{"city":"Bandung"}"#).unwrap();
+        assert_eq!(legacy.mini_font_scale, 1.0);
+        assert_eq!(legacy.lyric_font_size, 13.5);
+
+        let mut s = Settings::default();
+        s.mini_font_scale = f32::NAN;
+        s.lyric_font_size = f32::INFINITY;
+        s.sanitize();
+        assert_eq!(s.mini_font_scale, 1.0);
+        assert_eq!(s.lyric_font_size, 13.5);
+
+        s.mini_font_scale = f32::NEG_INFINITY;
+        s.lyric_font_size = f32::NAN;
+        s.sanitize();
+        assert_eq!(s.mini_font_scale, 1.0);
+        assert_eq!(s.lyric_font_size, 13.5);
+
+        s.mini_font_scale = 0.25;
+        s.lyric_font_size = 4.0;
+        s.sanitize();
+        assert_eq!(s.mini_font_scale, Settings::MINI_FONT_SCALE_MIN);
+        assert_eq!(s.lyric_font_size, Settings::LYRIC_FONT_SIZE_MIN);
+
+        s.mini_font_scale = 2.5;
+        s.lyric_font_size = 42.0;
+        s.sanitize();
+        assert_eq!(s.mini_font_scale, Settings::MINI_FONT_SCALE_MAX);
+        assert_eq!(s.lyric_font_size, Settings::LYRIC_FONT_SIZE_MAX);
+    }
+
+    #[test]
+    fn lyrics_romaji_translate_defaults_and_target_resolution() {
+        let s = Settings::default();
+        assert!(!s.lyrics_romaji);
+        assert!(!s.lyrics_translate);
+        assert_eq!(s.lyrics_translate_lang, LyricTranslateTarget::App);
+        assert_eq!(s.lyrics_translate_lang.resolve(Lang::Id), Lang::Id);
+        assert_eq!(s.lyrics_translate_lang.resolve(Lang::En), Lang::En);
+        assert_eq!(LyricTranslateTarget::Id.resolve(Lang::En), Lang::Id);
+        assert_eq!(LyricTranslateTarget::En.resolve(Lang::Id), Lang::En);
+
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.lyrics_romaji);
+        assert!(!legacy.lyrics_translate);
+        assert_eq!(legacy.lyrics_translate_lang, LyricTranslateTarget::App);
+    }
+}
+
+fn clamp_finite(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback
     }
 }

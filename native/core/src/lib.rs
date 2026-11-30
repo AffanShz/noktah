@@ -3,6 +3,7 @@
 //! Tidak ada `egui` dan tidak ada `windows` di sini, supaya seluruh aturan
 //! permainan bisa diuji di mesin apa pun tanpa membuka jendela.
 
+pub mod calendar;
 pub mod format;
 pub mod i18n;
 pub mod lrc;
@@ -11,8 +12,16 @@ pub mod model;
 pub mod pill;
 pub mod reminders;
 pub mod settings;
+pub mod theme_preset;
+pub mod tile;
+pub mod translit;
 
+pub use calendar::CalendarEvent;
 pub use model::{
-    ChatMessage, MediaState, PomodoroMode, PomodoroState, Todo, WaterState, WeatherNow,
+    ChatMessage, MediaState, PomodoroMode, PomodoroState, Scratchpad, Todo, WaterState, WeatherNow,
 };
-pub use settings::{Accent, Lang, MiniPreset, Provider, Settings};
+pub use settings::{
+    Accent, DefaultPage, Lang, LyricTranslateTarget, MiniPreset, MonitorMode, Provider, Settings,
+};
+pub use theme_preset::ThemePreset;
+pub use tile::{CustomTile, TileStore, TileTone};

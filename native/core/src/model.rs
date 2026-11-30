@@ -30,6 +30,15 @@ impl Todo {
     }
 }
 
+/// Catatan cepat (scratchpad) persisten dengan stempel waktu pembaruan terakhir.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Scratchpad {
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -160,6 +169,9 @@ pub struct PomodoroState {
     pub sessions_today: u32,
     #[serde(default)]
     pub last_date: String,
+    /// Riwayat jumlah sesi selesai harian (maks 7 hari terakhir: `(YYYY-MM-DD, count)`).
+    #[serde(default)]
+    pub history: Vec<(String, u32)>,
 }
 
 impl Default for PomodoroState {
@@ -170,6 +182,7 @@ impl Default for PomodoroState {
             remaining_secs: 25 * 60,
             sessions_today: 0,
             last_date: String::new(),
+            history: Vec::new(),
         }
     }
 }
@@ -215,9 +228,19 @@ impl PomodoroState {
         false
     }
 
-    /// Reset counter sesi harian saat tanggal kalender berganti.
+    /// Reset counter sesi harian saat tanggal kalender berganti sambil
+    /// mengarsipkan total sesi hari sebelumnya ke riwayat 7 hari.
     pub fn check_daily_reset(&mut self, today: &str) -> bool {
         if !self.last_date.is_empty() && self.last_date != today {
+            if let Some(entry) = self.history.iter_mut().find(|(d, _)| d == &self.last_date) {
+                entry.1 = self.sessions_today;
+            } else {
+                self.history.push((self.last_date.clone(), self.sessions_today));
+            }
+            if self.history.len() > 7 {
+                let drop_n = self.history.len() - 7;
+                self.history.drain(0..drop_n);
+            }
             self.sessions_today = 0;
             self.last_date = today.to_string();
             true
@@ -227,6 +250,12 @@ impl PomodoroState {
         } else {
             false
         }
+    }
+
+    /// Total sesi fokus selesai dalam jendela 7 hari terakhir (termasuk hari ini).
+    pub fn weekly_total(&self) -> u32 {
+        let past: u32 = self.history.iter().rev().take(6).map(|(_, n)| *n).sum();
+        self.sessions_today.saturating_add(past)
     }
 }
 
@@ -308,6 +337,8 @@ pub struct PermissionRequest {
     pub tool_input: serde_json::Value,
     #[serde(default)]
     pub suggestions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_title: Option<String>,
 }
 
 /// Status lifecycle agent Claude Code.
@@ -401,6 +432,95 @@ pub struct AgentHookPayload {
     pub last_assistant_message: Option<String>,
     #[serde(default)]
     pub permission_suggestions: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile: Option<crate::tile::CustomTile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_subtitle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_tone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_progress: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_ttl_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_pin_mini: Option<bool>,
+}
+
+impl AgentHookPayload {
+    /// Konversi payload hook menjadi CustomTile jika memuat informasi tile.
+    ///
+    /// Mendukung format bersarang (`tile`) dengan override opsional dari field `tile_*`,
+    /// maupun format flat `tile_*` langsung, dengan fallback `value` dari
+    /// `last_assistant_message` atau `prompt`.
+    pub fn into_custom_tile(&self, now_ms: i64) -> Option<crate::tile::CustomTile> {
+        let ev = self.hook_event_name.trim().to_lowercase();
+        let is_tile_event = matches!(
+            ev.as_str(),
+            "tile" | "tile-set" | "tile_set" | "custom_tile" | "status_tile"
+        );
+
+        let has_tile_indicator = self.tile.is_some()
+            || self.tile_id.is_some()
+            || self.tile_title.is_some()
+            || self.tile_value.is_some()
+            || self.tile_subtitle.is_some()
+            || self.tile_tone.is_some()
+            || self.tile_progress.is_some()
+            || self.tile_ttl_secs.is_some()
+            || self.tile_pin_mini.is_some()
+            || is_tile_event;
+
+        if !has_tile_indicator {
+            return None;
+        }
+
+        let mut tile = self.tile.clone().unwrap_or_default();
+
+        if let Some(id) = &self.tile_id {
+            tile.id = id.clone();
+        }
+        if let Some(title) = &self.tile_title {
+            tile.title = title.clone();
+        }
+        if let Some(val) = &self.tile_value {
+            tile.value = val.clone();
+        }
+        if let Some(sub) = &self.tile_subtitle {
+            tile.subtitle = Some(sub.clone());
+        }
+        if let Some(tone_str) = &self.tile_tone {
+            tile.tone = crate::tile::TileTone::parse(tone_str);
+        }
+        if let Some(prog) = self.tile_progress {
+            tile.progress = Some(prog);
+        }
+        if let Some(ttl) = self.tile_ttl_secs {
+            tile.ttl_secs = Some(ttl);
+        }
+        if let Some(pin) = self.tile_pin_mini {
+            tile.pin_mini = pin;
+        }
+
+        if tile.value.is_empty() {
+            if let Some(msg) = self
+                .last_assistant_message
+                .as_deref()
+                .or(self.prompt.as_deref())
+            {
+                if !msg.trim().is_empty() {
+                    tile.value = msg.trim().to_string();
+                }
+            }
+        }
+
+        Some(tile.normalized(now_ms))
+    }
 }
 
 #[cfg(test)]
@@ -513,6 +633,7 @@ mod tests {
             tool_name: "Bash".into(),
             tool_input: serde_json::json!({"command": "cargo test"}),
             suggestions: vec!["Bash(cargo test)".into()],
+            session_title: Some("noktah-workspace".into()),
         };
         let status = AgentStatus::AwaitingApproval(req);
         let raw = serde_json::to_string(&status).unwrap();
@@ -584,9 +705,106 @@ mod tests {
         assert!(!p.check_daily_reset("2026-11-15"));
         assert_eq!(p.sessions_today, 4);
 
-        // Hari baru mereset sessions_today ke 0
+        // Hari baru mereset sessions_today ke 0 dan menyimpan riwayat
         assert!(p.check_daily_reset("2026-11-16"));
         assert_eq!(p.sessions_today, 0);
         assert_eq!(p.last_date, "2026-11-16");
+        assert_eq!(p.history, vec![("2026-11-15".to_string(), 4)]);
+        assert_eq!(p.weekly_total(), 4);
+    }
+
+    #[test]
+    fn riwayat_fokus_7_hari_dan_scratchpad_serde() {
+        let mut p = PomodoroState::default();
+        p.last_date = "2026-11-10".into();
+        for day in 11..=18 {
+            p.sessions_today = day - 1;
+            assert!(p.check_daily_reset(&format!("2026-11-{day:02}")));
+        }
+        assert_eq!(p.history.len(), 7);
+        assert_eq!(p.history[0].0, "2026-11-11");
+        p.sessions_today = 2;
+        // 6 hari sebelumnya (12..=17) + hari ini (2)
+        assert_eq!(p.weekly_total(), 12 + 13 + 14 + 15 + 16 + 17 + 2);
+
+        let note = Scratchpad {
+            content: "Catatan cepat".into(),
+            updated_at: 1_700_000_000_000,
+        };
+        let raw = serde_json::to_string(&note).unwrap();
+        let back: Scratchpad = serde_json::from_str(&raw).unwrap();
+        assert_eq!(note, back);
+    }
+
+    #[test]
+    fn into_custom_tile_parsing_and_fallbacks() {
+        use crate::tile::TileTone;
+
+        // 1. Nested tile object
+        let payload1 = AgentHookPayload {
+            hook_event_name: "custom_tile".into(),
+            tile: Some(crate::tile::CustomTile {
+                id: "build".into(),
+                title: "Build".into(),
+                value: "Running".into(),
+                subtitle: Some("job #12".into()),
+                tone: TileTone::Warning,
+                progress: Some(0.4),
+                ttl_secs: Some(120),
+                updated_at_ms: 100,
+                pin_mini: true,
+            }),
+            ..Default::default()
+        };
+        let tile1 = payload1.into_custom_tile(200).expect("should parse nested tile");
+        assert_eq!(tile1.id, "build");
+        assert_eq!(tile1.title, "Build");
+        assert_eq!(tile1.value, "Running");
+        assert_eq!(tile1.subtitle.as_deref(), Some("job #12"));
+        assert_eq!(tile1.tone, TileTone::Warning);
+        assert_eq!(tile1.progress, Some(0.4));
+        assert_eq!(tile1.ttl_secs, Some(120));
+        assert_eq!(tile1.updated_at_ms, 100);
+        assert!(tile1.pin_mini);
+
+        // 2. Nested tile with flat overrides
+        let payload2 = AgentHookPayload {
+            hook_event_name: "tile".into(),
+            tile: Some(tile1.clone()),
+            tile_value: Some("Success".into()),
+            tile_tone: Some("success".into()),
+            tile_progress: Some(1.0),
+            ..Default::default()
+        };
+        let tile2 = payload2.into_custom_tile(300).expect("should apply overrides");
+        assert_eq!(tile2.id, "build");
+        assert_eq!(tile2.value, "Success");
+        assert_eq!(tile2.tone, TileTone::Success);
+        assert_eq!(tile2.progress, Some(1.0));
+
+        // 3. Flat fields with fallback to last_assistant_message for value
+        let payload3 = AgentHookPayload {
+            hook_event_name: "tile".into(),
+            tile_id: Some("deploy".into()),
+            last_assistant_message: Some("Deployed to prod".into()),
+            tile_tone: Some("accent".into()),
+            tile_pin_mini: Some(true),
+            ..Default::default()
+        };
+        let tile3 = payload3.into_custom_tile(400).expect("should parse flat fields");
+        assert_eq!(tile3.id, "deploy");
+        assert_eq!(tile3.title, "deploy");
+        assert_eq!(tile3.value, "Deployed to prod");
+        assert_eq!(tile3.tone, TileTone::Accent);
+        assert!(tile3.pin_mini);
+        assert_eq!(tile3.updated_at_ms, 400);
+
+        // 4. Non-tile payload returns None
+        let non_tile = AgentHookPayload {
+            hook_event_name: "userpromptsubmit".into(),
+            prompt: Some("hello".into()),
+            ..Default::default()
+        };
+        assert!(non_tile.into_custom_tile(500).is_none());
     }
 }

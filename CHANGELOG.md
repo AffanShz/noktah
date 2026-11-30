@@ -3,6 +3,124 @@
 Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/),
 versi mengikuti [SemVer](https://semver.org/lang/id/).
 
+## [2.1.0] - 2026-11-29
+
+### Ditambahkan
+- **Mode Romaji & Terjemahan Lirik (`noktah-core::translit`, `lyrics_client`, `music`, `settings`)** — transliterasi offline *Revised Romanization* Hangul dan *Hepburn* Hiragana/Katakana dengan deteksi otomatis skrip Latin/non-Latin (`lyrics_need_quick_toggles`), pengayaan lirik terjemahan/romaji via NetEase (`tv=1&rv=1`) dan fallback batch AI (40 baris per batch, `stream: false`, guard bahasa target `looks_like_target_lang`), cache disk multi-bahasa backward-compatible, chip toggle kontekstual `R`/`T` di halaman Music, prioritas tampilan 1 baris pill minimize (*Terjemahan → Romaji → Asli*), serta toggle dan pilihan bahasa target terjemahan (`App`/`Id`/`En`) di *Settings → Music & Lyrics* (#27).
+- **Kustomisasi Ukuran Font Mode Minimize & Lirik Expand (`settings`, `mini`, `music`)** — pengaturan ukuran font terpisah untuk baris minimized dan lirik pada tampilan expand beserta kontrolnya di *Settings* dan cakupan unit/layout test (#26).
+
+### Diperbaiki
+- **Penghapusan UI-Thread Blocking & Stabilisasi Shutdown (`bg_io`, `blur`, `calendar_worker`, `audio`, `os`, `fonts`)** — memindahkan operasi I/O disk, pembacaan/penulisan Registry Windows, inisialisasi/event COM audio, pemrosesan backdrop blur, parsing kalender `.ics`, pemuatan font, dan alur shutdown keluar dari UI thread ke background worker serta menyempurnakan isolasi test & logger (#25).
+
+## [2.0.0] - 2026-11-27
+
+### Ditambahkan
+- **Code Signing Dual-Mode di CI (`.github/workflows/release-native.yml`)** — langkah deteksi `detect_signing` (`GITHUB_OUTPUT` tanpa `secrets.*` di `steps[*].if:`) yang mendukung penandatanganan *Azure Trusted Signing* (`azure/trusted-signing-action@v0.5.0`) atau sertifikat PFX via `signtool.exe` + RFC3161 *timestamp* (beserta pembersihan berkas sementara di blok `finally`), serta mode *fallback* `unsigned` yang menjaga pipeline rilis tetap hijau sebelum secret dikonfigurasi, dengan urutan `SHA256` `BACA-DULU.txt` tetap kompatibel penuh dengan *self-updater*.
+- **Paket `winget` Skema `1.6.0` & Validator (`packaging/winget/`)** — generator manifest `generate-manifests.ps1` (`AffanShz.Noktah` dwibahasa `en-US`/`id-ID`, alias portabel ganda `noktah` & `noktah-hook`) dan validator `validate-manifests.ps1` berbasis regex *case-sensitive*, menghasilkan manifest yang lulus `winget validate --manifest` tanpa galat maupun peringatan serta dilampirkan sebagai `noktah-v2.0.0-winget-manifests.zip` di GitHub Release.
+- **Metadata `noktah-hook.exe` & Registrasi User `PATH` (`native/hook/build.rs`, `os.rs`, `settings.rs`)** — embedding resource `VERSIONINFO` (`ProductName = "Noktah"`) + manifest `asInvoker`, penambahan/penghapusan `HKCU\Environment\Path` (`REG_EXPAND_SZ` + `WM_SETTINGCHANGE`) yang aman terhadap binary uji via guard ganda `cfg!(test)` + `looks_like_test_binary()`, i18n dwibahasa ID+EN, serta saklar di *Settings → AI*.
+- **Panduan Distribusi & Pembaruan Dokumentasi (`docs/DISTRIBUTION.md`, `README.md`)** — panduan lengkap instalasi `winget`, pengajuan PR ke `winget-pkgs`, konfigurasi GitHub Secrets Code Signing, serta dokumentasi fitur terbaru.
+
+### Diperbaiki
+- **Penjajaran Kolom *Row* Pengaturan (`widgets::row_desc`)** — pembatasan lebar kolom kiri terhadap kontrol kanan yang direserve/cache agar deskripsi panjang pada jendela *Settings* ukuran minimum `640×460` membungkus rapi tanpa menabrak tombol/saklar kanan (`244` unit test lulus, `0` compiler warning).
+
+## [1.6.1] - 2026-11-27
+
+### Ditambahkan
+- **Toast Settings & Input Kustom Baru** — Toast notifikasi mengambang pada viewport *Settings* yang terikat token desain (`style::`) dengan *word-wrap* dan *clamping* viewport, input path kalender `.ics` lokal, dukungan pengingat inline `@HH:MM` pada input tugas (`noktah-core::reminders::extract_inline_due`), serta pembaruan `ThemePreset::from_json_str` yang menolak JSON kosong/tidak relevan.
+- **Dukungan Multi-Monitor & CI Preview** — Penempatan ulang ke monitor `Primary` maupun `Index` (`platform.rs`), validasi ketat HEX 6-digit (`#+1+2+3` ditolak), pembacaan setelan `store::load_strict`, serta pemicu `pull_request` pada `.github/workflows/native-preview.yml`.
+
+### Diperbaiki
+- **Kualitas Visual Liquid Glass** — Penghapusan *double-alpha* dan *double-premultiplication* pada mesh gradien 3-titik, *screen-space UV mapping* pada backdrop terblur, penyamaan alfa telinga dengan panel, serta pencegahan *self-capture* maupun pengulangan capture setelah *idle trim*.
+- **IPC Tile, Wakeup & Header System** — Pemanggilan `poll_ipc()` lebih awal sebelum close guard & kalkulasi lebar pill (`compute_pill_target`), prioritas prompt izin di atas hover-exit di frame yang sama, jadwal `next_wake()` TTL deterministik, fallback `tile.id` bersarang pada `tile-remove`, prioritas `--title` di `noktah-hook`, dan tata letak kiri-ke-kanan tombol header `System | Tiles (N) | Clear`.
+- **Lokalisasi, Updater & Isolasi Test** — Lokalisasi dwibahasa ID+EN seluruh tab *Settings*, pesan error updater terstruktur (`UpdateError`) dan status `sha256_verified` jujur di tab *About*, penghapusan event basi saat mengganti path kalender `.ics`, statistik tugas mengecualikan tugas selesai/sudah berbunyi, pembersihan `#![allow(dead_code)]`, serta isolasi penuh `%APPDATA%\Noktah` & Registry Windows via `Noktah::new_for_test()` dan guard `logger` di `cfg!(test)` (240 test lulus, 0 warning).
+
+## [1.6.0] - 2026-11-25
+
+### Ditambahkan
+- **Skema `ThemePreset` & 5 Preset Kurasi (`noktah-core::theme_preset`)** — Dukungan penuh 5 preset kurasi bawaan (*Obsidian*, *Liquid Glass*, *Midnight Frost*, *Aurora*, *Emerald Slate*), kustomisasi warna aksen `#RRGGBB` beserta pemeriksaan kontras WCAG (`legible_accent` + `on_color`), serta sanitasi batas parameter visual (`glass_specular`, `glass_blur_radius`, `glass_saturation`).
+- **Impor & Ekspor Preset JSON** — Ekspor konfigurasi tampilan ke clipboard sistem dan `theme-preset.json` serta impor satu-klik dari clipboard atau berkas lokal dengan batas ukuran aman 32 KB (berkas preset ikut dibersihkan oleh `store::wipe_in()`).
+- **UI Pengaturan Tampilan Lengkap** — Chip pemilihan preset kurasi, input teks warna aksen HEX kustom + tombol reset, tombol Ekspor/Impor preset, dan slider *Specular Rim*, *Blur Radius*, serta *Saturation* pada tab *Appearance*.
+- **Unit & Layout Test Baru** — Penambahan 11 test baru (`107 noktah-core` + `5 noktah-hook` + `108 noktah-native`, total 220 test lulus).
+
+### Diperbaiki
+- **Stabilitas Backdrop & Specular Liquid Glass (`blur.rs`, `glass.rs`, `frame.rs`)** — Penambalan strip pill (`inpaint_pill_strip`) di 55% tengah atas sebelum box-blur agar ekspansi dari pill tidak meninggalkan bayangan gelap self-capture, penyesuaian saturasi BT.709, rentang alpha dinamis `125..=220` saat blur aktif, gradien tint kaca 3-titik, garis specular rim 1 px + bottom refraction highlight, dan flag `glass_dirty` agar capture ulang selalu sinkron setelah perubahan tema.
+
+## [1.5.0] - 2026-11-25
+
+### Ditambahkan
+- **Custom Status Tiles via `noktah-hook`** — Skema payload IPC baru (`noktah-core::tile`) yang mendukung hingga 6 kartu metrik/status kustom (`CustomTile`, `TileTone`, `TileStore`) tanpa mengganggu state agent Claude Code/Antigravity.
+- **Perintah CLI Tile di `noktah-hook`** — Dukungan event `tile`, `tile-set`, `tile-remove`, dan `tile-clear` beserta opsi `--id`, `-v`/`--value`, `--subtitle`, `--tone`, `--progress` (normalisasi 0–100% atau 0.0–1.0), `--ttl`, dan `--pin-mini` untuk menyematkan tile ke pill minimal.
+- **Switcher Halaman `SYSTEM` & Pill Minimal** — Toggle cepat `System | Tiles (N)` dan tombol `Clear` / hapus per kartu di halaman `System`, penjadwalan kadaluwarsa TTL akurat di `next_wake()`, tampilan ringkas di pill minimal saat idle dengan aura progres 3 px, serta sakelar `custom_tiles_enabled` di *Settings → Display*.
+- **Unit & Layout Test Baru** — Penambahan 18 test baru (`102 noktah-core` + `5 noktah-hook` + `102 noktah-native`, total 209 test lulus).
+
+## [1.4.2] - 2026-11-22
+
+### Diperbaiki
+- **Autostart Gagal Saat Boot (`C:\Windows\System32`)** — Proses yang dijalankan Windows lewat registry `Run` mewarisi working directory `C:\Windows\System32`, sehingga penulisan file relatif gagal. Directory kerja kini dinormalisasi ke folder executable di awal `main()`.
+- **Pencekalan Task Manager Tidak Terhapus** — Menyalakan kembali *Start with Windows* kini ikut menghapus nilai disabled di `HKCU\...\Explorer\StartupApproved\Run`. Sebelumnya Windows tetap menolak menjalankan Noktah saat boot meski entri `Run` sudah ada, karena status disabled dari Task Manager tidak pernah disinkronkan.
+- **Status Autostart Salah Baca** — `autostart_enabled()` kini memeriksa byte status `StartupApproved` (hanya untuk nilai bertipe `REG_BINARY`), jadi sakelar di Setelan mencerminkan keadaan sebenarnya.
+- **Prefix Verbatim `\\?\` di Path Registry** — Path dari `current_exe()` dibersihkan dari prefix `\\?\` sebelum ditulis sebagai nilai `Run`, karena sebagian shell boot gagal mem-parse-nya.
+- **Build Test Mendaftarkan Dirinya Sebagai Autostart** — Konstruktor `Noktah::new` menyinkronkan registry `Run` setiap start, dan harness layout test memanggil konstruktor yang sama. Akibatnya setiap `cargo test` menulis path binary test (`target\debug\deps\noktah_native-<hash>.exe`) ke registry pengguna, lalu Windows menjalankan test suite saat boot. Sinkronisasi dipindah ke `main.rs` lewat `os::sync_autostart` yang dijaga `cfg!(test)` sekaligus deteksi nama binary test; `set_autostart` juga menolak path tersebut.
+- **Pembersihan `StartupApproved` Sebelum Penulisan Berhasil** — Nilai disabled kini hanya dihapus setelah penulisan `Run` benar-benar sukses. Dulu penghapusan berjalan walau penulisan gagal, menyisakan entri lama dalam keadaan aktif dengan path basi.
+- **Handle Registry Bocor** — Path executable disiapkan sebelum kunci `Run` dibuka, sehingga kegagalan `current_exe()` tidak lagi meninggalkan handle registry terbuka.
+
+### Diubah
+- **Test Regresi Autostart** — Dua test baru: deteksi nama binary test dan penegasan bahwa jalur test tidak menulis registry. Total 191 unit test (91 `noktah-core` + 100 `noktah-native`), naik dari 189.
+
+## [1.4.1] - 2026-11-20
+
+### Diperbaiki
+- **Deteksi Layar Penuh (Fullscreen) Akurat & Bebas False Positive** — Menyaring dan mengabaikan jendela aplikasi standar yang dimaksimalkan (*maximized*, seperti Chrome, VS Code, File Explorer) melalui pengecekan gaya Win32 `WS_MAXIMIZE` dan `WS_CAPTION`. Supresi auto-hide kini hanya berlaku pada game atau video layar penuh (F11) sejati yang menutupi monitor tanpa titlebar/caption standar.
+- **Pencegahan Notch Hilang Saat Minimize** — Memastikan notch Noktah dalam keadaan minimize (`open.target == 0.0`) selalu tampak dan stabil di atas layar tanpa mewajibkan kursor diarahkan (*hover*) terlebih dahulu.
+- **Isolasi Monitor Jendela Aktif** — Memastikan deteksi layar penuh hanya memeriksa jendela yang berada pada monitor yang sama dengan jendela Noktah (`fg_mon == notch_mon`), mencegah jendela di monitor sekunder menyembunyikan notch di monitor utama.
+- **Pengecualian Kelas Shell & Desktop Windows 11** — Menambahkan filter pencegahan supresi untuk desktop dan shell host Windows 11 (`Shell_SecondaryTrayWnd`, `XamlExplorerHostIslandWindow`, `SysListView32`, dll).
+- **Ambang Gestur Peek Lebih Responsif** — Melonggarkan ambang batas *peek intent* menjadi `<= 10.0 px` dari tepi atas monitor agar notch lebih mudah dimunculkan kembali saat pengguna memainkan game layar penuh.
+- **Setelan Bawaan Aman (Opt-In)** — Mengubah nilai default `fullscreen_autohide` menjadi `false` agar notch tidak pernah bersembunyi secara tidak terduga pada instalasi awal.
+
+## [1.4.0] - 2026-11-19
+
+### Ditambahkan
+- **Kalender `.ics` Lokal (Zero Cloud Dependency)** — Parser RFC 5545 murni Rust (`noktah-core::calendar`) fail-safe tanpa ketergantungan library eksternal; mendukung pembacaan agenda rapat/jadwal lokal dari `%APPDATA%\Noktah\calendar.ics` atau path custom, ekstraksi `VEVENT` (`DTSTART`, `DTEND`, `SUMMARY`, `LOCATION`), serta integrasi agenda terdekat di kartu Home.
+- **Fullscreen Auto-Hide & Peek Intent** — Deteksi cerdas jendela aktif (foreground) berukuran layar penuh via Win32 `GetForegroundWindow` & `rcMonitor`; otomatis menyusutkan/menyembunyikan notch ke atas layar saat bermain game atau memutar video layar penuh tanpa mengganggu pengguna, dengan kemampuan peek intent saat kursor diarahkan ke 4 px tepi atas layar.
+- **Multi-Monitor & DPI Awareness** — Dukungan penempatan notch pada layar utama (`Primary`) maupun mode dinamis mengikuti kursor (`CursorFollow` via `MonitorFromPoint`), lengkap dengan penanganan scaling DPI dan rekonsiliasi posisi instan saat berpindah monitor.
+- **File Drop Shelf (Rak Berkas Sementara)** — Rak penampung berkas sementara di tab Tasks yang menangkap berkas yang di-drag & drop langsung ke area notch (`ctx.input raw.dropped_files`), menampilkan pratinjau berkas (nama, ukuran, ikon), tombol salin path clipboard, buka di File Explorer, dan bersihkan shelf.
+- **HUD Notifikasi Audio & Headset** — Deteksi otomatis pergantian default audio render endpoint via Windows Core Audio (`IMMDeviceEnumerator`), memunculkan banner HUD mikro animasi di notch saat headset/speaker beralih dengan proteksi Focus DND.
+- **Setelan Baru di Settings → Window** — Penambahan toggle saklar `Fullscreen Auto-Hide`, pemilih `Screen Placement` (`Layar Utama` / `Ikuti Kursor`), `Audio Device HUD`, `File Drop Shelf`, dan `Kalender .ics Lokal`.
+- **Test Suite Lanjutan** — Penambahan unit test parser RFC 5545, unfolding baris panjang, penapisan agenda waktu relatif, logika auto-hide fullscreen & peek intent, pembatasan kuota rak berkas, serta isolasi banner audio pada mode Focus DND (total 189 unit test lulus).
+
+## [1.3.0] - 2026-11-18
+
+### Ditambahkan
+- **One-Click In-App Self-Updater** — Pengunduhan arsip `-win64.zip` resmi GitHub Releases dari Settings → About, verifikasi otomatis SHA-256 terhadap `BACA-DULU.txt`, ekstraksi staging ke folder lokal, penggantian biner `noktah-native.exe` + `noktah-hook.exe`, dan restart otomatis aplikasi.
+- **Multi-Agent FIFO Permission Queue** — Mengganti slot tunggal dengan antrean FIFO `VecDeque<QueuedPermission>`, label antrean `(1/N)` pada pill minimal & modal Agent, serta label sesi/workspace (`session_title`) otomatis dari argumen `--title` atau nama folder kerja (`cwd`) di `noktah-hook`.
+- **Halaman Default & Pintasan Keyboard Cepat** — Pengaturan `default_page` di Settings → General (*Last opened*, *Home*, *Music*, *Focus*, *Tasks*, *System*, *Ask*, *Agent*) serta pintasan `Alt+1..7` untuk berpindah tab dock dan `Esc` untuk menutup panel.
+- **Quick AI Actions di Halaman Ask** — Tombol aksi kilat satu klik (`ID↔EN`, `Ringkas`, `Jelaskan`, `Bersihkan`) yang mengambil teks dari kolom input atau clipboard Windows melalui kunci DPAPI aktif.
+- **Scratchpad / Catatan Cepat di Halaman Tasks** — Toggle `Tugas | Catatan` beserta tombol `Copy` dan autosave ter-debounce 400 ms ke `notes.json` (ikut dibersihkan pada *Reset all data*).
+- **Focus Mode DND, Rekap Fokus 7 Hari & Home Day Progress** — Opsi `focus_dnd` di Settings → Pomodoro untuk menahan banner pengingat dan intip lagu saat timer Fokus aktif, indikator `DND` di pill/Fokus, arsip riwayat fokus 7 hari terakhir (`weekly_total()`), serta persentase & hairline *Day Progress* pada kartu Home.
+- **Setelan Kembali ke Mode Idle saat Musik Dijeda (`mini_idle_on_pause`) & Single-Instance Handoff** — Pilihan untuk menciutkan pill kembali ke tampilan jam & Noki saat audio dijeda atau tidak aktif (termasuk handoff antar instance aplikasi lewat `Local\NoktahSingleInstance`).
+
+### Diubah & Diperbaiki
+- **Penghapusan Tombol Settings Ganda di Halaman `SYSTEM`** — Menghapus tombol chip `Settings` di kanan atas header halaman System karena ikon Settings sudah tersedia permanen di dock navigasi.
+- **Unit & Layout Test Tambahan** — Penambahan test untuk `day_progress_pct`, riwayat fokus 7 hari + `Scratchpad`, `DefaultPage` & `focus_dnd`, parser & verifikator SHA-256 self-updater, pembersihan `notes.json`, `mini_idle_on_pause`, serta alur antrean FIFO multi-agent.
+
+## [1.2.2] - 2026-11-18
+
+### Ditambahkan
+- **Logger Diagnostik Lokal Berputar (`logs/noktah.log`)** — Pencatatan otomatis event startup, panic, error AI, fallback lirik, error kuota, dan pengecekan pembaruan dengan rotasi maksimal 256 KB ke `noktah.old.log`.
+- **Bagian Diagnostik & Log di Settings → About** — Tombol *Buka Folder Data*, *Lihat/Sembunyikan Log* (200 baris terakhir + `crash.log`), *Segarkan*, *Salin Log*, dan *Bersihkan Log*.
+- **Konfirmasi Reset Data 2-Klik** — Tombol *Hapus semua data* kini meminta konfirmasi klik kedua dalam jeda 5 detik sebelum menghapus data.
+- **Gate Kualitas di CI Release (`release-native.yml`)** — Menambahkan verifikasi konsistensi versi lintas 3 `Cargo.toml` + tag rilis serta menjalankan `cargo test --workspace` sebelum build rilis.
+- **Roadmap Multi-Versi (`docs/ROADMAP.md`)** — Pembaruan peta jalan pengembangan terstruktur untuk `v1.3.0`, `v1.4.0`, dan `v2.0.0`.
+
+### Diperbaiki
+- **Bug Penulisan Disk Setiap Frame (`tasks.json`)** — `check_reminders()` di `persistence.rs` kini hanya menulis ke disk ketika ada status pengingat yang benar-benar berubah, menghentikan penulisan file berulang setiap frame.
+- **Efisiensi Idle CPU & Polling Sistem** — Gating wakeup maskot 30 fps di `next_wake()` dan pembaruan `sysinfo` hanya saat elemen terkait terlihat atau sedang aktif; penambahan unit test `next_wake_hemat_saat_tertutup_tanpa_maskot`.
+- **Kelengkapan Pembersihan Data (`store::wipe`)** — Menghapus berkas persisten nyata (`settings.json`, `tasks.json`, `chat.json`, `pomodoro.json`, `settings-export.json`, `secret.bin`) dan folder cache `lyrics/`, serta mengosongkan state `pomodoro`, `api_key`, dan lirik di memori.
+- **Lokalisasi Antarmuka & Manifest Dinamis** — Memindahkan label dock, notifikasi selesai Pomodoro, reset harian, serta bagian Pembaruan/Data di About ke `i18n.rs`, dan menyelaraskan versi manifest XML di `build.rs` dengan `CARGO_PKG_VERSION`.
+
+### Dihapus
+- **Pembersihan Dead Code & Modul Transisi** — Menghapus berkas `native/app/src/tabs.rs`, alias modul transisi di `main.rs`, metode `NotchPage` yang tak terpakai, wrapper mati `tab_settings`, serta konstanta usang `DOCK_GROUP_W`.
+
 ## [1.2.1] - 2026-11-16
 
 ### Ditambahkan

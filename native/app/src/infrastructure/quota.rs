@@ -98,6 +98,7 @@ pub fn data_dir() -> Option<PathBuf> {
 }
 
 /// Apakah 9Router terpasang di mesin ini sama sekali.
+#[allow(dead_code)]
 pub fn terdeteksi() -> bool {
     data_dir().map(|d| d.join("machine-id").is_file()).unwrap_or(false)
 }
@@ -110,7 +111,7 @@ pub fn terdeteksi() -> bool {
 /// Implementasi langsung dari FIPS 180-4. Hanya dipakai untuk menurunkan token
 /// lokal dari berkas rahasia yang sudah ada di disk, bukan untuk menyimpan
 /// sandi.
-mod sha256 {
+pub(crate) mod sha256 {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -394,6 +395,7 @@ fn fetch_connection(
 ///
 /// Mengembalikan `QuotaSnapshot` walau sebagian akun gagal — satu akun
 /// bermasalah tidak boleh mengosongkan seluruh kartu.
+#[allow(dead_code)]
 pub fn fetch() -> QuotaSnapshot {
     fetch_partial()
 }
@@ -599,6 +601,15 @@ fn fetch_partial() -> QuotaSnapshot {
 pub struct QuotaHandle {
     pub rx: std::sync::mpsc::Receiver<QuotaSnapshot>,
     pub tx: std::sync::mpsc::Sender<()>,
+}
+
+impl QuotaHandle {
+    #[cfg(test)]
+    pub fn dummy() -> Self {
+        let (_, rx) = std::sync::mpsc::channel();
+        let (tx, _) = std::sync::mpsc::channel();
+        Self { rx, tx }
+    }
 }
 
 /// Jarak antar-penyegaran. Kuota 5 jam tidak berubah per detik, dan tiap

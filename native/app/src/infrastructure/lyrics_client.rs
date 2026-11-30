@@ -4,18 +4,43 @@
 //! durasi, lalu `search` dan pilih kandidat dengan skor tertinggi. Hasilnya
 //! bisa tersinkron (LRC) atau teks polos.
 
+use noktah_core::lrc::{self, LrcLine};
 use noktah_core::lyrics::{self, Candidate};
+use noktah_core::translit;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
 use std::time::Duration;
 
-/// Satu hasil lirik yang disimpan ke disk.
-#[derive(serde::Serialize, serde::Deserialize)]
+/// Satu hasil lirik yang disimpan ke disk (backward-compatible dengan v2.0.0).
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 struct Cached {
     lines: Vec<(f64, String)>,
     synced: bool,
     #[serde(default)]
     provider: String,
     at: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    romaji: Vec<Option<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    translations: BTreeMap<String, Vec<Option<String>>>,
+}
+
+fn cache_dir() -> Option<PathBuf> {
+    if cfg!(test) {
+        None
+    } else {
+        Some(crate::infrastructure::store::data_dir().join("lyrics"))
+    }
+}
+
+fn lang_cache_key(lang: noktah_core::Lang) -> &'static str {
+    match lang {
+        noktah_core::Lang::Id => "id",
+        noktah_core::Lang::En => "en",
+    }
 }
 
 /// Kunci cache: judul + artis + durasi, di-hash supaya aman jadi nama file.
@@ -28,8 +53,23 @@ fn cache_key(req: &Request) -> String {
     format!("{hash:016x}")
 }
 
-fn cache_load(req: &Request) -> Option<LyricsResult> {
-    let path = crate::infrastructure::store::data_dir().join("lyrics").join(format!("{}.json", cache_key(req)));
+fn build_lines_from_cached(cached: &Cached, target_lang: noktah_core::Lang) -> Vec<LrcLine> {
+    let tr_vec = cached.translations.get(lang_cache_key(target_lang));
+    cached
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(i, (time, text))| LrcLine {
+            time: *time,
+            text: text.clone(),
+            romaji: cached.romaji.get(i).cloned().flatten(),
+            translation: tr_vec.and_then(|v| v.get(i)).cloned().flatten(),
+        })
+        .collect()
+}
+
+fn cache_load_raw_in(dir: &Path, req: &Request) -> Option<(LyricsResult, Cached)> {
+    let path = dir.join(format!("{}.json", cache_key(req)));
     let raw = std::fs::read_to_string(path).ok()?;
     let cached: Cached = serde_json::from_str(&raw).ok()?;
 
@@ -44,44 +84,86 @@ fn cache_load(req: &Request) -> Option<LyricsResult> {
         return None;
     }
 
-    Some(LyricsResult {
+    let lines = build_lines_from_cached(&cached, req.target_lang);
+    let result = LyricsResult {
         track_id: req.track_id.clone(),
-        lines: cached
-            .lines
-            .into_iter()
-            .map(|(time, text)| noktah_core::lrc::LrcLine { time, text })
-            .collect(),
+        request_id: req.request_id,
+        lines,
         synced: cached.synced,
         provider: if cached.provider.is_empty() {
             "Cached".into()
         } else {
-            cached.provider
+            cached.provider.clone()
         },
-    })
+    };
+    Some((result, cached))
 }
 
-fn cache_save(req: &Request, result: &LyricsResult) {
-    let dir = crate::infrastructure::store::data_dir().join("lyrics");
-    if std::fs::create_dir_all(&dir).is_err() {
+#[allow(dead_code)]
+fn cache_load_in(dir: &Path, req: &Request) -> Option<LyricsResult> {
+    cache_load_raw_in(dir, req).map(|(res, _)| res)
+}
+
+fn cache_save_in(dir: &Path, req: &Request, cached: &Cached) {
+    if std::fs::create_dir_all(dir).is_err() {
         return;
     }
-    let cached = Cached {
-        lines: result.lines.iter().map(|l| (l.time, l.text.clone())).collect(),
+    let path = dir.join(format!("{}.json", cache_key(req)));
+    let tmp = path.with_extension("tmp");
+    if let Ok(raw) = serde_json::to_string(cached) {
+        if std::fs::write(&tmp, raw).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn cached_from_result(
+    prev: Option<Cached>,
+    result: &LyricsResult,
+    target_lang: noktah_core::Lang,
+) -> Cached {
+    let mut translations = prev.map(|c| c.translations).unwrap_or_default();
+    let romaji: Vec<Option<String>> = result.lines.iter().map(|l| l.romaji.clone()).collect();
+    if result.lines.iter().any(|l| l.translation.is_some()) {
+        translations.insert(
+            lang_cache_key(target_lang).to_string(),
+            result.lines.iter().map(|l| l.translation.clone()).collect(),
+        );
+    }
+    Cached {
+        lines: result
+            .lines
+            .iter()
+            .map(|l| (l.time, l.text.clone()))
+            .collect(),
         synced: result.synced,
         provider: result.provider.clone(),
         at: chrono::Local::now().timestamp_millis(),
-    };
-    if let Ok(raw) = serde_json::to_string(&cached) {
-        let _ = std::fs::write(dir.join(format!("{}.json", cache_key(req))), raw);
+        romaji: if romaji.iter().any(|r| r.is_some()) {
+            romaji
+        } else {
+            Vec::new()
+        },
+        translations,
     }
 }
 
-/// GET dengan percobaan ulang untuk 429 dan 5xx.
-fn get_json(agent: &ureq::Agent, url: &str) -> Option<serde_json::Value> {
+/// GET dengan percobaan ulang untuk 429 dan 5xx, berhenti segera bila request sudah usang.
+fn get_json(
+    agent: &ureq::Agent,
+    url: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<serde_json::Value> {
     for attempt in 0..3 {
+        if cancelled() {
+            return None;
+        }
         match agent.get(url).call() {
             Ok(resp) => return resp.into_json().ok(),
             Err(ureq::Error::Status(code, _)) if code == 429 || code >= 500 => {
+                if cancelled() {
+                    return None;
+                }
                 std::thread::sleep(Duration::from_millis(400 * (attempt + 1)));
             }
             Err(_) => return None,
@@ -90,46 +172,368 @@ fn get_json(agent: &ureq::Agent, url: &str) -> Option<serde_json::Value> {
     None
 }
 
+#[derive(Clone, Debug)]
 pub struct LyricsResult {
     pub track_id: String,
-    pub lines: Vec<noktah_core::lrc::LrcLine>,
+    pub request_id: u64,
+    pub lines: Vec<LrcLine>,
     pub synced: bool,
     pub provider: String,
+}
+
+impl LyricsResult {
+    pub(crate) fn not_found(req: &Request) -> Self {
+        Self {
+            track_id: req.track_id.clone(),
+            request_id: req.request_id,
+            lines: Vec::new(),
+            synced: false,
+            provider: String::new(),
+        }
+    }
 }
 
 pub struct LyricsHandle {
     pub rx: Receiver<LyricsResult>,
     pub tx: std::sync::mpsc::Sender<Request>,
+    pub latest_gen: Arc<AtomicU64>,
 }
 
+impl LyricsHandle {
+    pub fn set_latest_gen(&self, gen: u64) {
+        self.latest_gen.store(gen, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub fn dummy() -> Self {
+        let (_, rx) = channel();
+        let (tx, _) = channel();
+        Self {
+            rx,
+            tx,
+            latest_gen: Arc::new(AtomicU64::new(0)),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AiConfigSnapshot {
+    pub base_url: String,
+    pub model: String,
+    pub api_key: String,
+    pub keyless: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct Request {
     pub track_id: String,
+    pub request_id: u64,
     pub title: String,
     pub artist: String,
     pub duration: i64,
     pub album: String,
+    pub want_romaji: bool,
+    pub want_translate: bool,
+    pub target_lang: noktah_core::Lang,
+    pub ai: Option<AiConfigSnapshot>,
+}
+
+/// Menambahkan transliterasi offline deterministik Hangul/Kana ke baris yang belum punya romaji.
+pub(crate) fn apply_local_romaji(lines: &mut [LrcLine]) -> bool {
+    let mut changed = false;
+    for line in lines.iter_mut() {
+        let missing = line
+            .romaji
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none();
+        if missing {
+            if let Some(ro) = translit::transliterate_line(&line.text) {
+                line.romaji = Some(ro);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn needs_ai_romaji(lines: &[LrcLine]) -> bool {
+    lines.iter().any(|l| {
+        let cur = l.romaji.as_deref().unwrap_or(&l.text);
+        translit::contains_cjk_ideograph(cur)
+    })
+}
+
+fn needs_ai_translate(lines: &[LrcLine]) -> bool {
+    lines.iter().any(|l| !l.text.trim().is_empty())
+        && !lines.iter().any(|l| {
+            l.translation
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some()
+        })
+}
+
+/// Mem-parse output array string JSON (atau daftar bernomor) dari AI batch enrichment.
+pub(crate) fn parse_batch_ai_response(raw: &str, expected_len: usize) -> Option<Vec<String>> {
+    if expected_len == 0 {
+        return Some(Vec::new());
+    }
+    let trimmed = raw.trim();
+    if let Ok(arr) = serde_json::from_str::<Vec<String>>(trimmed) {
+        if arr.len() == expected_len {
+            return Some(arr);
+        }
+    }
+    if let (Some(start), Some(end)) = (trimmed.find('['), trimmed.rfind(']')) {
+        if start < end {
+            if let Ok(arr) = serde_json::from_str::<Vec<String>>(&trimmed[start..=end]) {
+                if arr.len() == expected_len {
+                    return Some(arr);
+                }
+            }
+        }
+    }
+
+    let cleaned_lines: Vec<String> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("```"))
+        .map(|l| {
+            let no_num = l
+                .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ')' || c == '-')
+                .trim();
+            no_num.trim_matches('"').to_string()
+        })
+        .collect();
+    if cleaned_lines.len() == expected_len {
+        return Some(cleaned_lines);
+    }
+    None
+}
+
+fn ai_enrich_batch(
+    agent: &ureq::Agent,
+    ai: &AiConfigSnapshot,
+    lines: &mut [LrcLine],
+    want_romaji: bool,
+    want_translate: bool,
+    target_lang: noktah_core::Lang,
+    cancelled: &dyn Fn() -> bool,
+) -> bool {
+    if cfg!(test) || (!ai.keyless && ai.api_key.trim().is_empty()) {
+        return false;
+    }
+
+    const CHUNK_LEN: usize = 40;
+    let url = format!("{}/chat/completions", ai.base_url.trim_end_matches('/'));
+    let mut updated = false;
+
+    for chunk in lines.chunks_mut(CHUNK_LEN) {
+        if cancelled() {
+            return false;
+        }
+        let need_ro_chunk = want_romaji && needs_ai_romaji(chunk);
+        let need_tr_chunk = want_translate && needs_ai_translate(chunk);
+        if !need_ro_chunk && !need_tr_chunk {
+            continue;
+        }
+
+        let input_lines: Vec<&str> = chunk.iter().map(|l| l.text.as_str()).collect();
+        let Ok(input_json) = serde_json::to_string(&input_lines) else {
+            continue;
+        };
+
+        if need_ro_chunk {
+            let prompt = format!(
+                "Romanize each Japanese/Korean/Chinese lyric line cleanly into Latin script (Hepburn for Japanese kanji+kana, Revised Romanization for Korean, Pinyin for Chinese). Keep exact array length {}. Return ONLY a JSON array of {} strings matching input lines 1:1:\n{}",
+                chunk.len(),
+                chunk.len(),
+                input_json
+            );
+            if let Some(items) = call_ai_json_array(agent, &url, ai, &prompt, chunk.len()) {
+                for (line, val) in chunk.iter_mut().zip(items.into_iter()) {
+                    let v = val.trim();
+                    let can_overwrite_romaji = (translit::needs_transliteration(&line.text)
+                        || translit::contains_cjk_ideograph(&line.text))
+                        && line
+                            .romaji
+                            .as_deref()
+                            .map(translit::contains_cjk_ideograph)
+                            .unwrap_or(true);
+                    if can_overwrite_romaji && !v.is_empty() && v != line.text.trim() {
+                        line.romaji = Some(v.to_string());
+                        updated = true;
+                    }
+                }
+            }
+        }
+
+        if need_tr_chunk {
+            let lang_name = match target_lang {
+                noktah_core::Lang::Id => "natural Indonesian",
+                noktah_core::Lang::En => "natural English",
+            };
+            let prompt = format!(
+                "Translate each song lyric line into {}. Keep exact array length {} (if already in {}, keep concise or preserve original meaning). Return ONLY a JSON array of {} strings matching input lines 1:1:\n{}",
+                lang_name,
+                chunk.len(),
+                lang_name,
+                chunk.len(),
+                input_json
+            );
+            if let Some(items) = call_ai_json_array(agent, &url, ai, &prompt, chunk.len()) {
+                for (line, val) in chunk.iter_mut().zip(items.into_iter()) {
+                    let v = val.trim();
+                    if !v.is_empty() && v != line.text.trim() {
+                        line.translation = Some(v.to_string());
+                        updated = true;
+                    }
+                }
+            }
+        }
+    }
+
+    updated
+}
+
+fn call_ai_json_array(
+    agent: &ureq::Agent,
+    url: &str,
+    ai: &AiConfigSnapshot,
+    prompt: &str,
+    expected_len: usize,
+) -> Option<Vec<String>> {
+    let body = serde_json::json!({
+        "model": ai.model,
+        "messages": [
+            { "role": "user", "content": prompt }
+        ],
+        "stream": false,
+    });
+    let mut request = agent.post(url).set("Content-Type", "application/json");
+    if !ai.api_key.trim().is_empty() {
+        request = request.set("Authorization", &format!("Bearer {}", ai.api_key.trim()));
+    }
+    let resp = request.send_string(&body.to_string()).ok()?;
+    let json: serde_json::Value = resp.into_json().ok()?;
+    let content = json["choices"][0]["message"]["content"].as_str()?;
+    parse_batch_ai_response(content, expected_len)
 }
 
 pub fn spawn(ctx: egui::Context) -> LyricsHandle {
+    spawn_with_fetcher(ctx, fetch)
+}
+
+fn spawn_with_fetcher<F>(ctx: egui::Context, fetcher: F) -> LyricsHandle
+where
+    F: Fn(&Request, &dyn Fn() -> bool) -> Option<LyricsResult> + Send + 'static,
+{
     let (tx_result, rx_result) = channel();
     let (tx_req, rx_req) = channel::<Request>();
+    let latest_gen = Arc::new(AtomicU64::new(0));
+    let worker_gen = Arc::clone(&latest_gen);
 
     let _ = std::thread::Builder::new()
         .name("noktah-lyrics".into())
         .stack_size(256 * 1024)
         .spawn(move || {
-            while let Ok(req) = rx_req.recv() {
-                // Cache dulu: lirik yang sama tidak perlu diunduh dua kali.
-                if let Some(hit) = cache_load(&req) {
-                    let _ = tx_result.send(hit);
-                    ctx.request_repaint();
+            let ai_agent = ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(6))
+                .timeout(Duration::from_secs(20))
+                .user_agent("Noktah/1.0 (https://github.com/AffanShz/noktah)")
+                .build();
+
+            let mut pending: Option<Request> = None;
+            loop {
+                let mut req = match pending.take() {
+                    Some(p) => p,
+                    None => match rx_req.recv() {
+                        Ok(r) => r,
+                        Err(_) => break,
+                    },
+                };
+                while let Ok(newer) = rx_req.try_recv() {
+                    req = newer;
+                }
+
+                let cancelled = || worker_gen.load(Ordering::Acquire) != req.request_id;
+                if cancelled() {
                     continue;
                 }
 
-                if let Some(result) = fetch(&req) {
-                    cache_save(&req, &result);
-                    let _ = tx_result.send(result);
-                    ctx.request_repaint();
+                let cached_dir = cache_dir();
+                let cache_hit = cached_dir
+                    .as_deref()
+                    .and_then(|dir| cache_load_raw_in(dir, &req));
+                let (mut result, mut prev_cached) = match cache_hit {
+                    Some((hit, raw)) => (hit, Some(raw)),
+                    None => match fetcher(&req, &cancelled) {
+                        Some(fetched) => (fetched, None),
+                        None => {
+                            if !cancelled() {
+                                let _ = tx_result.send(LyricsResult::not_found(&req));
+                                ctx.request_repaint();
+                            }
+                            continue;
+                        }
+                    },
+                };
+                result.request_id = req.request_id;
+                if cancelled() {
+                    continue;
+                }
+
+                let mut cache_dirty = prev_cached.is_none() && !result.lines.is_empty();
+                if req.want_romaji && apply_local_romaji(&mut result.lines) {
+                    cache_dirty = true;
+                }
+                if cache_dirty {
+                    let next_cached = cached_from_result(prev_cached.take(), &result, req.target_lang);
+                    if let Some(dir) = cached_dir.as_deref() {
+                        cache_save_in(dir, &req, &next_cached);
+                    }
+                    prev_cached = Some(next_cached);
+                }
+
+                let _ = tx_result.send(result.clone());
+                ctx.request_repaint();
+
+                if let Ok(newer) = rx_req.try_recv() {
+                    pending = Some(newer);
+                    continue;
+                }
+
+                let want_ai_ro = req.want_romaji && needs_ai_romaji(&result.lines);
+                let want_ai_tr = req.want_translate && needs_ai_translate(&result.lines);
+                if (want_ai_ro || want_ai_tr) && !result.lines.is_empty() {
+                    if let Some(ref ai) = req.ai {
+                        if ai_enrich_batch(
+                            &ai_agent,
+                            ai,
+                            &mut result.lines,
+                            want_ai_ro,
+                            want_ai_tr,
+                            req.target_lang,
+                            &cancelled,
+                        ) {
+                            let next_cached =
+                                cached_from_result(prev_cached, &result, req.target_lang);
+                            if let Some(dir) = cached_dir.as_deref() {
+                                cache_save_in(dir, &req, &next_cached);
+                            }
+                            if let Ok(newer) = rx_req.try_recv() {
+                                pending = Some(newer);
+                                continue;
+                            }
+                            if !cancelled() {
+                                let _ = tx_result.send(result);
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
                 }
             }
         });
@@ -137,10 +541,11 @@ pub fn spawn(ctx: egui::Context) -> LyricsHandle {
     LyricsHandle {
         rx: rx_result,
         tx: tx_req,
+        latest_gen,
     }
 }
 
-fn fetch(req: &Request) -> Option<LyricsResult> {
+fn fetch(req: &Request, cancelled: &dyn Fn() -> bool) -> Option<LyricsResult> {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(8))
         .user_agent("Noktah/1.0 (https://github.com/AffanShz/noktah)")
@@ -156,15 +561,18 @@ fn fetch(req: &Request) -> Option<LyricsResult> {
     let mut fallback_plain: Option<LyricsResult> = None;
 
     // 1. Coba LRCLIB (Direct Get & Search) - prioritaskan lirik tersinkronisasi
-    if let Some(res) = fetch_lrclib(&agent, req, title_to_use) {
+    if let Some(res) = fetch_lrclib(&agent, req, title_to_use, cancelled) {
         if res.synced {
             return Some(res);
         }
         fallback_plain = Some(res);
     }
+    if cancelled() {
+        return None;
+    }
 
     // 2. Fallback ke KuGou Mobile API
-    if let Some(res) = fetch_kugou(&agent, req, title_to_use) {
+    if let Some(res) = fetch_kugou(&agent, req, title_to_use, cancelled) {
         if res.synced {
             return Some(res);
         }
@@ -172,38 +580,51 @@ fn fetch(req: &Request) -> Option<LyricsResult> {
             fallback_plain = Some(res);
         }
     }
+    if cancelled() {
+        return None;
+    }
 
     // 3. Fallback ke NetEase Cloud Music
-    if let Some(res) = fetch_netease(&agent, req, title_to_use) {
+    if let Some(res) = fetch_netease(&agent, req, title_to_use, cancelled) {
         if res.synced {
             return Some(res);
         }
         if fallback_plain.is_none() {
             fallback_plain = Some(res);
         }
+    }
+    if cancelled() {
+        return None;
     }
 
     // Kembalikan lirik polos jika tidak ada satu pun provider yang memiliki lirik tersinkron
     fallback_plain
 }
 
-fn fetch_lrclib(agent: &ureq::Agent, req: &Request, clean_title: &str) -> Option<LyricsResult> {
+fn fetch_lrclib(
+    agent: &ureq::Agent,
+    req: &Request,
+    clean_title: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<LyricsResult> {
+    let artist_trimmed = req.artist.trim();
     let artist = urlencode(&req.artist);
     let title = urlencode(clean_title);
     let album = urlencode(&req.album);
 
     let mut plain_fallback: Option<LyricsResult> = None;
 
-    // 1a. Coba get langsung dengan durasi (utamakan yang synced):
-    if req.duration > 0 {
+    // 1a. Coba get langsung dengan durasi (hanya jika artis terisi):
+    if req.duration > 0 && !artist_trimmed.is_empty() {
         let url = format!(
             "https://lrclib.net/api/get?artist_name={artist}&track_name={title}&duration={}",
             req.duration
         );
-        if let Some((lines, synced)) = parse_response(agent, &url) {
+        if let Some((lines, synced)) = parse_response(agent, &url, cancelled) {
             if synced {
                 return Some(LyricsResult {
                     track_id: req.track_id.clone(),
+                    request_id: req.request_id,
                     lines,
                     synced: true,
                     provider: "LRCLIB".into(),
@@ -211,6 +632,7 @@ fn fetch_lrclib(agent: &ureq::Agent, req: &Request, clean_title: &str) -> Option
             } else if plain_fallback.is_none() {
                 plain_fallback = Some(LyricsResult {
                     track_id: req.track_id.clone(),
+                    request_id: req.request_id,
                     lines,
                     synced: false,
                     provider: "LRCLIB".into(),
@@ -219,16 +641,17 @@ fn fetch_lrclib(agent: &ureq::Agent, req: &Request, clean_title: &str) -> Option
         }
 
         // Jika judul asli berbeda dari judul bersih, coba juga judul aslinya
-        if clean_title != req.title {
+        if clean_title != req.title && !cancelled() {
             let raw_title = urlencode(&req.title);
             let url_raw = format!(
                 "https://lrclib.net/api/get?artist_name={artist}&track_name={raw_title}&duration={}",
                 req.duration
             );
-            if let Some((lines, synced)) = parse_response(agent, &url_raw) {
+            if let Some((lines, synced)) = parse_response(agent, &url_raw, cancelled) {
                 if synced {
                     return Some(LyricsResult {
                         track_id: req.track_id.clone(),
+                        request_id: req.request_id,
                         lines,
                         synced: true,
                         provider: "LRCLIB".into(),
@@ -236,6 +659,7 @@ fn fetch_lrclib(agent: &ureq::Agent, req: &Request, clean_title: &str) -> Option
                 } else if plain_fallback.is_none() {
                     plain_fallback = Some(LyricsResult {
                         track_id: req.track_id.clone(),
+                        request_id: req.request_id,
                         lines,
                         synced: false,
                         provider: "LRCLIB".into(),
@@ -246,36 +670,42 @@ fn fetch_lrclib(agent: &ureq::Agent, req: &Request, clean_title: &str) -> Option
     }
 
     // 1b. Tanpa durasi — beberapa unggahan tidak mencantumkannya.
-    let url_no_dur = format!("https://lrclib.net/api/get?artist_name={artist}&track_name={title}");
-    if let Some((lines, synced)) = parse_response(agent, &url_no_dur) {
-        if synced {
-            return Some(LyricsResult {
-                track_id: req.track_id.clone(),
-                lines,
-                synced: true,
-                provider: "LRCLIB".into(),
-            });
-        } else if plain_fallback.is_none() {
-            plain_fallback = Some(LyricsResult {
-                track_id: req.track_id.clone(),
-                lines,
-                synced: false,
-                provider: "LRCLIB".into(),
-            });
+    if !artist_trimmed.is_empty() && !cancelled() {
+        let url_no_dur = format!("https://lrclib.net/api/get?artist_name={artist}&track_name={title}");
+        if let Some((lines, synced)) = parse_response(agent, &url_no_dur, cancelled) {
+            if synced {
+                return Some(LyricsResult {
+                    track_id: req.track_id.clone(),
+                    request_id: req.request_id,
+                    lines,
+                    synced: true,
+                    provider: "LRCLIB".into(),
+                });
+            } else if plain_fallback.is_none() {
+                plain_fallback = Some(LyricsResult {
+                    track_id: req.track_id.clone(),
+                    request_id: req.request_id,
+                    lines,
+                    synced: false,
+                    provider: "LRCLIB".into(),
+                });
+            }
         }
     }
 
     // 1c. Pencarian kandidat: coba dengan album, tanpa album, dan query umum `q`
     let mut search_urls = Vec::new();
-    if !req.album.is_empty() {
+    if !artist_trimmed.is_empty() {
+        if !req.album.is_empty() {
+            search_urls.push(format!(
+                "https://lrclib.net/api/search?track_name={title}&artist_name={artist}&album_name={album}"
+            ));
+        }
         search_urls.push(format!(
-            "https://lrclib.net/api/search?track_name={title}&artist_name={artist}&album_name={album}"
+            "https://lrclib.net/api/search?track_name={title}&artist_name={artist}"
         ));
     }
-    search_urls.push(format!(
-        "https://lrclib.net/api/search?track_name={title}&artist_name={artist}"
-    ));
-    let q_query = if req.artist.trim().is_empty() {
+    let q_query = if artist_trimmed.is_empty() {
         clean_title.to_string()
     } else {
         format!("{} {}", clean_title, req.artist)
@@ -286,7 +716,10 @@ fn fetch_lrclib(agent: &ureq::Agent, req: &Request, clean_title: &str) -> Option
     ));
 
     for search_url in search_urls {
-        let Some(json) = get_json(agent, &search_url) else { continue };
+        if cancelled() {
+            return plain_fallback;
+        }
+        let Some(json) = get_json(agent, &search_url, cancelled) else { continue };
         let Some(items) = json.as_array() else { continue };
         if items.is_empty() {
             continue;
@@ -329,6 +762,7 @@ fn fetch_lrclib(agent: &ureq::Agent, req: &Request, clean_title: &str) -> Option
                     if !lines.is_empty() {
                         return Some(LyricsResult {
                             track_id: req.track_id.clone(),
+                            request_id: req.request_id,
                             lines,
                             synced: true,
                             provider: "LRCLIB".into(),
@@ -342,17 +776,15 @@ fn fetch_lrclib(agent: &ureq::Agent, req: &Request, clean_title: &str) -> Option
         if plain_fallback.is_none() {
             if let Some((idx, _)) = lyrics::best(&kandidat, clean_title, &req.artist, req.duration, 0.45) {
                 if let Some(raw) = &teks[idx].1 {
-                    let lines: Vec<noktah_core::lrc::LrcLine> = raw
+                    let lines: Vec<LrcLine> = raw
                         .lines()
                         .filter(|l| !l.trim().is_empty())
-                        .map(|l| noktah_core::lrc::LrcLine {
-                            time: -1.0,
-                            text: l.trim().to_string(),
-                        })
+                        .map(|l| LrcLine::new(-1.0, l.trim()))
                         .collect();
                     if !lines.is_empty() {
                         plain_fallback = Some(LyricsResult {
                             track_id: req.track_id.clone(),
+                            request_id: req.request_id,
                             lines,
                             synced: false,
                             provider: "LRCLIB".into(),
@@ -366,7 +798,13 @@ fn fetch_lrclib(agent: &ureq::Agent, req: &Request, clean_title: &str) -> Option
     plain_fallback
 }
 
-fn fetch_betterlyrics(agent: &ureq::Agent, req: &Request, clean_title: &str) -> Option<LyricsResult> {
+#[allow(dead_code)]
+fn fetch_betterlyrics(
+    agent: &ureq::Agent,
+    req: &Request,
+    clean_title: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<LyricsResult> {
     let title = urlencode(clean_title);
     let artist = urlencode(&req.artist);
     let mut url = format!("https://lyrics-api.boidu.dev/getLyrics?s={title}&a={artist}");
@@ -377,12 +815,13 @@ fn fetch_betterlyrics(agent: &ureq::Agent, req: &Request, clean_title: &str) -> 
         url.push_str(&format!("&al={}", urlencode(&req.album)));
     }
 
-    let json: serde_json::Value = get_json(agent, &url)?;
+    let json: serde_json::Value = get_json(agent, &url, cancelled)?;
     let ttml = json["ttml"].as_str()?;
     let lines = parse_ttml(ttml);
     if !lines.is_empty() {
         Some(LyricsResult {
             track_id: req.track_id.clone(),
+            request_id: req.request_id,
             lines,
             synced: true,
             provider: "BetterLyrics".into(),
@@ -392,7 +831,12 @@ fn fetch_betterlyrics(agent: &ureq::Agent, req: &Request, clean_title: &str) -> 
     }
 }
 
-fn fetch_netease(agent: &ureq::Agent, req: &Request, clean_title: &str) -> Option<LyricsResult> {
+fn fetch_netease(
+    agent: &ureq::Agent,
+    req: &Request,
+    clean_title: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<LyricsResult> {
     let query = if req.artist.trim().is_empty() {
         clean_title.to_string()
     } else {
@@ -402,7 +846,7 @@ fn fetch_netease(agent: &ureq::Agent, req: &Request, clean_title: &str) -> Optio
         "https://music.163.com/api/search/get?s={}&type=1&limit=5",
         urlencode(&query)
     );
-    let json: serde_json::Value = get_json(agent, &url)?;
+    let json: serde_json::Value = get_json(agent, &url, cancelled)?;
     let songs = json.get("result")?.get("songs")?.as_array()?;
     if songs.is_empty() {
         return None;
@@ -436,41 +880,78 @@ fn fetch_netease(agent: &ureq::Agent, req: &Request, clean_title: &str) -> Optio
     let (best_idx, _) = lyrics::best(&kandidat, clean_title, &req.artist, req.duration, 0.45)?;
     let song_id = ids.get(best_idx)?;
 
-    let lyric_url = format!("https://music.163.com/api/song/lyric?id={song_id}&lv=1&kv=1&tv=1");
-    let lyric_json: serde_json::Value = get_json(agent, &lyric_url)?;
-    let lrc_raw = lyric_json.get("lrc")?.get("lyric")?.as_str()?;
-
-    let lines = noktah_core::lrc::parse_lrc(lrc_raw);
-    if !lines.is_empty() {
-        Some(LyricsResult {
-            track_id: req.track_id.clone(),
-            lines,
-            synced: true,
-            provider: "NetEase".into(),
-        })
-    } else {
-        let plain_lines: Vec<noktah_core::lrc::LrcLine> = lrc_raw
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| noktah_core::lrc::LrcLine {
-                time: -1.0,
-                text: l.trim().to_string(),
-            })
-            .collect();
-        if !plain_lines.is_empty() {
-            Some(LyricsResult {
-                track_id: req.track_id.clone(),
-                lines: plain_lines,
-                synced: false,
-                provider: "NetEase".into(),
-            })
-        } else {
-            None
-        }
-    }
+    let lyric_url =
+        format!("https://music.163.com/api/song/lyric?id={song_id}&lv=1&kv=1&tv=1&rv=1");
+    let lyric_json: serde_json::Value = get_json(agent, &lyric_url, cancelled)?;
+    parse_netease_lyric_json(req, &lyric_json)
 }
 
-fn fetch_kugou(agent: &ureq::Agent, req: &Request, clean_title: &str) -> Option<LyricsResult> {
+/// Mengurai respons JSON lirik NetEase termasuk `romalrc` dan `tlyric` yang cocok bahasanya.
+pub(crate) fn parse_netease_lyric_json(
+    req: &Request,
+    lyric_json: &serde_json::Value,
+) -> Option<LyricsResult> {
+    let lrc_raw = lyric_json.get("lrc")?.get("lyric")?.as_str()?;
+
+    let mut lines = lrc::parse_lrc(lrc_raw);
+    let synced = !lines.is_empty();
+    if !synced {
+        lines = lrc_raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| LrcLine::new(-1.0, l.trim()))
+            .collect();
+    }
+    if lines.is_empty() {
+        return None;
+    }
+
+    if let Some(roma_raw) = lyric_json
+        .get("romalrc")
+        .and_then(|v| v.get("lyric"))
+        .and_then(|v| v.as_str())
+    {
+        if !roma_raw.trim().is_empty() {
+            lrc::align_secondary_lrc(&mut lines, roma_raw, true);
+        }
+    }
+
+    if let Some(t_raw) = lyric_json
+        .get("tlyric")
+        .and_then(|v| v.get("lyric"))
+        .and_then(|v| v.as_str())
+    {
+        let parsed_tr = lrc::parse_lrc(t_raw);
+        let sample: Vec<&str> = if !parsed_tr.is_empty() {
+            parsed_tr.iter().map(|l| l.text.as_str()).take(12).collect()
+        } else {
+            t_raw
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .take(12)
+                .collect()
+        };
+        if translit::looks_like_target_lang(&sample, req.target_lang) {
+            lrc::align_secondary_lrc(&mut lines, t_raw, false);
+        }
+    }
+
+    Some(LyricsResult {
+        track_id: req.track_id.clone(),
+        request_id: req.request_id,
+        lines,
+        synced,
+        provider: "NetEase".into(),
+    })
+}
+
+fn fetch_kugou(
+    agent: &ureq::Agent,
+    req: &Request,
+    clean_title: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<LyricsResult> {
     let query = if req.artist.trim().is_empty() {
         clean_title.to_string()
     } else {
@@ -480,7 +961,7 @@ fn fetch_kugou(agent: &ureq::Agent, req: &Request, clean_title: &str) -> Option<
         "http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword={}&page=1&pagesize=5",
         urlencode(&query)
     );
-    let json: serde_json::Value = get_json(agent, &url)?;
+    let json: serde_json::Value = get_json(agent, &url, cancelled)?;
     let info = json.get("data")?.get("info")?.as_array()?;
     if info.is_empty() {
         return None;
@@ -509,7 +990,7 @@ fn fetch_kugou(agent: &ureq::Agent, req: &Request, clean_title: &str) -> Option<
     let search_lyr_url = format!(
         "http://lyrics.kugou.com/search?ver=1&man=yes&client=pc&hash={song_hash}"
     );
-    let lyr_json: serde_json::Value = get_json(agent, &search_lyr_url)?;
+    let lyr_json: serde_json::Value = get_json(agent, &search_lyr_url, cancelled)?;
     let candidate = lyr_json.get("candidates")?.as_array()?.first()?;
     let cand_id = candidate.get("id")?.as_i64()?;
     let cand_key = candidate.get("accesskey")?.as_str()?;
@@ -517,7 +998,7 @@ fn fetch_kugou(agent: &ureq::Agent, req: &Request, clean_title: &str) -> Option<
     let download_url = format!(
         "http://lyrics.kugou.com/download?ver=1&client=pc&id={cand_id}&accesskey={cand_key}&fmt=lrc&charset=utf8"
     );
-    let down_json: serde_json::Value = get_json(agent, &download_url)?;
+    let down_json: serde_json::Value = get_json(agent, &download_url, cancelled)?;
     let b64_content = down_json.get("content")?.as_str()?;
     let decoded = decode_base64(b64_content)?;
     let clean_decoded = decoded.trim_start_matches('\u{feff}');
@@ -526,6 +1007,7 @@ fn fetch_kugou(agent: &ureq::Agent, req: &Request, clean_title: &str) -> Option<
     if !lines.is_empty() {
         Some(LyricsResult {
             track_id: req.track_id.clone(),
+            request_id: req.request_id,
             lines,
             synced: true,
             provider: "KuGou".into(),
@@ -560,6 +1042,7 @@ fn decode_base64(input: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+#[allow(dead_code)]
 fn parse_ttml(raw: &str) -> Vec<noktah_core::lrc::LrcLine> {
     let mut lines = Vec::new();
     let mut pos = 0;
@@ -596,15 +1079,13 @@ fn parse_ttml(raw: &str) -> Vec<noktah_core::lrc::LrcLine> {
         }
         let clean = clean.trim().to_string();
         if !clean.is_empty() {
-            lines.push(noktah_core::lrc::LrcLine {
-                time: time_sec,
-                text: clean,
-            });
+            lines.push(LrcLine::new(time_sec, clean));
         }
     }
     lines
 }
 
+#[allow(dead_code)]
 fn parse_ttml_time(s: &str) -> f64 {
     let s = s.trim();
     if s.contains(':') {
@@ -629,8 +1110,9 @@ fn parse_ttml_time(s: &str) -> f64 {
 fn parse_response(
     agent: &ureq::Agent,
     url: &str,
+    cancelled: &dyn Fn() -> bool,
 ) -> Option<(Vec<noktah_core::lrc::LrcLine>, bool)> {
-    let json: serde_json::Value = get_json(agent, url)?;
+    let json: serde_json::Value = get_json(agent, url, cancelled)?;
 
     if let Some(raw) = json["syncedLyrics"].as_str() {
         let lines = noktah_core::lrc::parse_lrc(raw);
@@ -640,13 +1122,10 @@ fn parse_response(
     }
 
     if let Some(raw) = json["plainLyrics"].as_str() {
-        let lines: Vec<noktah_core::lrc::LrcLine> = raw
+        let lines: Vec<LrcLine> = raw
             .lines()
             .filter(|l| !l.trim().is_empty())
-            .map(|l| noktah_core::lrc::LrcLine {
-                time: -1.0,
-                text: l.trim().to_string(),
-            })
+            .map(|l| LrcLine::new(-1.0, l.trim()))
             .collect();
         if !lines.is_empty() {
             return Some((lines, false));
@@ -686,5 +1165,181 @@ mod tests {
         assert!((parse_ttml_time("01:23.45") - 83.45).abs() < 0.001);
         assert!((parse_ttml_time("10.5") - 10.5).abs() < 0.001);
         assert!((parse_ttml_time("01:02:03") - 3723.0).abs() < 0.001);
+    }
+
+    fn sample_req(target_lang: noktah_core::Lang) -> Request {
+        Request {
+            track_id: "track|artist".into(),
+            request_id: 1,
+            title: "Track".into(),
+            artist: "Artist".into(),
+            duration: 180,
+            album: String::new(),
+            want_romaji: true,
+            want_translate: true,
+            target_lang,
+            ai: None,
+        }
+    }
+
+    #[test]
+    fn test_legacy_cache_kompatibel_dan_menyimpan_multi_bahasa_ke_temp_dir() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "noktah_lyrics_cache_test_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let req_id = sample_req(noktah_core::Lang::Id);
+        let key = cache_key(&req_id);
+        let now_ms = chrono::Local::now().timestamp_millis();
+
+        // Format cache lama v2.0.0 tanpa field romaji / translations
+        let legacy_json = format!(
+            r#"{{"lines":[[10.0,"사랑해"],[15.0,"안녕"]],"synced":true,"provider":"LRCLIB","at":{now_ms}}}"#
+        );
+        std::fs::write(dir.join(format!("{key}.json")), legacy_json).unwrap();
+
+        let (mut loaded_id, raw0) = cache_load_raw_in(&dir, &req_id).unwrap();
+        assert_eq!(loaded_id.lines.len(), 2);
+        assert!(loaded_id.lines[0].romaji.is_none());
+        assert!(loaded_id.lines[0].translation.is_none());
+
+        assert!(apply_local_romaji(&mut loaded_id.lines));
+        loaded_id.lines[0].translation = Some("Aku mencintaimu".into());
+        loaded_id.lines[1].translation = Some("Halo".into());
+        let saved_id = cached_from_result(Some(raw0), &loaded_id, noktah_core::Lang::Id);
+        cache_save_in(&dir, &req_id, &saved_id);
+
+        // Simpan terjemahan EN ke entri lagu yang sama tanpa menimpa ID
+        let req_en = sample_req(noktah_core::Lang::En);
+        let (mut loaded_en, raw_id) = cache_load_raw_in(&dir, &req_en).unwrap();
+        assert_eq!(loaded_en.lines[0].romaji.as_deref(), Some("saranghae"));
+        assert!(loaded_en.lines[0].translation.is_none());
+        loaded_en.lines[0].translation = Some("I love you".into());
+        let saved_both = cached_from_result(Some(raw_id), &loaded_en, noktah_core::Lang::En);
+        cache_save_in(&dir, &req_en, &saved_both);
+
+        let reloaded_id = cache_load_in(&dir, &req_id).unwrap();
+        let reloaded_en = cache_load_in(&dir, &req_en).unwrap();
+        assert_eq!(reloaded_id.lines[0].translation.as_deref(), Some("Aku mencintaimu"));
+        assert_eq!(reloaded_en.lines[0].translation.as_deref(), Some("I love you"));
+        assert_eq!(reloaded_id.lines[0].romaji.as_deref(), Some("saranghae"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_netease_romalrc_dan_tlyric_guard_bahasa() {
+        let json = serde_json::json!({
+            "lrc": { "lyric": "[00:10.00]愛してる" },
+            "romalrc": { "lyric": "[00:10.05]aishiteru" },
+            "tlyric": { "lyric": "[00:10.00]I love you when you smile with me" }
+        });
+        let en_res = parse_netease_lyric_json(&sample_req(noktah_core::Lang::En), &json).unwrap();
+        assert_eq!(en_res.lines[0].romaji.as_deref(), Some("aishiteru"));
+        assert_eq!(
+            en_res.lines[0].translation.as_deref(),
+            Some("I love you when you smile with me")
+        );
+
+        let id_res = parse_netease_lyric_json(&sample_req(noktah_core::Lang::Id), &json).unwrap();
+        assert_eq!(id_res.lines[0].romaji.as_deref(), Some("aishiteru"));
+        assert_eq!(id_res.lines[0].translation, None);
+
+        let zh_json = serde_json::json!({
+            "lrc": { "lyric": "[00:10.00]愛してる" },
+            "tlyric": { "lyric": "[00:10.00]我爱你" }
+        });
+        let zh_en =
+            parse_netease_lyric_json(&sample_req(noktah_core::Lang::En), &zh_json).unwrap();
+        assert_eq!(zh_en.lines[0].translation, None);
+    }
+
+    #[test]
+    fn test_parse_batch_ai_response_formats() {
+        assert_eq!(
+            parse_batch_ai_response(r#"["Halo", "Dunia"]"#, 2),
+            Some(vec!["Halo".into(), "Dunia".into()])
+        );
+        assert_eq!(
+            parse_batch_ai_response("```json\n[\"One\", \"Two\"]\n```", 2),
+            Some(vec!["One".into(), "Two".into()])
+        );
+        assert_eq!(
+            parse_batch_ai_response("1. Baris satu\n2. Baris dua", 2),
+            Some(vec!["Baris satu".into(), "Baris dua".into()])
+        );
+        assert_eq!(parse_batch_ai_response(r#"["Hanya satu"]"#, 2), None);
+    }
+
+    #[test]
+    fn test_worker_mengirim_not_found_saat_fetch_kosong_dan_membatalkan_request_usang() {
+        let ctx = egui::Context::default();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+
+        let handle = spawn_with_fetcher(ctx, move |req, cancelled| {
+            if req.track_id == "no-lyrics|" {
+                return None;
+            }
+            if req.track_id == "slow-stale|" {
+                let _ = started_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+                if cancelled() {
+                    return None;
+                }
+            }
+            Some(LyricsResult {
+                track_id: req.track_id.clone(),
+                request_id: req.request_id,
+                lines: vec![LrcLine::new(1.0, "Found lyric")],
+                synced: true,
+                provider: "Mock".into(),
+            })
+        });
+
+        // 1. Track tanpa lirik harus mengirim hasil kosong (NotFound), bukan menggantung di Searching
+        let mut r1 = sample_req(noktah_core::Lang::Id);
+        r1.track_id = "no-lyrics|".into();
+        r1.request_id = 1;
+        r1.want_romaji = false;
+        r1.want_translate = false;
+        handle.set_latest_gen(1);
+        handle.tx.send(r1).unwrap();
+
+        let res1 = handle.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(res1.track_id, "no-lyrics|");
+        assert_eq!(res1.request_id, 1);
+        assert!(res1.lines.is_empty());
+
+        // 2. Request yang menjadi usang saat fetch berjalan tidak boleh mengirim NotFound usang
+        let mut r2 = sample_req(noktah_core::Lang::Id);
+        r2.track_id = "slow-stale|".into();
+        r2.request_id = 2;
+        r2.want_romaji = false;
+        r2.want_translate = false;
+        handle.set_latest_gen(2);
+        handle.tx.send(r2).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let mut r3 = sample_req(noktah_core::Lang::Id);
+        r3.track_id = "active-track|artist".into();
+        r3.request_id = 3;
+        r3.want_romaji = false;
+        r3.want_translate = false;
+        handle.set_latest_gen(3);
+        handle.tx.send(r3).unwrap();
+        release_tx.send(()).unwrap();
+
+        let res3 = handle.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(res3.track_id, "active-track|artist");
+        assert_eq!(res3.request_id, 3);
+        assert_eq!(res3.lines.len(), 1);
     }
 }

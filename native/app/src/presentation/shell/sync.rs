@@ -8,13 +8,16 @@
 
 use crate::app::{LyricsStatus, Noktah};
 use crate::infrastructure::ai::{self, AiEvent};
+use crate::infrastructure::bg_io::{BgIoCmd, BgIoEvent};
+use crate::infrastructure::calendar_worker::CalendarReq;
 use crate::infrastructure::lyrics_client;
-use crate::infrastructure::music::Cmd as MediaCmd;
-use crate::infrastructure::secret;
+use crate::infrastructure::music::{self, Cmd as MediaCmd};
+use crate::presentation::pages::ask::ask_quick_prompt;
 use crate::presentation::spring::{SNEAK_PEEK, TRANSISI_HOLD, TRANSISI_TIMEOUT};
 use eframe::egui;
+use noktah_core::i18n;
 use noktah_core::model::ChatMessage;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 impl Noktah {
     /// Menarik hasil dari thread SMTC dan klien lirik.
@@ -33,14 +36,18 @@ impl Noktah {
 
             self.media = update.state;
 
-            if let Some(bytes) = update.art {
+            if let Some(art) = update.art {
                 if update.track_id != self.art_for {
                     self.art_for = update.track_id.clone();
-                    if let Some((image, dominant)) = Noktah::decode_art(&bytes) {
-                        self.art =
-                            Some(ctx.load_texture("album-art", image, egui::TextureOptions::LINEAR));
-                        self.album_accent = dominant;
-                    }
+                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                        [art.width, art.height],
+                        &art.rgba,
+                    );
+                    self.art =
+                        Some(ctx.load_texture("album-art", image, egui::TextureOptions::LINEAR));
+                    self.album_accent = art
+                        .dominant
+                        .map(|[r, g, b]| egui::Color32::from_rgb(r, g, b));
                 }
             }
 
@@ -55,7 +62,7 @@ impl Noktah {
                 // sesaat menampilkan judul lagu baru. Hanya untuk pergantian
                 // di antara dua lagu — lagu pertama tidak ada yang perlu
                 // "diintip".
-                if self.settings.sneak_peek && !self.lyrics_for.is_empty() {
+                if self.settings.sneak_peek && !self.lyrics_for.is_empty() && !self.is_focus_dnd_active() {
                     self.peek_until = Some(Instant::now() + SNEAK_PEEK);
                 }
                 self.lyrics_for = track.clone();
@@ -68,13 +75,8 @@ impl Noktah {
                 self.last_active_lyric = None;
                 self.mini_prev_lyric = None;
                 self.mini_curr_lyric = None;
-                let _ = self.lyrics_client.tx.send(lyrics_client::Request {
-                    track_id: track,
-                    title: self.media.title.clone(),
-                    artist: self.media.artist.clone(),
-                    duration: self.media.duration_ms / 1000,
-                    album: self.media.album.clone(),
-                });
+                let req = self.build_lyrics_request(track);
+                let _ = self.lyrics_client.tx.send(req);
             }
 
             if !self.media.active {
@@ -91,14 +93,27 @@ impl Noktah {
                 self.lyrics_provider.clear();
                 self.lyrics_for.clear();
                 self.lyrics_synced = false;
+                self.lyrics_req_gen = self.lyrics_req_gen.wrapping_add(1);
+                self.lyrics_client.set_latest_gen(self.lyrics_req_gen);
             }
         }
 
         while let Ok(result) = self.lyrics_client.rx.try_recv() {
-            if result.track_id == self.lyrics_for {
+            if result.track_id == self.lyrics_for && result.request_id == self.lyrics_req_gen {
+                let first_load = self.lyrics.is_empty();
                 self.lyrics_status = if result.lines.is_empty() {
+                    crate::infrastructure::logger::warn(
+                        "lyrics",
+                        &format!("No lyrics found for '{}'", result.track_id),
+                    );
                     LyricsStatus::NotFound
                 } else {
+                    if first_load {
+                        crate::infrastructure::logger::info(
+                            "lyrics",
+                            &format!("Lyrics loaded via {}", result.provider),
+                        );
+                    }
                     LyricsStatus::Found
                 };
                 self.lyrics = result.lines;
@@ -125,6 +140,69 @@ impl Noktah {
         let _ = self.music.tx.send(cmd);
     }
 
+    pub(crate) fn build_lyrics_request(&mut self, track_id: String) -> lyrics_client::Request {
+        self.lyrics_req_gen = self.lyrics_req_gen.wrapping_add(1);
+        self.lyrics_client.set_latest_gen(self.lyrics_req_gen);
+        lyrics_client::Request {
+            track_id,
+            request_id: self.lyrics_req_gen,
+            title: self.media.title.clone(),
+            artist: self.media.artist.clone(),
+            duration: self.media.duration_ms / 1000,
+            album: self.media.album.clone(),
+            want_romaji: self.settings.lyrics_romaji,
+            want_translate: self.settings.lyrics_translate,
+            target_lang: self
+                .settings
+                .lyrics_translate_lang
+                .resolve(self.settings.language),
+            ai: Some(lyrics_client::AiConfigSnapshot {
+                base_url: self.settings.base_url.clone(),
+                model: self.settings.model.clone(),
+                api_key: self.api_key.clone(),
+                keyless: self.settings.provider.keyless(),
+            }),
+        }
+    }
+
+    /// Memperbarui romaji lokal instan dan meminta worker lirik melengkapi romaji/terjemahan AI.
+    pub(crate) fn refresh_lyrics_enrichment(&mut self) {
+        if self.settings.lyrics_romaji {
+            for line in &mut self.lyrics {
+                let missing = line
+                    .romaji
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none();
+                if missing {
+                    if let Some(ro) = noktah_core::translit::transliterate_line(&line.text) {
+                        line.romaji = Some(ro);
+                    }
+                }
+            }
+        }
+        if self.media.active
+            && self.settings.lyrics_enabled
+            && !self.lyrics_for.is_empty()
+            && (self.settings.lyrics_romaji || self.settings.lyrics_translate)
+        {
+            let for_track = self.lyrics_for.clone();
+            let req = self.build_lyrics_request(for_track);
+            let _ = self.lyrics_client.tx.send(req);
+        }
+    }
+
+    /// Menghapus terjemahan bahasa target sebelumnya saat bahasa target berubah dan meminta muat ulang.
+    pub(crate) fn clear_lyrics_translations_and_refresh(&mut self) {
+        for line in &mut self.lyrics {
+            line.translation = None;
+        }
+        self.lyrics_req_gen = self.lyrics_req_gen.wrapping_add(1);
+        self.lyrics_client.set_latest_gen(self.lyrics_req_gen);
+        self.refresh_lyrics_enrichment();
+    }
+
     pub(crate) fn poll_ai(&mut self) {
         while let Ok(event) = self.ai.rx.try_recv() {
             match event {
@@ -139,6 +217,7 @@ impl Noktah {
                 }
                 AiEvent::Error(pesan) => {
                     self.ai_busy = false;
+                    crate::infrastructure::logger::error("ai", &pesan);
                     self.banner = Some((format!("AI: {pesan}"), Instant::now()));
                 }
             }
@@ -147,6 +226,16 @@ impl Noktah {
 
     pub fn send_chat(&mut self) {
         let text = self.chat_input.trim().to_string();
+        if text.is_empty() || self.ai_busy {
+            return;
+        }
+        self.chat_input.clear();
+        self.send_prompt(text);
+    }
+
+    /// Mengirim prompt apa pun (dari kolom tulis atau aksi kilat) ke penyedia AI aktif.
+    pub fn send_prompt(&mut self, text: String) {
+        let text = text.trim().to_string();
         if text.is_empty() || self.ai_busy {
             return;
         }
@@ -164,7 +253,6 @@ impl Noktah {
             content: String::new(),
             at: now,
         });
-        self.chat_input.clear();
         self.ai_busy = true;
 
         let messages: Vec<(noktah_core::model::Role, String)> = self
@@ -182,10 +270,18 @@ impl Noktah {
         });
     }
 
+    /// Minta worker kuota membaca ulang sekarang, tanpa menunggu 3 menit.
+    ///
     /// Menarik hasil worker kuota. Hanya satu snapshot terbaru yang disimpan;
     /// kalau ada dua datang berurutan, yang terakhir menang.
     pub(crate) fn poll_quota(&mut self) {
         while let Ok(snap) = self.quota_worker.rx.try_recv() {
+            if let Some(err) = snap.error_key {
+                let prev = self.quota.as_ref().and_then(|q| q.error_key);
+                if prev != Some(err) {
+                    crate::infrastructure::logger::warn("quota", err);
+                }
+            }
             self.quota = Some(snap);
         }
     }
@@ -206,71 +302,84 @@ impl Noktah {
     }
 
     pub fn set_api_key(&mut self, key: String) {
-        self.api_key = key;
-        let _ = secret::save(&self.api_key);
+        self.api_key = key.clone();
+        self.ask_epoch = self.ask_epoch.wrapping_add(1);
+        self.persist_gen = self.persist_gen.wrapping_add(1);
+        let _ = self.bg_io.tx.send(BgIoCmd::SaveSecret(key));
     }
 
+    #[allow(dead_code)]
     pub fn decode_art(bytes: &[u8]) -> Option<(egui::ColorImage, Option<egui::Color32>)> {
-        // Sampul dari SMTC bisa 1000x1000 atau lebih; sebagai tekstur itu
-        // 4 MB di GPU untuk gambar yang cuma tampil 88 px. Dikecilkan dulu.
-        let img = image::load_from_memory(bytes).ok()?.thumbnail(256, 256).to_rgba8();
-        let dominant = Noktah::extract_vibrant_color(&img);
-        let size = [img.width() as usize, img.height() as usize];
-        Some((egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()), dominant))
+        let art = music::decode_art_bytes(bytes)?;
+        let dominant = art.dominant.map(|[r, g, b]| egui::Color32::from_rgb(r, g, b));
+        Some((
+            egui::ColorImage::from_rgba_unmultiplied([art.width, art.height], &art.rgba),
+            dominant,
+        ))
     }
 
     /// Ekstraksi warna aksen paling hidup dari sampul album (Mochy-Music AlbumGradient).
+    #[allow(dead_code)]
     pub fn extract_vibrant_color(img: &image::RgbaImage) -> Option<egui::Color32> {
-        let mut best_score = 0.0_f32;
-        let mut best_color = None;
-
-        for pixel in img.pixels().step_by(4) {
-            let r = pixel[0] as f32 / 255.0;
-            let g = pixel[1] as f32 / 255.0;
-            let b = pixel[2] as f32 / 255.0;
-            let a = pixel[3] as f32 / 255.0;
-            if a < 0.6 {
-                continue;
-            }
-
-            let max = r.max(g).max(b);
-            let min = r.min(g).min(b);
-            let delta = max - min;
-            let v = max;
-            let s = if max > 0.0 { delta / max } else { 0.0 };
-
-            // Hindari warna hitam pekat, putih pucat, atau abu-abu mati
-            if v < 0.28 || s < 0.28 || v > 0.98 {
-                continue;
-            }
-
-            let score = s * 1.8 + (v - 0.55).abs().mul_add(-0.6, 0.8);
-            if score > best_score {
-                best_score = score;
-                best_color = Some(egui::Color32::from_rgb(pixel[0], pixel[1], pixel[2]));
-            }
-        }
-
-        best_color
+        music::extract_vibrant_rgb(img).map(|[r, g, b]| egui::Color32::from_rgb(r, g, b))
     }
 
     /// Menarik update dari server IPC Named Pipe dan sinkronisasi status agent Claude Code.
     pub(crate) fn poll_ipc(&mut self) {
         let now = chrono::Utc::now().timestamp_millis();
+        if self.custom_tiles.prune_expired(now) && self.custom_tiles.is_empty() {
+            self.system_tiles_mode = false;
+        }
 
-        // 1. Auto-decay heartbeat: jika tidak ada aktivitas selama 45 detik,
+        // 1. Auto-decay heartbeat: jika tidak ada aktivitas selama 45 detik dan tidak ada antrean izin,
         // reset agent.active ke false agar CPU Noktah kembali tidur 60s per frame
         const AGENT_TIMEOUT_MS: i64 = 45_000;
-        if self.agent.active && (now - self.agent.updated_at) > AGENT_TIMEOUT_MS {
+        if self.agent.active
+            && self.pending_permissions.is_empty()
+            && (now - self.agent.updated_at) > AGENT_TIMEOUT_MS
+        {
             self.agent.active = false;
             self.agent.status = noktah_core::model::AgentStatus::Idle;
-            self.pending_permission = None;
         }
 
         // 2. Tarik event dari IPC channel
         while let Ok(event) = self.ipc.rx.try_recv() {
             match event {
                 crate::infrastructure::ipc::IpcEvent::HookReceived(payload) => {
+                    let ev_clean = payload.hook_event_name.trim().to_lowercase();
+
+                    // Tangani event custom tile tanpa mengubah state self.agent
+                    match ev_clean.as_str() {
+                        "tile" | "tile-set" | "tile_set" | "custom_tile" | "status_tile" => {
+                            if self.settings.custom_tiles_enabled {
+                                if let Some(tile) = payload.into_custom_tile(now) {
+                                    let _ = self.custom_tiles.upsert(tile, now);
+                                }
+                            }
+                            continue;
+                        }
+                        "tile-remove" | "tile_remove" | "tile-del" | "tile_del" => {
+                            let id = payload
+                                .tile_id
+                                .or(payload.tile_title)
+                                .or_else(|| payload.tile.map(|t| t.id))
+                                .unwrap_or_default();
+                            if !id.is_empty() {
+                                self.custom_tiles.remove(&id);
+                                if self.custom_tiles.is_empty() {
+                                    self.system_tiles_mode = false;
+                                }
+                            }
+                            continue;
+                        }
+                        "tile-clear" | "tile_clear" => {
+                            self.custom_tiles.clear();
+                            self.system_tiles_mode = false;
+                            continue;
+                        }
+                        _ => {}
+                    }
+
                     self.agent.updated_at = now;
                     if let Some(sid) = payload.session_id {
                         self.agent.session_id = sid;
@@ -404,19 +513,27 @@ impl Noktah {
                     tool_name,
                     tool_input,
                     suggestions,
+                    session_title,
                     responder,
                 } => {
                     self.agent.active = true;
                     self.agent.updated_at = now;
-                    self.pending_permission = Some((request_id.clone(), responder));
-                    self.agent.status = noktah_core::model::AgentStatus::AwaitingApproval(
-                        noktah_core::model::PermissionRequest {
-                            request_id,
-                            tool_name,
-                            tool_input,
-                            suggestions,
-                        },
-                    );
+                    let req = noktah_core::model::PermissionRequest {
+                        request_id,
+                        tool_name,
+                        tool_input,
+                        suggestions,
+                        session_title,
+                    };
+                    self.pending_permissions.push_back(crate::app::QueuedPermission {
+                        request: req,
+                        responder,
+                    });
+                    if let Some(front) = self.pending_permissions.front() {
+                        self.agent.status = noktah_core::model::AgentStatus::AwaitingApproval(
+                            front.request.clone(),
+                        );
+                    }
 
                     // Buka notch otomatis untuk menampilkan modal approval
                     self.open.target = 1.0;
@@ -424,9 +541,15 @@ impl Noktah {
                     self.current_page = crate::app::NotchPage::Agent;
                 }
                 crate::infrastructure::ipc::IpcEvent::PermissionCanceled(req_id) => {
-                    if let Some((pending_id, _)) = &self.pending_permission {
-                        if pending_id == &req_id {
-                            self.pending_permission = None;
+                    let before = self.pending_permissions.len();
+                    self.pending_permissions
+                        .retain(|item| item.request.request_id != req_id);
+                    if self.pending_permissions.len() != before {
+                        if let Some(next) = self.pending_permissions.front() {
+                            self.agent.status = noktah_core::model::AgentStatus::AwaitingApproval(
+                                next.request.clone(),
+                            );
+                        } else {
                             self.agent.status = noktah_core::model::AgentStatus::Idle;
                             // Tutup notch jika tidak sedang di-hover kursor
                             if self.hover_since.is_none() {
@@ -443,6 +566,275 @@ impl Noktah {
     pub(crate) fn poll_updater(&mut self) {
         while let Ok(st) = self.updater.rx.try_recv() {
             self.update_status = st;
+        }
+    }
+
+    pub(crate) fn poll_calendar(&mut self) {
+        let current_trimmed = self.settings.calendar_ics_path.trim().to_string();
+        while let Ok(update) = self.calendar_worker.rx.try_recv() {
+            if self.settings.calendar_enabled && update.path_key == current_trimmed {
+                self.calendar_events = update.events;
+                self.calendar_error = update.error;
+            }
+        }
+
+        if !self.settings.calendar_enabled {
+            self.calendar_error = None;
+            self.calendar_debounce_at = None;
+            return;
+        }
+
+        let path_changed = current_trimmed != self.calendar_path.trim();
+        if path_changed {
+            self.calendar_path = self.settings.calendar_ics_path.clone();
+            self.calendar_events.clear();
+            if current_trimmed.is_empty() {
+                self.calendar_error = None;
+            }
+        }
+
+        let debounce_due = self
+            .calendar_debounce_at
+            .map(|at| at.elapsed() >= Duration::from_millis(400))
+            .unwrap_or(false);
+        let periodic_due = self.calendar_debounce_at.is_none()
+            && self.last_calendar_check.elapsed() >= Duration::from_secs(45);
+        let immediate_change = path_changed && self.calendar_debounce_at.is_none();
+
+        if debounce_due || periodic_due || immediate_change {
+            self.calendar_debounce_at = None;
+            self.last_calendar_check = Instant::now();
+            let _ = self.calendar_worker.tx.send(CalendarReq {
+                path: current_trimmed,
+                default_dir: self.calendar_worker.default_dir.clone(),
+            });
+        }
+    }
+
+    pub(crate) fn poll_audio_device(&mut self) {
+        self.bands
+            .set_device_hud_enabled(self.settings.audio_hud_enabled);
+        if !self.settings.audio_hud_enabled {
+            while self.bands.device_rx.try_recv().is_ok() {}
+            return;
+        }
+
+        while let Ok(cur_id) = self.bands.device_rx.try_recv() {
+            if let Some(prev) = &self.last_audio_dev_name {
+                if prev != &cur_id && !self.is_focus_dnd_active() {
+                    self.banner = Some((
+                        "🎧 Output audio beralih".to_string(),
+                        std::time::Instant::now(),
+                    ));
+                }
+            }
+            self.last_audio_dev_name = Some(cur_id);
+        }
+    }
+
+    pub(crate) fn poll_file_drop(&mut self, ctx: &egui::Context) {
+        if !self.settings.file_shelf_enabled {
+            return;
+        }
+
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        let paths: Vec<std::path::PathBuf> = dropped
+            .into_iter()
+            .filter_map(|df| df.path)
+            .filter(|path| !self.file_shelf.iter().any(|f| f.path == *path))
+            .collect();
+        if !paths.is_empty() {
+            let _ = self.bg_io.tx.send(BgIoCmd::ReadFileDropMeta(paths));
+        }
+    }
+
+    pub(crate) fn poll_bg_io(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.bg_io.rx.try_recv() {
+            if self.shutdown_pending && !matches!(ev, BgIoEvent::ShutdownReady { .. }) {
+                continue;
+            }
+            match ev {
+                BgIoEvent::HookPathStatus(present) => {
+                    self.hook_path_cached = Some(present);
+                    self.hook_path_checking = false;
+                }
+                BgIoEvent::HookPathUpdated {
+                    enabled,
+                    result,
+                    current,
+                } => {
+                    self.hook_path_busy = false;
+                    self.hook_path_cached = Some(current);
+                    match result {
+                        Ok(()) => {
+                            let msg_key = if enabled {
+                                "settings.hook_path_added"
+                            } else {
+                                "settings.hook_path_removed"
+                            };
+                            self.banner = Some((
+                                i18n::t(self.lang, msg_key).to_string(),
+                                Instant::now(),
+                            ));
+                        }
+                        Err(err) => {
+                            self.banner = Some((format!("PATH: {err}"), Instant::now()));
+                        }
+                    }
+                }
+                BgIoEvent::SettingsImported { epoch, result } => {
+                    if epoch != self.settings_epoch {
+                        continue;
+                    }
+                    match result {
+                        Ok(baru) => {
+                            self.apply_imported_settings(baru);
+                            self.banner =
+                                Some((self.tr("settings.imported").to_string(), Instant::now()));
+                        }
+                        Err(err) => {
+                            crate::infrastructure::logger::warn("settings", &err);
+                            self.banner =
+                                Some((self.tr("settings.import_err").to_string(), Instant::now()));
+                        }
+                    }
+                }
+                BgIoEvent::ThemePresetImported { epoch, preset } => {
+                    if epoch != self.settings_epoch {
+                        continue;
+                    }
+                    if let Some(preset) = preset {
+                        preset.apply_to(&mut self.settings);
+                        self.custom_accent_input =
+                            self.settings.custom_accent_hex.clone().unwrap_or_default();
+                        self.touch_settings();
+                        self.banner = Some((
+                            i18n::t(self.lang, "settings.preset_imported").to_string(),
+                            Instant::now(),
+                        ));
+                    } else {
+                        self.banner = Some((
+                            i18n::t(self.lang, "settings.preset_import_err").to_string(),
+                            Instant::now(),
+                        ));
+                    }
+                }
+                BgIoEvent::AskClipboardText {
+                    action,
+                    text,
+                    stale,
+                    target,
+                } => {
+                    if stale
+                        || target.epoch != self.ask_epoch
+                        || target.provider != self.settings.provider
+                        || target.base_url != self.settings.base_url
+                        || target.model != self.settings.model
+                        || self.ai_busy
+                    {
+                        continue;
+                    }
+                    match text {
+                        Some(src) => {
+                            self.send_prompt(ask_quick_prompt(action, &src));
+                        }
+                        None => {
+                            self.banner = Some((
+                                self.tr("ai.clipboard_empty").to_string(),
+                                Instant::now(),
+                            ));
+                        }
+                    }
+                }
+                BgIoEvent::DroppedFilesMeta(files) => {
+                    let mut added = false;
+                    for file in files {
+                        if !self.file_shelf.iter().any(|f| f.path == file.path) {
+                            self.file_shelf.push(file);
+                            if self.file_shelf.len() > 5 {
+                                self.file_shelf.remove(0);
+                            }
+                            added = true;
+                        }
+                    }
+                    if added && !self.is_focus_dnd_active() {
+                        self.banner = Some((
+                            "📁 Berkas ditambahkan ke Drop Shelf".to_string(),
+                            Instant::now(),
+                        ));
+                    }
+                }
+                BgIoEvent::DiagLogsLoaded {
+                    text,
+                    copy_to_clipboard,
+                } => {
+                    self.diag_logs_cache = text.clone();
+                    if copy_to_clipboard {
+                        ctx.output_mut(|o| o.copied_text = text);
+                        self.banner = Some((
+                            i18n::t(self.lang, "settings.logs_copied").to_string(),
+                            Instant::now(),
+                        ));
+                    }
+                }
+                BgIoEvent::DiagLogsCleared => {
+                    self.diag_logs_cache.clear();
+                    self.banner = Some((
+                        i18n::t(self.lang, "settings.logs_cleared").to_string(),
+                        Instant::now(),
+                    ));
+                }
+                BgIoEvent::ShutdownReady {
+                    attempt_id,
+                    staged_restart,
+                    result,
+                } => {
+                    if !self.shutdown_pending || self.active_shutdown_attempt != Some(attempt_id) {
+                        continue;
+                    }
+                    self.shutdown_gate = None;
+                    self.active_shutdown_attempt = None;
+                    self.shutdown_pending = false;
+                    self.shutdown_started_at = None;
+                    self.shutdown_staged_restart = false;
+                    match result {
+                        Ok(()) => {
+                            if !staged_restart
+                                && (self.persist_gen != self.shutdown_snapshot_gen
+                                    || self.save_at.is_some()
+                                    || self.notes_save_at.is_some())
+                            {
+                                self.allow_force_quit_until = None;
+                                self.begin_shutdown(None);
+                                continue;
+                            }
+                            self.allow_force_quit_until = None;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            if !cfg!(test) {
+                                std::process::exit(0);
+                            }
+                        }
+                        Err(err) => {
+                            if staged_restart {
+                                self.update_status =
+                                    crate::infrastructure::updater::UpdateStatus::Error(err);
+                            } else {
+                                crate::infrastructure::logger::error(
+                                    "shutdown",
+                                    &format!("Failed writing pending state before exit: {err:?}"),
+                                );
+                                self.allow_force_quit_until =
+                                    Some(Instant::now() + std::time::Duration::from_secs(10));
+                                self.banner = Some((
+                                    "Failed to save data before exit; click Quit again to force exit"
+                                        .into(),
+                                    Instant::now(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

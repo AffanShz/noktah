@@ -3,9 +3,76 @@
 //! Tray dan hotkey butuh jendela tersembunyi dengan message loop sendiri,
 //! karena `egui` tidak menyediakan tempat menangkap `WM_HOTKEY`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Batas waktu maksimum shutdown UI menunggu worker persistence (ms).
+pub const SHUTDOWN_TIMEOUT_MS: u64 = 3_000;
+/// Batas waktu proses pengganti menunggu instance lama melepas mutex tunggal (ms).
+/// Harus lebih longgar dari `SHUTDOWN_TIMEOUT_MS` supaya flush lambat (mis. 800 ms) tidak ditinggalkan.
+pub const REPLACEMENT_WAIT_MS: u64 = 4_000;
+
+static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Menandai permintaan keluar aplikasi dari thread non-UI (mis. system tray).
+pub fn request_quit() {
+    QUIT_REQUESTED.store(true, Ordering::Release);
+}
+
+/// Mengambil dan mereset flag permintaan keluar untuk dijalankan di main thread.
+pub fn take_quit_requested() -> bool {
+    QUIT_REQUESTED.swap(false, Ordering::AcqRel)
+}
+
+/// Apakah path ini binary hasil `cargo test`, bukan aplikasi.
+///
+/// `cargo test` menghasilkan `noktah_native-<hash>.exe` di `target/*/deps`.
+/// Harness egui di `layout_test.rs` memanggil `Noktah::new`, dan sampai
+/// 2026-11-22 pemanggilan itu ikut menulis path harness ke registry `Run` —
+/// komputer lalu menjalankan test suite saat boot, bukan Noktah.
+fn looks_like_test_binary(exe: &std::path::Path) -> bool {
+    let Some(stem) = exe.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    ["noktah_native-", "noktah_core-", "noktah_hook-"]
+        .iter()
+        .any(|awalan| stem.starts_with(awalan))
+}
+
 /// Menyalakan/mematikan entri autostart di registry pengguna.
 #[cfg(windows)]
 pub fn set_autostart(enabled: bool) -> Result<(), String> {
+    if cfg!(test) {
+        return Err("build test tidak boleh menulis registry autostart".into());
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // Tidak ada jalur mana pun yang boleh mendaftarkan binary test ke registry.
+    if looks_like_test_binary(&exe) {
+        return Err("binary test tidak boleh didaftarkan sebagai autostart".into());
+    }
+    set_autostart_for(&exe, enabled)
+}
+
+/// Menyinkronkan entri autostart dengan setelan, sekali saat start.
+///
+/// Sengaja tidak dipanggil dari `Noktah::new`: konstruktor itu juga dipakai
+/// harness test, sedangkan fungsi ini menyentuh registry pengguna.
+pub fn sync_autostart(start_with_windows: bool) {
+    // Build test tidak boleh menulis registry sama sekali.
+    if cfg!(test) || !start_with_windows {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    if looks_like_test_binary(&exe) {
+        return;
+    }
+    let _ = set_autostart_for(&exe, true);
+}
+
+/// Inti penulisan registry untuk satu path executable tertentu.
+#[cfg(windows)]
+fn set_autostart_for(exe: &std::path::Path, enabled: bool) -> Result<(), String> {
     use windows::core::PCWSTR;
     use windows::Win32::System::Registry::{
         RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
@@ -15,7 +82,19 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
     let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0"
         .encode_utf16()
         .collect();
+    let approved_subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run\0"
+        .encode_utf16()
+        .collect();
     let nama: Vec<u16> = "Noktah\0".encode_utf16().collect();
+
+    // Path disiapkan sebelum kunci dibuka, supaya tidak ada jalur `?` yang
+    // meninggalkan handle `Run` terbuka.
+    let exe_str = exe.to_string_lossy();
+    let clean_path = exe_str.strip_prefix(r"\\?\").unwrap_or(&exe_str);
+    let value: Vec<u16> = format!("\"{}\"", clean_path)
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
 
     unsafe {
         let mut key = HKEY::default();
@@ -30,26 +109,63 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
 
         let hasil = if enabled {
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let value: Vec<u16> = format!("\"{}\"", exe.display())
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
             let bytes = std::slice::from_raw_parts(
                 value.as_ptr() as *const u8,
                 value.len() * std::mem::size_of::<u16>(),
             );
-            RegSetValueExW(key, PCWSTR(nama.as_ptr()), 0, REG_SZ, Some(bytes))
+            let set_res = RegSetValueExW(key, PCWSTR(nama.as_ptr()), 0, REG_SZ, Some(bytes))
                 .ok()
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string());
+
+            // Hapus pencekalan disabled di StartupApproved\Run jika user pernah
+            // mematikan via Task Manager. Hanya setelah Run benar-benar tertulis:
+            // kalau penulisan gagal, entri lama harus tetap dalam keadaan semula.
+            if set_res.is_ok() {
+                let mut app_key = HKEY::default();
+                if RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    PCWSTR(approved_subkey.as_ptr()),
+                    0,
+                    KEY_SET_VALUE,
+                    &mut app_key,
+                )
+                .is_ok()
+                {
+                    let _ = RegDeleteValueW(app_key, PCWSTR(nama.as_ptr()));
+                    let _ = RegCloseKey(app_key);
+                }
+            }
+
+            set_res
         } else {
-            let _ = RegDeleteValueW(key, PCWSTR(nama.as_ptr()));
+            let del_res = RegDeleteValueW(key, PCWSTR(nama.as_ptr()));
+
+            let mut app_key = HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(approved_subkey.as_ptr()),
+                0,
+                KEY_SET_VALUE,
+                &mut app_key,
+            )
+            .is_ok()
+            {
+                let _ = RegDeleteValueW(app_key, PCWSTR(nama.as_ptr()));
+                let _ = RegCloseKey(app_key);
+            }
+
+            let _ = del_res;
             Ok(())
         };
 
         let _ = RegCloseKey(key);
         hasil
     }
+}
+
+#[cfg(not(windows))]
+fn set_autostart_for(_exe: &std::path::Path, _enabled: bool) -> Result<(), String> {
+    Err("hanya didukung di Windows".into())
 }
 
 #[cfg(not(windows))]
@@ -61,10 +177,13 @@ pub fn set_autostart(_enabled: bool) -> Result<(), String> {
 pub fn autostart_enabled() -> bool {
     use windows::core::PCWSTR;
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_BINARY,
     };
 
     let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0"
+        .encode_utf16()
+        .collect();
+    let approved_subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run\0"
         .encode_utf16()
         .collect();
     let nama: Vec<u16> = "Noktah\0".encode_utf16().collect();
@@ -93,7 +212,49 @@ pub fn autostart_enabled() -> bool {
             Some(&mut ukuran),
         );
         let _ = RegCloseKey(key);
-        hasil.is_ok() && ukuran > 0
+
+        if hasil.is_err() || ukuran == 0 {
+            return false;
+        }
+
+        // Periksa apakah status autostart dinonaktifkan oleh Task Manager / Settings Windows
+        let mut app_key = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(approved_subkey.as_ptr()),
+            0,
+            KEY_READ,
+            &mut app_key,
+        )
+        .is_ok()
+        {
+            let mut buf = [0u8; 12];
+            let mut buf_size = buf.len() as u32;
+            let mut val_type = REG_BINARY;
+            if RegQueryValueExW(
+                app_key,
+                PCWSTR(nama.as_ptr()),
+                None,
+                Some(&mut val_type),
+                Some(buf.as_mut_ptr()),
+                Some(&mut buf_size),
+            )
+            .is_ok()
+                && buf_size > 0
+            {
+                // Nilai byte ganjil (misal 0x01 atau 0x03) menandakan status Disabled di Windows Explorer.
+                // Hanya berlaku bila nilainya benar-benar REG_BINARY; tipe lain berarti
+                // nilai itu ditulis oleh sesuatu yang bukan Task Manager — jangan ditafsirkan.
+                let is_binary = val_type == REG_BINARY;
+                if is_binary && buf[0] & 1 != 0 {
+                    let _ = RegCloseKey(app_key);
+                    return false;
+                }
+            }
+            let _ = RegCloseKey(app_key);
+        }
+
+        true
     }
 }
 
@@ -165,6 +326,230 @@ pub fn autostart_enabled() -> bool {
     false
 }
 
+fn normalize_path_entry(entry: &str) -> &str {
+    let trimmed = entry.trim().trim_matches('"').trim();
+    let no_verbatim = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    no_verbatim.trim_end_matches(['\\', '/'])
+}
+
+/// Memeriksa apakah daftar `PATH` (dipisah `;`) sudah memuat `dir` (case-insensitive).
+pub(crate) fn path_contains_dir(current: &str, dir: &str) -> bool {
+    let target = normalize_path_entry(dir);
+    if target.is_empty() {
+        return false;
+    }
+    current.split(';').any(|entry| {
+        let norm = normalize_path_entry(entry);
+        !norm.is_empty() && norm.eq_ignore_ascii_case(target)
+    })
+}
+
+/// Menambah atau menghapus `dir` dari string `PATH` secara idempoten dengan menjaga urutan entri lama.
+pub(crate) fn update_path_entries(current: &str, dir: &str, add: bool) -> String {
+    let target = normalize_path_entry(dir);
+    let mut entries: Vec<String> = Vec::new();
+
+    for raw in current.split(';') {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let norm = normalize_path_entry(trimmed);
+        if !add && !target.is_empty() && norm.eq_ignore_ascii_case(target) {
+            continue;
+        }
+        entries.push(trimmed.to_string());
+    }
+
+    if add && !target.is_empty() && !path_contains_dir(current, target) {
+        entries.push(target.to_string());
+    }
+
+    entries.join(";")
+}
+
+#[cfg(windows)]
+fn exe_parent_dir_clean(exe: &std::path::Path) -> Option<String> {
+    let parent = exe.parent()?;
+    let raw = parent.to_string_lossy();
+    let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    Some(clean.trim_end_matches(['\\', '/']).to_string())
+}
+
+#[cfg(windows)]
+fn read_user_path_value(
+    key: windows::Win32::System::Registry::HKEY,
+) -> Result<Option<String>, String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows::Win32::System::Registry::{
+        RegQueryValueExW, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
+    };
+
+    let val_name: Vec<u16> = "Path\0".encode_utf16().collect();
+    let mut val_type = REG_VALUE_TYPE::default();
+    let mut byte_len = 0u32;
+
+    unsafe {
+        let first = RegQueryValueExW(
+            key,
+            PCWSTR(val_name.as_ptr()),
+            None,
+            Some(&mut val_type),
+            None,
+            Some(&mut byte_len),
+        );
+        if first == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        first.ok().map_err(|e| e.to_string())?;
+        if val_type != REG_SZ && val_type != REG_EXPAND_SZ {
+            return Err("tipe nilai HKCU\\Environment\\Path tidak didukung".into());
+        }
+        if byte_len == 0 {
+            return Ok(Some(String::new()));
+        }
+
+        let mut buf = vec![0u16; (byte_len as usize + 1) / 2];
+        RegQueryValueExW(
+            key,
+            PCWSTR(val_name.as_ptr()),
+            None,
+            Some(&mut val_type),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut byte_len),
+        )
+        .ok()
+        .map_err(|e| e.to_string())?;
+
+        let u16_len = (byte_len as usize / 2).min(buf.len());
+        let slice = &buf[..u16_len];
+        let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        Ok(Some(String::from_utf16_lossy(&slice[..end])))
+    }
+}
+
+/// Memeriksa apakah folder biner saat ini terdaftar di `HKCU\Environment\Path`.
+#[cfg(windows)]
+pub fn hook_in_user_path() -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ};
+
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(dir) = exe_parent_dir_clean(&exe) else {
+        return false;
+    };
+
+    let subkey: Vec<u16> = "Environment\0".encode_utf16().collect();
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_READ,
+            &mut key,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let present = match read_user_path_value(key) {
+            Ok(Some(val)) => path_contains_dir(&val, &dir),
+            _ => false,
+        };
+        let _ = RegCloseKey(key);
+        present
+    }
+}
+
+#[cfg(not(windows))]
+pub fn hook_in_user_path() -> bool {
+    false
+}
+
+/// Menambah/menghapus folder biner saat ini di `HKCU\Environment\Path` dan menyiarkan `WM_SETTINGCHANGE`.
+#[cfg(windows)]
+pub fn set_hook_in_user_path(enabled: bool) -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+        KEY_SET_VALUE, REG_EXPAND_SZ,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+    };
+
+    if cfg!(test) {
+        return Err("build test tidak boleh mengubah User PATH".into());
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    if looks_like_test_binary(&exe) {
+        return Err("binary test tidak boleh mengubah User PATH".into());
+    }
+    let dir = exe_parent_dir_clean(&exe)
+        .ok_or_else(|| "folder executable tidak ditemukan".to_string())?;
+
+    let subkey: Vec<u16> = "Environment\0".encode_utf16().collect();
+    let val_name: Vec<u16> = "Path\0".encode_utf16().collect();
+
+    unsafe {
+        let mut key = HKEY::default();
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_READ | KEY_SET_VALUE,
+            &mut key,
+        )
+        .ok()
+        .map_err(|e| e.to_string())?;
+
+        let write_res = (|| -> Result<(), String> {
+            let current = read_user_path_value(key)?.unwrap_or_default();
+            let updated = update_path_entries(&current, &dir, enabled);
+            let encoded: Vec<u16> = updated.encode_utf16().chain(std::iter::once(0)).collect();
+            let bytes = std::slice::from_raw_parts(
+                encoded.as_ptr() as *const u8,
+                encoded.len() * std::mem::size_of::<u16>(),
+            );
+            RegSetValueExW(
+                key,
+                PCWSTR(val_name.as_ptr()),
+                0,
+                REG_EXPAND_SZ,
+                Some(bytes),
+            )
+            .ok()
+            .map_err(|e| e.to_string())
+        })();
+
+        let _ = RegCloseKey(key);
+        write_res?;
+
+        let env_w: Vec<u16> = "Environment\0".encode_utf16().collect();
+        let _ = SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            WPARAM(0),
+            LPARAM(env_w.as_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            1000,
+            None,
+        );
+    }
+
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn set_hook_in_user_path(_enabled: bool) -> Result<(), String> {
+    Err("hanya didukung di Windows".into())
+}
+
 /// Menempelkan jendela di atas semua aplikasi lain, atau melepasnya.
 #[cfg(windows)]
 pub fn set_always_on_top(on: bool) {
@@ -215,6 +600,73 @@ mod tests {
         let res = unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) };
         assert!(res.is_ok(), "SetProcessWorkingSetSize failed: {:?}", res);
     }
+
+    // Regresi 2026-11-22: harness test pernah mendaftarkan dirinya ke registry
+    // `Run` karena `Noktah::new` menyinkronkan autostart.
+    #[test]
+    fn binary_test_dikenali_agar_tidak_masuk_registry() {
+        use std::path::Path;
+        assert!(looks_like_test_binary(Path::new(
+            r"D:\noktah-develop\noktah\native\target\debug\deps\noktah_native-d2cb7e137558669b.exe"
+        )));
+        assert!(looks_like_test_binary(Path::new(
+            r"C:\x\target\release\deps\noktah_core-ab12cd.exe"
+        )));
+        assert!(looks_like_test_binary(Path::new(
+            "/home/u/target/debug/deps/noktah_hook-00ff.exe"
+        )));
+        assert!(!looks_like_test_binary(Path::new(
+            r"C:\Users\affan\Downloads\noktah-native.exe"
+        )));
+        assert!(!looks_like_test_binary(Path::new(
+            r"D:\noktah-develop\noktah\native\target\release\noktah-native.exe"
+        )));
+    }
+
+    // Jalur test tidak boleh membaca maupun menyentuh registry sama sekali.
+    #[test]
+    fn sync_autostart_tidak_menulis_saat_test() {
+        sync_autostart(true);
+        sync_autostart(false);
+        assert!(set_autostart(true).is_err());
+        assert!(set_autostart(false).is_err());
+    }
+
+    #[test]
+    fn path_contains_dir_memeriksa_case_slash_dan_kutip() {
+        let path = r#"C:\Windows\System32; "D:\Apps\Noktah\"; C:\Tools/"#;
+        assert!(path_contains_dir(path, r"d:\apps\noktah"));
+        assert!(path_contains_dir(path, r"\\?\D:\Apps\Noktah\"));
+        assert!(path_contains_dir(path, r"c:\tools"));
+        assert!(!path_contains_dir(path, r"D:\Apps\Noktah2"));
+        assert!(!path_contains_dir(path, ""));
+    }
+
+    #[test]
+    fn update_path_entries_menambah_idempoten_dan_menghapus_bersih() {
+        let base = r"C:\Bin;C:\Users\dev\.cargo\bin";
+        let added = update_path_entries(base, r"\\?\D:\Apps\Noktah\", true);
+        assert_eq!(added, r"C:\Bin;C:\Users\dev\.cargo\bin;D:\Apps\Noktah");
+
+        // Menambah lagi dengan huruf kapital/slash berbeda tidak menduplikasi
+        // dan menjaga urutan asli.
+        let idempotent = update_path_entries(&added, r"d:\apps\noktah/", true);
+        assert_eq!(idempotent, added);
+
+        // Menghapus entri hanya membuang target dan mempertahankan urutan lain.
+        let with_middle = r#"C:\Bin; "D:\Apps\Noktah\"; C:\Tools"#;
+        let removed = update_path_entries(with_middle, r"d:\apps\noktah", false);
+        assert_eq!(removed, r"C:\Bin;C:\Tools");
+
+        // Menghapus satu-satunya entri menghasilkan string kosong.
+        assert_eq!(update_path_entries(r"D:\Apps\Noktah", r"d:\apps\noktah\", false), "");
+    }
+
+    #[test]
+    fn set_hook_in_user_path_ditolak_saat_test() {
+        assert!(set_hook_in_user_path(true).is_err());
+        assert!(set_hook_in_user_path(false).is_err());
+    }
 }
 
 
@@ -231,13 +683,13 @@ mod tray {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-        DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics, LoadIconW,
-        LoadImageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, ShowWindow, TrackPopupMenu,
-        TranslateMessage, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED,
-        MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SM_CXSMICON, SM_CYSMICON,
-        SW_HIDE, SW_SHOW, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WNDCLASSW, WM_APP,
-        WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
-        WS_OVERLAPPEDWINDOW,
+        DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics,
+        IsWindowVisible, LoadIconW, LoadImageW, PostQuitMessage, RegisterClassW,
+        SetForegroundWindow, ShowWindow, TrackPopupMenu, TranslateMessage, HICON, IDI_APPLICATION,
+        IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+        MF_UNCHECKED, MSG, SM_CXSMICON, SM_CYSMICON, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+        TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WNDCLASSW, WM_APP, WM_COMMAND,
+        WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WS_OVERLAPPEDWINDOW,
     };
 
     const HOTKEY_ID: i32 = 1;
@@ -312,8 +764,35 @@ mod tray {
                         let _ = super::set_autostart(!cur);
                     }
                     MENU_QUIT => {
-                        PostQuitMessage(0);
-                        std::process::exit(0);
+                        super::request_quit();
+                        if let Some(ctx) = CONTEXT.get() {
+                            // Jika jendela utama sedang disembunyikan (SW_HIDE), Win32 tidak
+                            // mengirim WM_PAINT; bangunkan tanpa mencuri fokus agar `update_frame`
+                            // tetap menjalankan `begin_shutdown(None)` secara terkoordinasi.
+                            unsafe {
+                                if let Ok(h) = FindWindowW(None, windows::core::w!("Noktah")) {
+                                    if !h.0.is_null() && !IsWindowVisible(h).as_bool() {
+                                        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                                    }
+                                }
+                            }
+                            ctx.request_repaint();
+                        } else {
+                            let bg_ok = crate::infrastructure::bg_io::flush_pending(
+                                std::time::Duration::from_millis(super::SHUTDOWN_TIMEOUT_MS),
+                            );
+                            let log_ok = crate::infrastructure::logger::flush_pending(
+                                std::time::Duration::from_millis(1500),
+                            );
+                            if bg_ok && log_ok {
+                                PostQuitMessage(0);
+                                std::process::exit(0);
+                            }
+                            crate::infrastructure::logger::error(
+                                "tray",
+                                "Shutdown flush timed out before UI context initialized",
+                            );
+                        }
                     }
                     _ => {}
                 }
@@ -426,21 +905,49 @@ pub fn spawn_tray_and_hotkey(_ctx: egui::Context) {}
 #[cfg(windows)]
 pub fn claim_single_instance() -> bool {
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
-    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, LPARAM, WAIT_ABANDONED, WAIT_OBJECT_0,
+        WPARAM,
+    };
+    use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_COMMAND};
 
     let nama: Vec<u16> = "Local\\NoktahSingleInstance\0".encode_utf16().collect();
 
     unsafe {
         match CreateMutexW(None, true, PCWSTR(nama.as_ptr())) {
             Ok(handle) => {
-                if GetLastError() == ERROR_ALREADY_EXISTS {
-                    false
-                } else {
+                if GetLastError() != ERROR_ALREADY_EXISTS {
                     // Handle sengaja tidak ditutup: harus hidup selama proses.
-                    std::mem::forget(handle);
-                    true
+                    let _ = handle;
+                    return true;
                 }
+
+                // Jika ada jendela tray Noktah di sesi desktop saat ini, minta keluar
+                // dengan rapi lalu tunggu sinyal pelepasan mutex melebihi deadline flush instance lama.
+                if let Ok(tray_hwnd) = FindWindowW(
+                    windows::core::w!("NoktahTray"),
+                    windows::core::w!("NoktahTrayHost"),
+                ) {
+                    if !tray_hwnd.0.is_null() {
+                        let _ = PostMessageW(tray_hwnd, WM_COMMAND, WPARAM(1004), LPARAM(0));
+                        let wait = WaitForSingleObject(handle, REPLACEMENT_WAIT_MS as u32);
+                        if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+                            let _ = handle;
+                            return true;
+                        }
+                    }
+                }
+
+                let _ = CloseHandle(handle);
+                crate::infrastructure::logger::warn(
+                    "app",
+                    "Another Noktah instance remained active past replacement wait; exiting",
+                );
+                let _ = crate::infrastructure::logger::flush_pending(
+                    std::time::Duration::from_millis(500),
+                );
+                false
             }
             Err(_) => true,
         }
@@ -478,4 +985,171 @@ pub fn animations_enabled() -> bool {
 #[cfg(not(windows))]
 pub fn animations_enabled() -> bool {
     true
+}
+
+#[cfg(windows)]
+pub fn clipboard_sequence_number() -> u32 {
+    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
+#[cfg(not(windows))]
+pub fn clipboard_sequence_number() -> u32 {
+    0
+}
+
+/// Hasil pembacaan clipboard tervalidasi sequence number.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardRead {
+    Fresh(Option<String>),
+    Stale,
+}
+
+/// Mengevaluasi kecocokan sequence clipboard saat lock sudah dipegang sebelum membaca data.
+pub(crate) fn evaluate_clipboard_read(
+    locked_seq: u32,
+    expected_seq: u32,
+    read_fn: impl FnOnce() -> Option<String>,
+) -> ClipboardRead {
+    if locked_seq != expected_seq {
+        return ClipboardRead::Stale;
+    }
+    let text = read_fn()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    ClipboardRead::Fresh(text)
+}
+
+#[cfg(windows)]
+unsafe fn read_open_clipboard_unicode() -> Option<String> {
+    use windows::Win32::Foundation::{HANDLE, HGLOBAL};
+    use windows::Win32::System::DataExchange::GetClipboardData;
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+
+    const CF_UNICODETEXT_FMT: u32 = 13;
+    const MAX_CHARS: usize = 1_000_000;
+
+    let handle: HANDLE = GetClipboardData(CF_UNICODETEXT_FMT).ok()?;
+    if handle.is_invalid() || handle.0.is_null() {
+        return None;
+    }
+    let hglobal = HGLOBAL(handle.0);
+    let ptr = GlobalLock(hglobal) as *const u16;
+    if ptr.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    while len < MAX_CHARS && *ptr.add(len) != 0 {
+        len += 1;
+    }
+    let slice = std::slice::from_raw_parts(ptr, len);
+    let text = String::from_utf16_lossy(slice);
+    let _ = GlobalUnlock(hglobal);
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// Membaca teks Unicode dari clipboard hanya jika sequence number masih cocok saat `OpenClipboard` terkunci.
+///
+/// Pemeriksaan dilakukan *setelah* `OpenClipboard` dan *sebelum* `GetClipboardData`, karena
+/// delayed rendering Windows sah menaikkan sequence number di tengah `GetClipboardData`.
+#[cfg(windows)]
+pub fn read_clipboard_text_if_seq(expected_seq: u32) -> ClipboardRead {
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardSequenceNumber, OpenClipboard,
+    };
+
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            if GetClipboardSequenceNumber() != expected_seq {
+                return ClipboardRead::Stale;
+            }
+            return ClipboardRead::Fresh(None);
+        }
+        let locked_seq = GetClipboardSequenceNumber();
+        let result = evaluate_clipboard_read(locked_seq, expected_seq, || {
+            read_open_clipboard_unicode()
+        });
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+#[cfg(not(windows))]
+pub fn read_clipboard_text_if_seq(expected_seq: u32) -> ClipboardRead {
+    evaluate_clipboard_read(0, expected_seq, || None)
+}
+
+/// Membaca teks Unicode dari clipboard Windows secara aman dan terbatas.
+#[cfg(windows)]
+pub fn read_clipboard_text() -> Option<String> {
+    use windows::Win32::System::DataExchange::{CloseClipboard, OpenClipboard};
+
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let result = read_open_clipboard_unicode();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+#[cfg(not(windows))]
+pub fn read_clipboard_text() -> Option<String> {
+    None
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn sequence_berubah_sebelum_lock_menolak_pembacaan_clipboard() {
+        let called = Cell::new(false);
+        let res = evaluate_clipboard_read(42, 41, || {
+            called.set(true);
+            Some("clipboard baru".into())
+        });
+        assert_eq!(res, ClipboardRead::Stale);
+        assert!(
+            !called.get(),
+            "read_fn tidak boleh dijalankan jika sequence sudah berubah sebelum lock"
+        );
+    }
+
+    #[test]
+    fn delayed_rendering_diizinkan_saat_sequence_cocok_ketika_terkunci() {
+        let seq = Cell::new(100u32);
+        let locked_seq = seq.get();
+        let res = evaluate_clipboard_read(locked_seq, 100, || {
+            // Simulasikan provider clipboard Windows melakukan delayed rendering saat GetClipboardData
+            seq.set(101);
+            Some("  teks hasil delayed render  ".into())
+        });
+        assert_eq!(
+            res,
+            ClipboardRead::Fresh(Some("teks hasil delayed render".into()))
+        );
+    }
+
+    #[test]
+    fn timeout_instance_pengganti_melampaui_deadline_shutdown_lama() {
+        assert!(
+            REPLACEMENT_WAIT_MS > SHUTDOWN_TIMEOUT_MS,
+            "replacement instance must wait longer than old instance's shutdown flush deadline"
+        );
+    }
+
+    #[test]
+    fn request_quit_dan_take_quit_requested_hanya_sekali_ambil() {
+        let _ = take_quit_requested();
+        assert!(!take_quit_requested());
+        request_quit();
+        assert!(take_quit_requested());
+        assert!(!take_quit_requested());
+    }
 }

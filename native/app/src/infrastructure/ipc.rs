@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED,
-    HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
+    HANDLE, HLOCAL,
 };
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
@@ -45,6 +45,7 @@ pub enum IpcEvent {
         tool_name: String,
         tool_input: serde_json::Value,
         suggestions: Vec<String>,
+        session_title: Option<String>,
         responder: SyncSender<PermissionDecision>,
     },
     PermissionCanceled(String),
@@ -57,14 +58,28 @@ pub struct IpcHandle {
     stop_event: SendHandle,
 }
 
+impl IpcHandle {
+    #[cfg(test)]
+    pub fn dummy() -> Self {
+        let (_, rx) = channel();
+        Self {
+            rx,
+            running: Arc::new(AtomicBool::new(false)),
+            stop_event: SendHandle(0),
+        }
+    }
+}
+
 impl Drop for IpcHandle {
     fn drop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
-        unsafe {
-            let handle = HANDLE(self.stop_event.0 as *mut c_void);
-            if !handle.is_invalid() {
-                let _ = SetEvent(handle);
-                let _ = CloseHandle(handle);
+        if self.stop_event.0 != 0 {
+            unsafe {
+                let handle = HANDLE(self.stop_event.0 as *mut c_void);
+                if !handle.is_invalid() {
+                    let _ = SetEvent(handle);
+                    let _ = CloseHandle(handle);
+                }
             }
         }
     }
@@ -260,12 +275,18 @@ fn handle_client_connection(
             .permission_suggestions
             .clone()
             .unwrap_or_default();
+        let session_title = hook_payload
+            .session_title
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| hook_payload.session_id.clone().filter(|s| !s.trim().is_empty()));
 
         let _ = tx.send(IpcEvent::PermissionRequest {
             request_id: request_id.clone(),
             tool_name,
             tool_input,
             suggestions,
+            session_title,
             responder: resp_tx,
         });
         ctx.request_repaint();

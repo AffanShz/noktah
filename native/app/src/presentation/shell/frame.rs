@@ -18,7 +18,59 @@ use noktah_core::reminders;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlurCaptureAction {
+    None,
+    CaptureFresh,
+    ReprocessCached,
+}
+
 impl Noktah {
+    /// Menentukan aksi capture/reprocess blur latar belakang notch.
+    /// Saat notch benar-benar tertutup (`open.target <= 0.5 && open.pos <= 0.05`),
+    /// selalu mengembalikan `None` agar memory trim saat idle tidak langsung memicu
+    /// tangkap layar ulang di frame berikutnya.
+    pub(crate) fn blur_capture_action(&self) -> BlurCaptureAction {
+        if !self.settings.glass_effect.uses_blur() || self.glass_in_flight {
+            return BlurCaptureAction::None;
+        }
+        if self.open.target > 0.5 && (self.open.pos < 0.1 || !self.glass_has_capture) {
+            BlurCaptureAction::CaptureFresh
+        } else if self.glass_dirty
+            && (self.open.target > 0.5 || self.open.pos > 0.05)
+            && self.glass_has_capture
+        {
+            BlurCaptureAction::ReprocessCached
+        } else {
+            BlurCaptureAction::None
+        }
+    }
+
+    /// Lebar target pill saat panel tertutup atau dalam masa transisi.
+    pub(crate) fn compute_pill_target(&self) -> f32 {
+        let peek = self.peek_until.map(|t| Instant::now() < t).unwrap_or(false);
+        let banner_active = self
+            .banner
+            .as_ref()
+            .map(|(_, at)| at.elapsed().as_secs_f32() < 4.0)
+            .unwrap_or(false);
+        let media_in_mini = self.show_media_in_mini();
+
+        if banner_active {
+            340.0
+        } else if peek && media_in_mini {
+            self.settings.mini_width(true, true)
+        } else if media_in_mini {
+            self.settings.mini_width(true, self.has_lyrics())
+        } else if self.agent.active && self.settings.mini_agent {
+            260.0
+        } else if self.settings.custom_tiles_enabled && self.custom_tiles.pinned_mini().is_some() {
+            220.0
+        } else {
+            180.0
+        }
+    }
+
     /// Pegas posisi baris lirik sedang bergerak DI HALAMAN yang menggambarnya?
     ///
     /// `lyric_anim_pos` hanya dimajukan `draw_page_music`. Di halaman lain atau
@@ -36,6 +88,34 @@ impl Noktah {
         self.open_h.pos > 0.5
             && self.current_page == NotchPage::Music
             && !self.lyric_anim_pos.settled()
+    }
+
+    pub(crate) fn mascot_visible(&self) -> bool {
+        let open_agent = self.open.pos > 0.2 && self.current_page == NotchPage::Agent;
+        let mini_mascot = self.open.pos <= 0.2
+            && self.settings.mini_agent
+            && self.minimal_mix.pos < 0.95;
+        open_agent || mini_mascot
+    }
+
+    /// Apakah musik dihitung sedang berputar untuk baris minimized (dengan
+    /// toleransi 350 ms saat pergantian lagu agar pill tidak berkedip ke idle).
+    pub(crate) fn mini_media_playing(&self) -> bool {
+        if !self.media.active {
+            return false;
+        }
+        if self.media.playing {
+            return true;
+        }
+        self.media_paused_since
+            .map(|at| at.elapsed() < Duration::from_millis(350))
+            .unwrap_or(false)
+    }
+
+    /// Apakah baris minimized sedang menampilkan mode musik (bukan mode idle).
+    pub(crate) fn show_media_in_mini(&self) -> bool {
+        self.settings
+            .show_media_in_mini(self.media.active, self.mini_media_playing())
     }
 
     /// Selisih waktu sampai repaint berikutnya yang berguna.
@@ -63,11 +143,24 @@ impl Noktah {
         if self.banner.as_ref().map(|(_, at)| at.elapsed().as_secs_f32() < 4.0).unwrap_or(false) {
             return Duration::from_millis(32);
         }
-        // Maskot idle atau agent aktif butuh ~30 fps untuk breathing & gaze tracking
-        if !self.media.active || self.agent.active {
-            if let noktah_core::model::AgentStatus::AwaitingApproval(_) = self.agent.status {
-                return Duration::from_millis(16); // 60fps untuk bouncy mascot hop
+        // Jika baru saja masuk status pause dan setelan idle-saat-jeda aktif,
+        // jadwalkan bangun tepat setelah jendela toleransi 350 ms berakhir.
+        if self.settings.mini_idle_on_pause && self.media.active && !self.media.playing {
+            if let Some(at) = self.media_paused_since {
+                let elapsed = at.elapsed();
+                if elapsed < Duration::from_millis(350) {
+                    return Duration::from_millis(360)
+                        .saturating_sub(elapsed)
+                        .max(Duration::from_millis(16));
+                }
             }
+        }
+        // Maskot idle atau agent aktif butuh ~30 fps untuk breathing & gaze tracking,
+        // namun hanya saat maskot terlihat atau saat menunggu persetujuan izin.
+        if let noktah_core::model::AgentStatus::AwaitingApproval(_) = self.agent.status {
+            return Duration::from_millis(16); // 60fps untuk bouncy mascot hop
+        }
+        if self.mascot_visible() && (!self.show_media_in_mini() || self.agent.active) {
             if let noktah_core::model::AgentStatus::ToolRunning { .. } = self.agent.status {
                 return Duration::from_millis(32); // 30fps untuk animasi komet & timer
             }
@@ -76,7 +169,9 @@ impl Noktah {
             }
             return Duration::from_millis(32); // 30fps untuk breathing & gaze tracking mascot
         }
-        if self.mascot.dizzy_timer > 0.0 || !self.mascot.squish.settled() {
+        if (self.mascot_visible() || self.agent.active)
+            && (self.mascot.dizzy_timer > 0.0 || !self.mascot.squish.settled())
+        {
             return Duration::from_millis(16);
         }
         if self.open.pos > 0.5 {
@@ -88,6 +183,14 @@ impl Noktah {
             }
             if self.media.active && self.media.playing {
                 return Duration::from_millis(80);
+            }
+            if self.current_page == NotchPage::System
+                && self.system_tiles_mode
+                && !self.custom_tiles.is_empty()
+            {
+                if let Some(rem_ms) = self.custom_tiles.next_expiry_in_ms(now_ms) {
+                    return Duration::from_millis(rem_ms.clamp(16, 500));
+                }
             }
             return Duration::from_millis(500);
         }
@@ -126,9 +229,31 @@ impl Noktah {
             }
         }
 
+        if let Some(rem_ms) = self.custom_tiles.next_expiry_in_ms(now_ms) {
+            let d = Duration::from_millis(rem_ms.max(16));
+            if d < tunggu {
+                tunggu = d;
+            }
+        }
+
+        // Bangun tepat saat debounce input kalender .ics selesai (400 ms).
+        if let Some(at) = self.calendar_debounce_at {
+            let elapsed = at.elapsed();
+            let rem = Duration::from_millis(400)
+                .saturating_sub(elapsed)
+                .max(Duration::from_millis(16));
+            if rem < tunggu {
+                tunggu = rem;
+            }
+        }
+
         // Bangun lebih awal jika belum di-trim saat pertama kali masuk kondisi tertutup stabil
         if !self.trimmed && self.open.pos < 0.01 && !self.show_settings {
             tunggu = tunggu.min(Duration::from_millis(3200));
+        }
+
+        if self.shutdown_pending {
+            tunggu = tunggu.min(Duration::from_millis(50));
         }
 
         tunggu
@@ -141,6 +266,12 @@ impl eframe::App for Noktah {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update_frame(ctx);
+    }
+}
+
+impl Noktah {
+    pub(crate) fn update_frame(&mut self, ctx: &egui::Context) {
         if self.frames == 0 {
             let mut visuals = egui::Visuals::dark();
             // Background warna gelap elegan untuk input TextEdit (#1C1D22) agar batas kotaknya jelas di atas latar hitam
@@ -172,13 +303,46 @@ impl eframe::App for Noktah {
             visuals.window_stroke = egui::Stroke::NONE;
 
             ctx.set_visuals(visuals);
-            crate::presentation::fonts::install(ctx);
+            crate::presentation::fonts::install_bundled(ctx);
+        }
+
+        if let Some(loaded) = self
+            .cjk_fonts_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok())
+        {
+            self.cjk_fonts_rx = None;
+            crate::presentation::fonts::apply_cjk_fallbacks(ctx, loaded);
         }
 
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32().clamp(0.0, 1.0 / 20.0);
         self.last_frame = now;
         self.frames += 1;
+
+        let quit_requested = match &self.quit_flag {
+            Some(flag) => flag.swap(false, Ordering::AcqRel),
+            None => crate::infrastructure::os::take_quit_requested(),
+        };
+        if quit_requested {
+            self.begin_shutdown(None);
+        }
+        if self.shutdown_pending {
+            self.poll_bg_io(ctx);
+            self.handle_shutdown_timeout(now);
+            if self.shutdown_pending {
+                ctx.request_repaint_after(Duration::from_millis(25));
+                return;
+            }
+            if self.allow_force_quit_until.is_none()
+                && !matches!(
+                    self.update_status,
+                    crate::infrastructure::updater::UpdateStatus::Error(_)
+                )
+            {
+                return;
+            }
+        }
 
         // Periksa status daya / baterai setiap 4 detik
         if self.last_power_check.elapsed() >= Duration::from_secs(4) {
@@ -193,8 +357,8 @@ impl eframe::App for Noktah {
             self.last_pomodoro_tick = now;
             if self.pomodoro.tick() {
                 let msg = match self.pomodoro.mode {
-                    PomodoroMode::Focus => "Sesi fokus selesai! Waktunya istirahat.",
-                    _ => "Waktu istirahat selesai! Siap untuk kembali fokus?",
+                    PomodoroMode::Focus => self.tr("focus.done_work"),
+                    _ => self.tr("focus.done_break"),
                 };
                 self.banner = Some((msg.to_string(), Instant::now()));
                 self.save_pomodoro();
@@ -281,9 +445,13 @@ impl eframe::App for Noktah {
             }
         }
 
-        // Guard anti-stuck: jika cursor di luar dan tidak ada pending approval,
+        // Tarik event IPC lebih awal agar PermissionRequest atau tile --pin-mini
+        // langsung mengupdate target bentuk dan pending permissions di frame yang sama
+        self.poll_ipc();
+
+        // Guard anti-stuck: jika cursor di luar dan tidak ada antrean approval,
         // panel wajib menutup kembali ke minimize.
-        if !inside && self.pending_permission.is_none() && self.open.target > 0.0 {
+        if !inside && self.pending_permissions.is_empty() && self.open.target > 0.0 {
             self.open.target = 0.0;
             self.open_h.target = 0.0;
             self.hovered = false;
@@ -295,12 +463,18 @@ impl eframe::App for Noktah {
 
         if berubah {
             self.hovered = inside;
-            let target = if inside { 1.0 } else { 0.0 };
+            let should_open = inside || !self.pending_permissions.is_empty();
+            let target = if should_open { 1.0 } else { 0.0 };
             self.open.target = target;
             self.open_h.target = target;
             // Buka: lebar dulu, tinggi menyusul (terasa melar).
             // Tutup: tinggi dulu, lebar menyusul (terasa mengempis).
-            if inside {
+            if should_open {
+                if inside && self.open.pos < 0.05 && self.pending_permissions.is_empty() {
+                    if let Some(p) = self.resolve_default_page() {
+                        self.current_page = p;
+                    }
+                }
                 self.open.set_spec(MORPH_OPEN_W);
                 self.open_h.set_spec(MORPH_OPEN_H);
             } else {
@@ -308,9 +482,43 @@ impl eframe::App for Noktah {
                 self.open.set_spec(MORPH_CLOSE_W);
             }
         }
+        if !self.pending_permissions.is_empty() {
+            self.open.target = 1.0;
+            self.open_h.target = 1.0;
+        }
         self.hover
             .expanded
             .store(self.open.target > 0.5, Ordering::Relaxed);
+
+        if self.open.pos > 0.5 {
+            if self.pending_permissions.is_empty()
+                && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            {
+                self.close_panel();
+            } else {
+                let alt_idx = ctx.input(|i| {
+                    if !i.modifiers.alt {
+                        return None;
+                    }
+                    const KEYS: [egui::Key; 7] = [
+                        egui::Key::Num1,
+                        egui::Key::Num2,
+                        egui::Key::Num3,
+                        egui::Key::Num4,
+                        egui::Key::Num5,
+                        egui::Key::Num6,
+                        egui::Key::Num7,
+                    ];
+                    KEYS.iter().position(|k| i.key_pressed(*k))
+                });
+                if let Some(idx) = alt_idx {
+                    let active_pages = self.active_nav_pages();
+                    if let Some(target_page) = active_pages.get(idx).copied() {
+                        self.current_page = target_page;
+                    }
+                }
+            }
+        }
 
         // Saat idle, aplikasi tidur sampai 500 ms. Tanpa ini, frame pertama
         // animasi sudah melompat 50 ms ke depan — bentuknya "meletus" alih-alih
@@ -329,17 +537,13 @@ impl eframe::App for Noktah {
             .as_ref()
             .map(|(_, at)| at.elapsed().as_secs_f32() < 4.0)
             .unwrap_or(false);
-        self.pill.target = if banner_active {
-            340.0
-        } else if peek {
-            self.settings.mini_width(true, true)
-        } else if self.media.active {
-            self.settings.mini_width(true, self.has_lyrics())
-        } else if self.agent.active && self.settings.mini_agent {
-            260.0
-        } else {
-            180.0
-        };
+
+        let now_utc_ms = chrono::Utc::now().timestamp_millis();
+        if self.custom_tiles.prune_expired(now_utc_ms) && self.custom_tiles.is_empty() {
+            self.system_tiles_mode = false;
+        }
+
+        self.pill.target = self.compute_pill_target();
 
         // Dock terbuka selama kursor berada di daerahnya, dengan jeda 250 ms
         // setelah kursor terakhir terlihat. Jeda itu yang membuat kursor bisa
@@ -378,7 +582,7 @@ impl eframe::App for Noktah {
         // Bentuk yang BENAR-BENAR digambar frame ini. Region jendela dan uji
         // klik memakai angka ini, bukan bentuk tujuan — kalau memakai tujuan,
         // panel terpotong di tengah animasi.
-        let current_base = layout::notch_rect(
+        let mut current_base = layout::notch_rect(
             self.open.pos,
             self.open_h.pos,
             self.pill.pos,
@@ -387,6 +591,16 @@ impl eframe::App for Noktah {
             open_w,
             open_h,
         );
+
+        // Fullscreen Auto-Hide: geser notch ke luar layar jika aplikasi layar penuh aktif
+        // kecuali kursor menyentuh <= 10 px tepi atas layar (peek intent) atau ada izin tertunda
+        let is_fs = self.settings.fullscreen_autohide && self.hover.fullscreen.load(Ordering::Relaxed);
+        let peek_intent = cy <= 10.0;
+        let fs_suppressed = is_fs && self.open.target == 0.0 && !peek_intent && self.pending_permissions.is_empty();
+        if fs_suppressed {
+            current_base = current_base.translate(egui::vec2(0.0, -70.0));
+        }
+
         let current_outer = layout::outer_shell_rect(current_base, self.dock_open.pos);
         self.hover
             .minimal_mix
@@ -394,6 +608,12 @@ impl eframe::App for Noktah {
         self.hover
             .pill_w
             .store(self.pill.pos.to_bits(), Ordering::Relaxed);
+        let mode_val = match self.settings.monitor_mode {
+            noktah_core::MonitorMode::Primary => 0,
+            noktah_core::MonitorMode::Cursor => 1,
+            noktah_core::MonitorMode::Index(idx) => 2 + idx,
+        };
+        self.hover.monitor_mode.store(mode_val, Ordering::Relaxed);
         self.hover.ears.store(self.settings.ears, Ordering::Relaxed);
         self.hover.open_w.store(open_w.to_bits(), Ordering::Relaxed);
         self.hover.open_h.store(open_h.to_bits(), Ordering::Relaxed);
@@ -452,16 +672,24 @@ impl eframe::App for Noktah {
         self.hover.animating.store(animating, Ordering::Relaxed);
 
         // Perbarui tema aktif (opsi aksen dinamis dari album art ala Mochy-Music)
-        let base_theme = Theme::new(self.settings.accent, self.settings.opacity);
-        self.theme =
-            if self.settings.dynamic_accent && self.media.active && self.album_accent.is_some() {
-                base_theme.with_accent(self.album_accent.unwrap())
-            } else {
-                base_theme
-            };
+        let base_theme = Theme::from_settings(&self.settings);
+        let use_album_accent = if self.open.pos < 0.35 {
+            self.show_media_in_mini()
+        } else {
+            self.media.active
+        };
+        self.theme = if self.settings.dynamic_accent && use_album_accent && self.album_accent.is_some() {
+            base_theme.with_accent(self.album_accent.unwrap())
+        } else {
+            base_theme
+        };
 
         // --- data -------------------------------------------------------
-        if now.duration_since(self.stats_at) > Duration::from_secs(1) {
+        let sys_needed = (self.open.pos > 0.2 && self.current_page == NotchPage::System)
+            || (self.open.pos <= 0.5
+                && self.minimal_mix.pos < 0.95
+                && (self.settings.mini_cpu || self.settings.mini_ram));
+        if sys_needed && now.duration_since(self.stats_at) > Duration::from_secs(1) {
             self.sys.tick();
             self.stats_at = now;
         }
@@ -483,30 +711,44 @@ impl eframe::App for Noktah {
 
         let now_ms = chrono::Local::now().timestamp_millis();
         self.poll_media(ctx);
+        if self.media.active && !self.media.playing {
+            self.media_paused_since.get_or_insert(now);
+        } else {
+            self.media_paused_since = None;
+        }
         self.poll_ai();
         self.poll_weather();
         self.poll_quota();
-        self.poll_ipc();
         self.poll_updater();
+        self.poll_calendar();
+        self.poll_audio_device();
+        self.poll_file_drop(ctx);
+        self.poll_bg_io(ctx);
 
         // Pembaruan fisika & ekspresi mascot Noki
-        let (mx, my) = self.hover.get();
-        let cursor_pos = Some(egui::pos2(mx, my));
-        let is_minimized = self.open.pos < 0.2;
-        let mascot_center = if is_minimized {
-            egui::pos2(current_base.left() + 32.0, current_base.center().y)
-        } else {
-            current_base.center()
-        };
-        let anim_t = self.anim.elapsed().as_secs_f32();
-        self.mascot.update(
-            dt,
-            anim_t,
-            cursor_pos,
-            mascot_center,
-            &self.agent.status,
-            true,
-        );
+        if self.mascot_visible()
+            || self.agent.active
+            || self.mascot.dizzy_timer > 0.0
+            || !self.mascot.squish.settled()
+        {
+            let (mx, my) = self.hover.get();
+            let cursor_pos = Some(egui::pos2(mx, my));
+            let is_minimized = self.open.pos < 0.2;
+            let mascot_center = if is_minimized {
+                egui::pos2(current_base.left() + 32.0, current_base.center().y)
+            } else {
+                current_base.center()
+            };
+            let anim_t = self.anim.elapsed().as_secs_f32();
+            self.mascot.update(
+                dt,
+                anim_t,
+                cursor_pos,
+                mascot_center,
+                &self.agent.status,
+                true,
+            );
+        }
 
         // Posisi lagu dihaluskan di antara dua pembacaan SMTC (500 ms),
         // supaya lirik tidak melompat tiap setengah detik.
@@ -524,15 +766,74 @@ impl eframe::App for Noktah {
             self.banner = None;
         }
 
-        // Mode Penuh: tangkap layar sekali saat panel mulai membuka, selagi
-        // jendela masih berupa pill kecil sehingga yang tertangkap hampir
-        // seluruhnya isi layar.
-        if self.settings.glass_effect.uses_blur() && self.open.target > 0.5 && self.open.pos < 0.1 {
-            if let Some((x, y, w, h)) = crate::infrastructure::platform::window_rect() {
-                if let Some(gambar) = crate::infrastructure::blur::capture(x, y, w, h) {
-                    self.glass_tex =
-                        Some(ctx.load_texture("glass-bg", gambar, egui::TextureOptions::LINEAR));
+        // Tarik hasil blur latar belakang dari worker thread jika sudah siap dan cocok generasi
+        while let Ok(out) = self.blur_worker.rx.try_recv() {
+            if out.generation != self.glass_gen {
+                continue;
+            }
+            self.glass_in_flight = false;
+            self.glass_has_capture = out.has_capture;
+            if let Some(img) = out.image {
+                self.glass_tex = Some(ctx.load_texture(
+                    "glass-bg",
+                    img,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+        }
+
+        // Mode Kaca: tangkap layar dan kaburkan di worker thread untuk latar panel notch
+        if !self.settings.glass_effect.uses_blur() {
+            if self.glass_has_capture || self.glass_tex.is_some() || self.glass_in_flight {
+                self.glass_gen = self.glass_gen.wrapping_add(1);
+                let _ = self
+                    .blur_worker
+                    .tx
+                    .send(crate::infrastructure::blur::BlurCmd::ClearCache);
+            }
+            self.glass_tex = None;
+            self.glass_has_capture = false;
+            self.glass_in_flight = false;
+            self.glass_dirty = false;
+        } else {
+            match self.blur_capture_action() {
+                BlurCaptureAction::CaptureFresh => {
+                    if let Some((x, y, w, h)) = crate::infrastructure::platform::window_rect() {
+                        if self
+                            .blur_worker
+                            .tx
+                            .send(crate::infrastructure::blur::BlurCmd::CaptureAndProcess {
+                                generation: self.glass_gen,
+                                x,
+                                y,
+                                w,
+                                h,
+                                passes: self.settings.glass_blur_radius,
+                                saturation: self.settings.glass_saturation,
+                            })
+                            .is_ok()
+                        {
+                            self.glass_in_flight = true;
+                        }
+                    }
+                    self.glass_dirty = false;
                 }
+                BlurCaptureAction::ReprocessCached => {
+                    if self
+                        .blur_worker
+                        .tx
+                        .send(crate::infrastructure::blur::BlurCmd::Reprocess {
+                            generation: self.glass_gen,
+                            passes: self.settings.glass_blur_radius,
+                            saturation: self.settings.glass_saturation,
+                        })
+                        .is_ok()
+                    {
+                        self.glass_in_flight = true;
+                    }
+                    self.glass_dirty = false;
+                }
+                BlurCaptureAction::None => {}
             }
         }
 
@@ -578,6 +879,13 @@ impl eframe::App for Noktah {
             let since = *self.idle_since.get_or_insert(now);
             if since.elapsed() >= Duration::from_millis(3000) && !self.trimmed {
                 crate::infrastructure::os::trim_working_set();
+                self.glass_gen = self.glass_gen.wrapping_add(1);
+                let _ = self
+                    .blur_worker
+                    .tx
+                    .send(crate::infrastructure::blur::BlurCmd::ClearCache);
+                self.glass_has_capture = false;
+                self.glass_in_flight = false;
                 self.trimmed = true;
             }
         } else {
@@ -592,5 +900,167 @@ impl eframe::App for Noktah {
         } else {
             ctx.request_repaint_after(self.next_wake(now_ms));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infrastructure::platform::Hover;
+    use noktah_core::settings::GlassEffect;
+
+    #[test]
+    fn closed_trimmed_idle_frame_never_triggers_blur_capture() {
+        let ctx = egui::Context::default();
+        let hover = Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        app.settings.glass_effect = GlassEffect::Full;
+        app.open.target = 0.0;
+        app.open.pos = 0.0;
+        app.glass_has_capture = false;
+        app.glass_in_flight = false;
+        app.trimmed = true;
+        app.glass_dirty = false;
+        assert_eq!(app.blur_capture_action(), BlurCaptureAction::None);
+
+        // Even if glass_dirty is set while closed and trimmed, stay None.
+        app.glass_dirty = true;
+        assert_eq!(app.blur_capture_action(), BlurCaptureAction::None);
+
+        // Opening from closed triggers CaptureFresh.
+        app.open.target = 1.0;
+        app.open.pos = 0.0;
+        assert_eq!(app.blur_capture_action(), BlurCaptureAction::CaptureFresh);
+
+        // Already open with cached capture and glass_dirty triggers ReprocessCached (no recapture).
+        app.open.pos = 1.0;
+        app.glass_has_capture = true;
+        app.glass_dirty = true;
+        assert_eq!(app.blur_capture_action(), BlurCaptureAction::ReprocessCached);
+
+        // While a blur job is in flight, never spawn duplicate work.
+        app.glass_in_flight = true;
+        assert_eq!(app.blur_capture_action(), BlurCaptureAction::None);
+        app.glass_in_flight = false;
+
+        // Open with clean cache triggers None.
+        app.glass_dirty = false;
+        assert_eq!(app.blur_capture_action(), BlurCaptureAction::None);
+
+        // Open with missing cache triggers CaptureFresh.
+        app.glass_has_capture = false;
+        assert_eq!(app.blur_capture_action(), BlurCaptureAction::CaptureFresh);
+    }
+
+    #[test]
+    fn stale_blur_output_after_clear_cache_is_ignored() {
+        use crate::infrastructure::blur::{BlurHandle, BlurOutput};
+        use std::sync::mpsc::channel;
+
+        let ctx = egui::Context::default();
+        let hover = Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        app.settings.glass_effect = GlassEffect::Full;
+        app.settings.calendar_enabled = false;
+        app.settings.audio_hud_enabled = false;
+
+        let (cmd_tx, _cmd_rx) = channel();
+        let (out_tx, out_rx) = channel();
+        app.blur_worker = BlurHandle {
+            tx: cmd_tx,
+            rx: out_rx,
+        };
+
+        // Simulasikan ClearCache saat trim / mode kaca dimatikan sehingga glass_gen naik ke 1.
+        app.glass_gen = 1;
+        app.glass_has_capture = false;
+        app.glass_in_flight = false;
+
+        // Output dari job generasi 0 tiba terlambat setelah ClearCache.
+        let img = egui::ColorImage::new([4, 4], egui::Color32::WHITE);
+        out_tx
+            .send(BlurOutput {
+                generation: 0,
+                image: Some(img),
+                has_capture: true,
+            })
+            .unwrap();
+
+        let _ = ctx.run(Default::default(), |ctx| {
+            app.update_frame(ctx);
+        });
+
+        assert!(
+            !app.glass_has_capture,
+            "BlurOutput generasi lama setelah ClearCache harus diabaikan"
+        );
+        assert!(
+            app.glass_tex.is_none(),
+            "tekstur kaca tidak boleh dipasang dari output generasi lama"
+        );
+    }
+
+    #[test]
+    fn permission_request_takes_precedence_over_same_frame_hover_exit() {
+        use crate::infrastructure::ipc::IpcEvent;
+        use noktah_core::model::PermissionDecision;
+        use std::sync::mpsc::{channel, sync_channel};
+
+        let ctx = egui::Context::default();
+        let hover = Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover.clone(), &ctx);
+        app.settings.glass_effect = GlassEffect::Off;
+        app.settings.calendar_enabled = false;
+        app.settings.audio_hud_enabled = false;
+
+        // Simulate notch currently hovered and expanded.
+        app.hovered = true;
+        app.open.target = 1.0;
+        app.open.pos = 1.0;
+        app.open_h.target = 1.0;
+        app.open_h.pos = 1.0;
+        app.current_page = NotchPage::Music;
+
+        // Cursor moves well outside the notch in this frame.
+        if let Ok(mut pos) = hover.pos.lock() {
+            *pos = (0.0, 600.0);
+        }
+
+        // PermissionRequest arrives via IPC in the exact same frame as hover exit.
+        let (ipc_tx, ipc_rx) = channel();
+        app.ipc.rx = ipc_rx;
+        let (resp_tx, _resp_rx) = sync_channel::<PermissionDecision>(1);
+        ipc_tx
+            .send(IpcEvent::PermissionRequest {
+                request_id: "perm-same-frame".into(),
+                tool_name: "Bash".into(),
+                tool_input: serde_json::json!({"command": "echo hi"}),
+                suggestions: vec![],
+                session_title: Some("test-session".into()),
+                responder: resp_tx,
+            })
+            .unwrap();
+
+        let _ = ctx.run(Default::default(), |ctx| {
+            app.update_frame(ctx);
+        });
+
+        assert!(!app.hovered, "cursor exited notch so hovered should become false");
+        assert!(!app.pending_permissions.is_empty());
+        assert_eq!(app.open.target, 1.0, "pending permission must keep open.target == 1.0");
+        assert_eq!(app.open_h.target, 1.0, "pending permission must keep open_h.target == 1.0");
+        assert_eq!(app.current_page, NotchPage::Agent);
+        assert!(hover.expanded.load(Ordering::Relaxed));
+
+        // Once canceled while cursor remains outside, panel closes cleanly.
+        ipc_tx
+            .send(IpcEvent::PermissionCanceled("perm-same-frame".into()))
+            .unwrap();
+        let _ = ctx.run(Default::default(), |ctx| {
+            app.update_frame(ctx);
+        });
+        assert!(app.pending_permissions.is_empty());
+        assert_eq!(app.open.target, 0.0);
+        assert_eq!(app.open_h.target, 0.0);
     }
 }

@@ -7,10 +7,13 @@ use eframe::egui::{self, Color32, FontId, Painter, Rect};
 use noktah_core::model::MediaState;
 use noktah_core::Settings;
 
+#[allow(dead_code)]
 pub struct MiniCtx<'a> {
     pub theme: &'a Theme,
     pub settings: &'a Settings,
     pub media: &'a MediaState,
+    /// Apakah baris minimized menampilkan mode pemutar musik (bukan mode idle).
+    pub show_media: bool,
     pub lyric: Option<&'a str>,
     pub prev_lyric: Option<&'a str>,
     pub lyric_trans: f32,
@@ -40,6 +43,20 @@ pub struct MiniCtx<'a> {
     pub agent: &'a noktah_core::model::AgentState,
     pub mascot: &'a crate::presentation::mascot::MascotState,
     pub banner: Option<&'a str>,
+    pub pending_approval_count: usize,
+    pub focus_dnd_rem: Option<u32>,
+    pub custom_tile: Option<&'a noktah_core::CustomTile>,
+}
+
+/// Pemetaan TileTone ke Color32 yang sesuai tema atau semantik status.
+pub fn tone_color(tone: noktah_core::TileTone, theme: &Theme) -> Color32 {
+    match tone {
+        noktah_core::TileTone::Neutral => theme.ink,
+        noktah_core::TileTone::Accent => theme.accent,
+        noktah_core::TileTone::Success => Color32::from_rgb(34, 197, 94),
+        noktah_core::TileTone::Warning => Color32::from_rgb(245, 158, 11),
+        noktah_core::TileTone::Error => Color32::from_rgb(239, 68, 68),
+    }
 }
 
 const PAD: f32 = 20.0;
@@ -51,6 +68,21 @@ const LYR_HALF_H: f32 = 9.0;
 const LYR_ELLIPSIS_PAD: f32 = 3.0;
 /// Batas item pada grup trio tengah saat tidak ada lirik.
 const NO_LYR_MAX_ITEMS: usize = 3;
+
+pub(crate) fn mini_font_scale(settings: &Settings) -> f32 {
+    settings.clamped_mini_font_scale()
+}
+
+/// Menghitung setengah tinggi clip slot lirik pill yang aman di dalam tinggi `pill_h`.
+pub(crate) fn mini_lyr_half_h(scale: f32, pill_h: f32) -> f32 {
+    let s = if scale.is_finite() {
+        scale.clamp(Settings::MINI_FONT_SCALE_MIN, Settings::MINI_FONT_SCALE_MAX)
+    } else {
+        Settings::DEFAULT_MINI_FONT_SCALE
+    };
+    let max_half = (pill_h * 0.5 - 3.0).max(LYR_HALF_H);
+    (LYR_HALF_H * s + (s - 1.0).max(0.0) * 6.0).clamp(LYR_HALF_H, max_half)
+}
 
 pub fn ping_pong_offset(text_w: f32, max_w: f32, t: f32) -> f32 {
     if text_w <= max_w {
@@ -115,15 +147,15 @@ fn clipped_text(
     center_y: f32,
     max_w: f32,
     t: f32,
+    y_bounds: (f32, f32),
 ) {
     if max_w <= 4.0 || text.is_empty() {
         return;
     }
     let galley = painter.layout_no_wrap(text.to_owned(), font.clone(), color);
-    let clip = Rect::from_min_size(
-        egui::pos2(x, center_y - galley.size().y / 2.0 - 2.0),
-        egui::vec2(max_w, galley.size().y + 4.0),
-    );
+    let top = (center_y - galley.size().y / 2.0 - 2.0).max(y_bounds.0);
+    let bottom = (center_y + galley.size().y / 2.0 + 2.0).min(y_bounds.1);
+    let clip = Rect::from_min_max(egui::pos2(x, top), egui::pos2(x + max_w, bottom.max(top)));
     clipped_text_in_rect(painter, text, font, color, x, center_y, max_w, t, clip);
 }
 
@@ -214,12 +246,30 @@ fn draw_minimal_pill(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
     let theme = ctx.theme;
     let cy = rect.center().y;
 
-    let center_label = if let Some(banner) = ctx.banner {
-        banner.to_string()
+    let (center_label, custom_tone) = if let Some(banner) = ctx.banner {
+        (banner.to_string(), None)
     } else if ctx.agent.active {
-        format_agent_status_label(&ctx.agent.status, &ctx.clock)
+        let label = if matches!(
+            ctx.agent.status,
+            noktah_core::model::AgentStatus::AwaitingApproval(_)
+        ) && ctx.pending_approval_count > 1
+        {
+            format!("Izin (1/{}) [Alt+Y/N]", ctx.pending_approval_count)
+        } else {
+            format_agent_status_label(&ctx.agent.status, &ctx.clock)
+        };
+        (label, None)
+    } else if let Some(rem) = ctx.focus_dnd_rem {
+        (format!("DND {:02}:{:02} • {}", rem / 60, rem % 60, ctx.clock), None)
+    } else if let Some(tile) = ctx.custom_tile {
+        let label = if tile.value.is_empty() {
+            tile.title.clone()
+        } else {
+            format!("{}: {}", tile.title, tile.value)
+        };
+        (label, Some(tile.tone))
     } else {
-        ctx.clock.clone()
+        (ctx.clock.clone(), None)
     };
 
     // 1. Lencana kecil di kiri (`.art.sm` 24×24, radius 8) - Maskot 2 mata interaktif Noki
@@ -259,18 +309,21 @@ fn draw_minimal_pill(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
 
     // 3. Jam / Status Claude mengisi ruang antara lencana dan equalizer.
     // Dibatasi ketat dengan padding aman agar tidak menabrak badge (kiri) maupun equalizer (kanan).
+    let scale = mini_font_scale(ctx.settings);
     let label_left = badge.right() + 8.0;
     let label_right = eq_left - 8.0;
     let label_rect = Rect::from_min_max(
-        egui::pos2(label_left, rect.top()),
-        egui::pos2(label_right, rect.bottom()),
+        egui::pos2(label_left, rect.top() + 2.0),
+        egui::pos2(label_right, (rect.bottom() - 2.0).max(rect.top() + 2.0)),
     );
     let max_w = (label_right - label_left).max(0.0);
-    let font = FontId::proportional(12.0);
+    let font = FontId::proportional(12.0 * scale);
 
     if max_w > 10.0 {
         let text_color = if ctx.banner.is_some() {
             theme.accent
+        } else if let Some(tone) = custom_tone {
+            tone_color(tone, theme)
         } else {
             theme.ink
         };
@@ -288,6 +341,23 @@ fn draw_minimal_pill(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
     // Aura status agent di dasar pill saat minimal
     if ctx.agent.active {
         agent_aura(painter, rect, ctx);
+    } else if ctx.banner.is_none() && ctx.focus_dnd_rem.is_none() {
+        if let Some(tile) = ctx.custom_tile {
+            if let Some(p) = tile.progress {
+                if let Some((jalur, _)) = progress_geometry(rect) {
+                    let color = tone_color(tile.tone, theme);
+                    let w = (jalur.width() * p.clamp(0.0, 1.0)).max(0.0);
+                    if w > 0.0 {
+                        let prog_rect = Rect::from_min_size(jalur.min, egui::vec2(w, jalur.height()));
+                        painter.rect_filled(
+                            prog_rect,
+                            egui::Rounding::same(1.5),
+                            with_alpha(color, 220.0 * ctx.alpha),
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -295,8 +365,9 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
     let theme = ctx.theme;
     let cy = rect.center().y;
 
-    // Jika ada banner HUD aktif atau tanpa lagu: tampilkan pill minimal / HUD banner
-    if ctx.banner.is_some() || !ctx.media.active {
+    // Jika ada banner HUD aktif atau mode musik sedang disembunyikan (idle / pause):
+    // tampilkan pill minimal / HUD banner.
+    if ctx.banner.is_some() || !ctx.show_media {
         draw_minimal_pill(painter, rect, ctx);
         return;
     }
@@ -411,8 +482,6 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
                     true,
                     ctx.t,
                 );
-                slot_x += item_w[used] + 6.0;
-                used += 1;
             }
         }
 
@@ -423,6 +492,11 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
     }
 
     // Dengan lirik: kolom kiri [sampul][judul] rata kiri mulai dari tepi pill.
+    let scale = mini_font_scale(ctx.settings);
+    let y_bounds = (
+        rect.top() + 2.0,
+        (rect.bottom() - 2.0).max(rect.top() + 2.0),
+    );
     let mut x = rect.left() + PAD;
 
     // 1. Sampul bulat.
@@ -462,36 +536,51 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
     // 2. Judul dan artis.
     if ctx.settings.mini_title {
         let judul_w = 110.0;
+        let title_font = FontId::proportional(12.5 * scale);
         clipped_text(
             painter,
             &ctx.media.title,
-            FontId::proportional(12.5),
+            title_font.clone(),
             theme.ink,
             x,
             cy,
             judul_w,
             ctx.t,
+            y_bounds,
         );
 
         let pemisah = " — ";
-        let g = painter.layout_no_wrap(pemisah.into(), FontId::proportional(11.0), theme.faint);
+        let g = painter.layout_no_wrap(pemisah.into(), FontId::proportional(11.0 * scale), theme.faint);
         let px = x + judul_w.min(
             painter
-                .layout_no_wrap(ctx.media.title.clone(), FontId::proportional(12.5), theme.ink)
+                .layout_no_wrap(ctx.media.title.clone(), title_font, theme.ink)
                 .size()
                 .x,
         );
-        painter.galley(egui::pos2(px, cy - g.size().y / 2.0), g, theme.faint);
+        let sep_w = g.size().x;
+        let col_end = (x + 175.0).min(rect.right() - PAD);
+        let sep_clip = Rect::from_min_max(
+            egui::pos2(px, y_bounds.0),
+            egui::pos2(col_end.max(px), y_bounds.1),
+        );
+        painter.with_clip_rect(sep_clip).galley(
+            egui::pos2(px, cy - g.size().y / 2.0),
+            g,
+            theme.faint,
+        );
 
+        let artist_x = (px + sep_w + 2.0).max(px + 14.0);
+        let artist_w = (col_end - artist_x).max(16.0).min(48.0);
         clipped_text(
             painter,
             &ctx.media.artist,
-            FontId::proportional(11.5),
+            FontId::proportional(11.5 * scale),
             theme.accent,
-            px + 14.0,
+            artist_x,
             cy,
-            48.0,
+            artist_w,
             ctx.t,
+            y_bounds,
         );
         x += 175.0;
     }
@@ -522,9 +611,11 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
 
     let slot_w = (slot_right - slot_left).max(20.0);
     let slot_x = slot_left;
+    let lyr_font_size = LYR_FONT_SIZE * scale;
+    let lyr_half_h = mini_lyr_half_h(scale, rect.height());
     let slot_clip = Rect::from_min_max(
-        egui::pos2(slot_left, cy - LYR_HALF_H),
-        egui::pos2(slot_right, cy + LYR_HALF_H),
+        egui::pos2(slot_left, (cy - lyr_half_h).max(rect.top() + 2.0)),
+        egui::pos2(slot_right, (cy + lyr_half_h).min(rect.bottom() - 2.0)),
     )
     .intersect(painter.clip_rect());
 
@@ -582,7 +673,7 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
                     slot_x,
                     slot_w,
                     cy - ease * 7.0,
-                    FontId::proportional(LYR_FONT_SIZE),
+                    FontId::proportional(lyr_font_size),
                 );
             }
         }
@@ -604,7 +695,7 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
                     slot_x,
                     slot_w,
                     cy + (1.0 - ease) * 7.0,
-                    FontId::proportional(LYR_FONT_SIZE),
+                    FontId::proportional(lyr_font_size),
                 );
             }
         }
@@ -618,7 +709,7 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
                 slot_x,
                 slot_w,
                 cy,
-                FontId::proportional(LYR_FONT_SIZE),
+                FontId::proportional(lyr_font_size),
             );
         }
     }
@@ -699,18 +790,18 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
     // 7. Jam.
     if ctx.settings.mini_clock {
         let cx = geser(64.0);
-        chip(painter, &ctx.clock, cx, cy, theme);
+        chip(painter, &ctx.clock, cx, cy, theme, scale, rect.height());
     }
 
     // 8. Monitor sistem. Hanya ada di baris minimized — panel terbuka tidak
     // menampilkannya, dan tiap metrik bisa dimatikan dari Setelan.
     if ctx.settings.mini_cpu {
         let cx = geser(54.0);
-        metrik(painter, Icon::Cpu, ctx.cpu, cx, cy, theme);
+        metrik(painter, Icon::Cpu, ctx.cpu, cx, cy, theme, scale, rect.height());
     }
     if ctx.settings.mini_ram {
         let cx = geser(54.0);
-        metrik(painter, Icon::Ram, ctx.ram, cx, cy, theme);
+        metrik(painter, Icon::Ram, ctx.ram, cx, cy, theme, scale, rect.height());
     }
 
     if ctx.settings.mini_progress {
@@ -719,33 +810,58 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
 }
 
 /// Ikon kecil + persen, dipakai monitor CPU/RAM di baris minimized.
-fn metrik(painter: &Painter, icon: Icon, persen: f32, x: f32, cy: f32, theme: &Theme) {
+fn metrik(
+    painter: &Painter,
+    icon: Icon,
+    persen: f32,
+    x: f32,
+    cy: f32,
+    theme: &Theme,
+    scale: f32,
+    pill_h: f32,
+) {
     let glyph = egui::Rect::from_center_size(egui::pos2(x + 6.0, cy), egui::vec2(11.0, 11.0));
     icons::draw(painter, icon, glyph, theme.dim, 1.4);
 
-    painter.text(
+    let clip = Rect::from_min_max(
+        egui::pos2(x + 15.0, cy - pill_h * 0.5 + 2.0),
+        egui::pos2(x + 54.0, cy + pill_h * 0.5 - 2.0),
+    )
+    .intersect(painter.clip_rect());
+    painter.with_clip_rect(clip).text(
         egui::pos2(x + 15.0, cy),
         egui::Align2::LEFT_CENTER,
         format!("{:.0}%", persen.clamp(0.0, 100.0)),
-        FontId::proportional(10.5),
+        FontId::proportional(10.5 * scale),
         theme.dim,
     );
 }
 
-fn chip(painter: &Painter, teks: &str, x: f32, cy: f32, theme: &Theme) {
+fn chip(
+    painter: &Painter,
+    teks: &str,
+    x: f32,
+    cy: f32,
+    theme: &Theme,
+    scale: f32,
+    pill_h: f32,
+) {
     let galley = painter.layout_no_wrap(
         teks.to_owned(),
-        FontId::monospace(11.0),
+        FontId::monospace(11.0 * scale),
         theme.ink,
     );
-    let w = galley.size().x + 16.0;
-    let rect = Rect::from_center_size(egui::pos2(x + w / 2.0, cy), egui::vec2(w, 19.0));
+    let w = (galley.size().x + 16.0).clamp(24.0, 64.0);
+    let h = (galley.size().y + 5.0).clamp(19.0, (pill_h - 6.0).max(19.0));
+    let rect = Rect::from_center_size(egui::pos2(x + w / 2.0, cy), egui::vec2(w, h));
     painter.rect_filled(rect, egui::Rounding::same(999.0), theme.surface);
-    painter.galley(
-        egui::pos2(rect.center().x - galley.size().x / 2.0, cy - galley.size().y / 2.0),
-        galley,
-        theme.ink,
-    );
+    painter
+        .with_clip_rect(rect.shrink(1.0).intersect(painter.clip_rect()))
+        .galley(
+            egui::pos2(rect.center().x - galley.size().x / 2.0, cy - galley.size().y / 2.0),
+            galley,
+            theme.ink,
+        );
 }
 
 /// Bagian progres yang digambar **di belakang** konten baris: track kosong
@@ -1035,6 +1151,7 @@ mod tests {
             tool_name: "Bash".to_string(),
             tool_input: serde_json::Value::Null,
             suggestions: Vec::new(),
+            session_title: None,
         });
         assert_eq!(format_agent_status_label(&status_appr, clock), "Izin [Alt+Y / Alt+N]");
 
@@ -1250,6 +1367,21 @@ mod tests {
             );
             assert!(!out.contains('?'));
         });
+    }
+
+    #[test]
+    fn mini_lyr_half_h_aman_di_dalam_pill_h_pada_semua_skala() {
+        let pill_h = crate::presentation::layout::PILL_H;
+        assert_eq!(mini_lyr_half_h(1.0, pill_h), LYR_HALF_H);
+        assert_eq!(mini_lyr_half_h(f32::NAN, pill_h), LYR_HALF_H);
+        for scale in [0.80_f32, 1.0, 1.25] {
+            let half = mini_lyr_half_h(scale, pill_h);
+            assert!(half >= LYR_HALF_H);
+            assert!(
+                half * 2.0 <= pill_h - 6.0,
+                "half={half} melebihi pill_h={pill_h} pada scale={scale}"
+            );
+        }
     }
 }
 

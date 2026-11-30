@@ -16,18 +16,24 @@ use crate::infrastructure::store;
 use crate::infrastructure::sys::SysSampler;
 use crate::infrastructure::weather::{self, WeatherHandle};
 use crate::presentation::icons;
-use crate::presentation::layout;
 use crate::presentation::spring::*;
 use crate::presentation::theme::Theme;
 use eframe::egui;
 use noktah_core::{
     i18n, lrc,
-    model::{ChatMessage, MediaState, PomodoroState, Todo},
-    settings::{Lang, Settings},
+    model::{ChatMessage, MediaState, PomodoroState, Scratchpad, Todo},
+    settings::{DefaultPage, Lang, Settings},
 };
+use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
+
+/// Permintaan izin tool dari satu sesi agent yang mengantre secara FIFO.
+pub struct QueuedPermission {
+    pub request: noktah_core::model::PermissionRequest,
+    pub responder: std::sync::mpsc::SyncSender<noktah_core::model::PermissionDecision>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SettingsTab {
@@ -65,8 +71,14 @@ pub struct Noktah {
 
     pub todos: Vec<Todo>,
     pub todo_input: String,
+    pub scratchpad: Scratchpad,
+    pub(crate) notes_save_at: Option<Instant>,
+    pub(crate) notes_mode: bool,
 
     pub media: MediaState,
+    /// Waktu sejak sesi media aktif mulai berstatus pause (`!playing`), untuk
+    /// meredam jeda singkat `< 350 ms` saat lompat lagu (`Next`/`Prev`).
+    pub(crate) media_paused_since: Option<Instant>,
     pub lyrics: Vec<lrc::LrcLine>,
     pub lyrics_synced: bool,
     pub lyrics_status: LyricsStatus,
@@ -76,6 +88,7 @@ pub struct Noktah {
     pub art: Option<egui::TextureHandle>,
     pub(crate) art_for: String,
     pub(crate) lyrics_for: String,
+    pub(crate) lyrics_req_gen: u64,
     pub chat: Vec<ChatMessage>,
     pub chat_input: String,
     pub ai: AiHandle,
@@ -105,6 +118,12 @@ pub struct Noktah {
     /// keluhan #1 pengguna aplikasi notch adalah expand tidak sengaja.
     pub(crate) hover_since: Option<Instant>,
     pub(crate) glass_tex: Option<egui::TextureHandle>,
+    pub(crate) blur_worker: crate::infrastructure::blur::BlurHandle,
+    pub(crate) glass_has_capture: bool,
+    pub(crate) glass_in_flight: bool,
+    pub(crate) glass_gen: u64,
+    pub(crate) glass_dirty: bool,
+    pub(crate) custom_accent_input: String,
     /// Kapan pengguna terakhir menggeser atau memilih lirik.
     pub lyric_manual_at: Instant,
     pub album_accent: Option<egui::Color32>,
@@ -131,6 +150,18 @@ pub struct Noktah {
 
     pub banner: Option<(String, Instant)>,
     pub(crate) save_at: Option<Instant>,
+    pub(crate) settings_epoch: u64,
+    pub(crate) ask_epoch: u64,
+    pub(crate) persist_gen: u64,
+    pub(crate) shutdown_snapshot_gen: u64,
+    pub(crate) shutdown_attempt_id: u64,
+    pub(crate) active_shutdown_attempt: Option<u64>,
+    pub(crate) shutdown_pending: bool,
+    pub(crate) shutdown_staged_restart: bool,
+    pub(crate) shutdown_started_at: Option<Instant>,
+    pub(crate) shutdown_gate: Option<Arc<crate::infrastructure::bg_io::ShutdownGate>>,
+    pub(crate) quit_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub(crate) allow_force_quit_until: Option<Instant>,
     pub lang: Lang,
     /// Buka jendela/screen setelan baru sekunder.
     pub show_settings: bool,
@@ -145,7 +176,7 @@ pub struct Noktah {
     /// Kapan kursor terakhir terlihat di daerah dock. Dipakai menahan dock
     /// tetap terbuka selama kursor bergerak dari strip menuju ikon.
     pub(crate) dock_linger: Instant,
-    /// Halaman aktif di notch (0: Music & Lyrics Split, 1: Tasks, 2: Pomodoro, 3: System).
+    /// Halaman aktif di notch (mengikuti varian `NotchPage`: Home, Music, Pomodoro, Tasks, System, Ask, Agent).
     pub current_page: NotchPage,
     pub pomodoro: PomodoroState,
     pub is_charging: bool,
@@ -155,13 +186,28 @@ pub struct Noktah {
     pub(crate) idle_since: Option<Instant>,
     pub(crate) trimmed: bool,
     pub(crate) suppress_hover: bool,
+    pub(crate) confirm_reset_at: Option<Instant>,
+    pub(crate) show_diag_logs: bool,
+    pub(crate) diag_logs_cache: String,
     pub agent: noktah_core::model::AgentState,
     pub mascot: crate::presentation::mascot::MascotState,
-    pub pending_permission: Option<(
-        String,
-        std::sync::mpsc::SyncSender<noktah_core::model::PermissionDecision>,
-    )>,
+    pub pending_permissions: VecDeque<QueuedPermission>,
     pub ipc: crate::infrastructure::ipc::IpcHandle,
+    pub calendar_events: Vec<noktah_core::CalendarEvent>,
+    pub calendar_error: Option<String>,
+    pub(crate) calendar_path: String,
+    pub last_calendar_check: Instant,
+    pub(crate) calendar_worker: crate::infrastructure::calendar_worker::CalendarHandle,
+    pub(crate) calendar_debounce_at: Option<Instant>,
+    pub file_shelf: Vec<crate::presentation::widgets::ShelfFile>,
+    pub last_audio_dev_name: Option<String>,
+    pub custom_tiles: noktah_core::TileStore,
+    pub(crate) system_tiles_mode: bool,
+    pub(crate) bg_io: crate::infrastructure::bg_io::BgIoHandle,
+    pub(crate) hook_path_cached: Option<bool>,
+    pub(crate) hook_path_checking: bool,
+    pub(crate) hook_path_busy: bool,
+    pub(crate) cjk_fonts_rx: Option<std::sync::mpsc::Receiver<Vec<(String, Vec<u8>)>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -175,7 +221,6 @@ pub enum NotchPage {
     Agent = 6,
 }
 
-#[allow(dead_code)]
 impl NotchPage {
     /// Halaman yang bisa dicapai lewat tombol chevron, **dalam urutan yang
     /// sama persis dengan ikon di bilah bawah**.
@@ -185,6 +230,7 @@ impl NotchPage {
     /// Music, Tasks, Pomodoro, System. Menekan chevron kanan dari Music
     /// melompati Focus dan mendarat di Tasks — terlihat seperti tombol yang
     /// mengacak urutan. Satu daftar, satu sumber kebenaran.
+    #[cfg(test)]
     pub const SWITCHER: [NotchPage; 7] = [
         NotchPage::Home,
         NotchPage::Music,
@@ -196,39 +242,8 @@ impl NotchPage {
     ];
 
     /// Jumlah halaman yang ikut siklus chevron.
+    #[cfg(test)]
     pub const COUNT: usize = Self::SWITCHER.len();
-
-    /// Posisi halaman di dalam `SWITCHER`.
-    fn switcher_index(&self) -> Option<usize> {
-        Self::SWITCHER.iter().position(|p| p == self)
-    }
-
-    /// Halaman sebelumnya dalam siklus (rotasi memutar).
-    pub fn prev(&self) -> Self {
-        match self.switcher_index() {
-            Some(0) => Self::SWITCHER[Self::SWITCHER.len() - 1],
-            Some(i) => Self::SWITCHER[i - 1],
-            None => NotchPage::Home,
-        }
-    }
-
-    /// Halaman berikutnya dalam siklus (rotasi memutar).
-    pub fn next(&self) -> Self {
-        match self.switcher_index() {
-            Some(i) if i + 1 < Self::SWITCHER.len() => Self::SWITCHER[i + 1],
-            Some(_) => Self::SWITCHER[0],
-            None => NotchPage::Home,
-        }
-    }
-
-    pub fn from_index(idx: usize) -> Self {
-        Self::SWITCHER.get(idx).copied().unwrap_or(NotchPage::Music)
-    }
-
-    /// Indeks halaman di dalam `SWITCHER`, untuk menyorot ikon yang aktif.
-    pub fn index_of(&self) -> Option<usize> {
-        self.switcher_index()
-    }
 
     pub fn icon(&self) -> icons::Icon {
         match self {
@@ -315,29 +330,125 @@ impl Noktah {
     pub fn is_lyrics_synced(&self) -> bool {
         !self.lyrics.is_empty() && (self.lyrics_synced || self.lyrics.iter().any(|l| l.time >= 0.0))
     }
+
+    /// Menentukan halaman tujuan berdasarkan `settings.default_page` dengan
+    /// menghormati daftar halaman aktif (`active_nav_pages`). Mengembalikan `None`
+    /// jika pengguna memilih mempertahankan halaman terakhir dibuka.
+    pub fn resolve_default_page(&self) -> Option<NotchPage> {
+        let desired = match self.settings.default_page {
+            DefaultPage::LastOpened => return None,
+            DefaultPage::Home => NotchPage::Home,
+            DefaultPage::Music => NotchPage::Music,
+            DefaultPage::Pomodoro => NotchPage::Pomodoro,
+            DefaultPage::Tasks => NotchPage::Tasks,
+            DefaultPage::System => NotchPage::System,
+            DefaultPage::Ask => NotchPage::Ask,
+            DefaultPage::Agent => NotchPage::Agent,
+        };
+        let active = self.active_nav_pages();
+        if active.contains(&desired) {
+            Some(desired)
+        } else {
+            Some(active[0])
+        }
+    }
+
+    /// Apakah mode Fokus DND sedang menahan banner non-esensial.
+    pub fn is_focus_dnd_active(&self) -> bool {
+        self.settings.focus_dnd
+            && self.pomodoro.running
+            && self.pomodoro.mode == noktah_core::model::PomodoroMode::Focus
+    }
+
+    /// Menyelesaikan permintaan izin terdepan pada antrean FIFO dan mempromosikan
+    /// antrean berikutnya (jika ada) tanpa menutup panel.
+    pub fn resolve_front_permission(
+        &mut self,
+        decision: noktah_core::model::PermissionDecision,
+        approved_prompt: Option<&str>,
+        now_ms: i64,
+    ) {
+        let Some(front) = self.pending_permissions.pop_front() else {
+            return;
+        };
+        let _ = front.responder.send(decision);
+
+        if let Some(next) = self.pending_permissions.front() {
+            self.agent.status =
+                noktah_core::model::AgentStatus::AwaitingApproval(next.request.clone());
+        } else {
+            self.agent.status = match approved_prompt {
+                Some(prompt) => noktah_core::model::AgentStatus::PromptSubmitted {
+                    prompt: prompt.to_string(),
+                    timestamp: now_ms,
+                },
+                None => noktah_core::model::AgentStatus::Idle,
+            };
+            self.close_panel();
+        }
+    }
+    /// Menerapkan setelan hasil impor dan menyinkronkan buffer editor UI.
+    pub(crate) fn apply_imported_settings(&mut self, mut baru: Settings) {
+        baru.sanitize();
+        let old_enabled = self.settings.calendar_enabled;
+        let old_path = if self.calendar_path.trim().is_empty() && !self.calendar_events.is_empty() {
+            self.settings.calendar_ics_path.trim().to_string()
+        } else {
+            self.calendar_path.trim().to_string()
+        };
+        let new_enabled = baru.calendar_enabled;
+        let new_path = baru.calendar_ics_path.trim().to_string();
+
+        self.settings = baru;
+        self.ask_epoch = self.ask_epoch.wrapping_add(1);
+        self.custom_accent_input = self.settings.custom_accent_hex.clone().unwrap_or_default();
+
+        if !new_enabled {
+            self.calendar_events.clear();
+            self.calendar_error = None;
+            self.calendar_path = self.settings.calendar_ics_path.clone();
+            self.calendar_debounce_at = None;
+        } else if old_enabled && new_path == old_path {
+            self.calendar_path = self.settings.calendar_ics_path.clone();
+        } else {
+            self.calendar_events.clear();
+            self.calendar_error = None;
+            self.calendar_path = self.settings.calendar_ics_path.clone();
+            self.calendar_debounce_at = None;
+            self.last_calendar_check = Instant::now()
+                .checked_sub(std::time::Duration::from_secs(60))
+                .unwrap_or_else(Instant::now);
+        }
+
+        self.touch_settings();
+    }
+
     pub fn new(renderer: String, hover: Arc<Hover>, ctx: &egui::Context) -> Self {
         let mut settings: Settings = store::load("settings.json");
         let force_anim = settings.force_animation;
         let settings_minimal = settings.minimal_notch;
         settings.sanitize();
-        let theme = Theme::new(settings.accent, settings.opacity);
+        let theme = Theme::from_settings(&settings);
         let lang = settings.language;
         let start_open = settings.start_expanded;
         let todos: Vec<Todo> = store::load("tasks.json");
+        let scratchpad: Scratchpad = store::load("notes.json");
         let chat: Vec<ChatMessage> = store::load("chat.json");
         let pomodoro: PomodoroState = store::load("pomodoro.json");
         let (is_charging, battery_pct) = crate::infrastructure::os::power_status();
         let pill_w = settings.mini_width(false, false);
         let lyrics_enabled = settings.lyrics_enabled;
+        let custom_accent_input = settings.custom_accent_hex.clone().unwrap_or_default();
+        let calendar_path = settings.calendar_ics_path.clone();
 
-        // Pastikan entri autostart di registry selalu mutakhir jika diaktifkan.
-        if settings.start_with_windows {
-            let _ = crate::infrastructure::os::set_autostart(true);
-        }
+        // Autostart sengaja TIDAK disinkronkan di sini: konstruktor ini juga
+        // dipanggil harness test, dan dulu itu menulis path harness ke registry
+        // `Run`. Sinkronisasi ada di `main.rs` (entri produksi) lewat
+        // `os::sync_autostart`.
 
         hover.expanded.store(start_open, Ordering::Relaxed);
 
-        Self {
+        let mut app = Self {
             open: Spring::from_spec(if start_open { 1.0 } else { 0.0 }, MORPH_OPEN_W),
             open_h: Spring::from_spec(if start_open { 1.0 } else { 0.0 }, MORPH_OPEN_H),
             hovered: start_open,
@@ -364,7 +475,11 @@ impl Noktah {
             stats_at: Instant::now(),
             todos,
             todo_input: String::new(),
+            scratchpad,
+            notes_save_at: None,
+            notes_mode: false,
             media: MediaState::default(),
+            media_paused_since: None,
             lyrics: Vec::new(),
             lyrics_synced: false,
             lyrics_status: LyricsStatus::Idle,
@@ -374,6 +489,7 @@ impl Noktah {
             art: None,
             art_for: String::new(),
             lyrics_for: String::new(),
+            lyrics_req_gen: 0,
             chat,
             chat_input: String::new(),
             ai: ai::spawn(ctx.clone()),
@@ -396,6 +512,12 @@ impl Noktah {
             peek_until: None,
             hover_since: None,
             glass_tex: None,
+            blur_worker: crate::infrastructure::blur::spawn(ctx.clone()),
+            glass_has_capture: false,
+            glass_in_flight: false,
+            glass_gen: 0,
+            glass_dirty: false,
+            custom_accent_input,
             lyric_manual_at: Instant::now() - std::time::Duration::from_secs(10),
             album_accent: None,
             scrubber_expand: Spring::with(0.0, 280.0, 22.0),
@@ -416,18 +538,280 @@ impl Noktah {
             levels: [0.0; 4],
             banner: None,
             save_at: None,
+            settings_epoch: 0,
+            ask_epoch: 0,
+            persist_gen: 0,
+            shutdown_snapshot_gen: 0,
+            shutdown_attempt_id: 0,
+            active_shutdown_attempt: None,
+            shutdown_pending: false,
+            shutdown_staged_restart: false,
+            shutdown_started_at: None,
+            shutdown_gate: None,
+            quit_flag: None,
+            allow_force_quit_until: None,
             lang,
             idle_since: None,
             trimmed: false,
             suppress_hover: false,
+            confirm_reset_at: None,
+            show_diag_logs: false,
+            diag_logs_cache: String::new(),
             agent: noktah_core::model::AgentState::default(),
             mascot: crate::presentation::mascot::MascotState::new(),
-            pending_permission: None,
+            pending_permissions: VecDeque::new(),
             ipc: crate::infrastructure::ipc::spawn(ctx.clone()),
+            calendar_events: Vec::new(),
+            calendar_error: None,
+            calendar_path,
+            last_calendar_check: Instant::now() - std::time::Duration::from_secs(60),
+            calendar_worker: crate::infrastructure::calendar_worker::spawn(ctx.clone()),
+            calendar_debounce_at: None,
+            file_shelf: Vec::new(),
+            last_audio_dev_name: None,
+            custom_tiles: noktah_core::TileStore::default(),
+            system_tiles_mode: false,
+            bg_io: crate::infrastructure::bg_io::spawn(ctx.clone()),
+            hook_path_cached: None,
+            hook_path_checking: false,
+            hook_path_busy: false,
+            cjk_fonts_rx: Some(crate::presentation::fonts::spawn_cjk_loader(ctx.clone())),
+        };
+        if let Some(p) = app.resolve_default_page() {
+            app.current_page = p;
         }
+        app
+    }
+
+    #[cfg(test)]
+    pub fn new_for_test(renderer: String, hover: Arc<Hover>, ctx: &egui::Context) -> Self {
+        let _ = ctx;
+        let settings = Settings::default();
+        let theme = Theme::from_settings(&settings);
+        let lang = settings.language;
+        let pill_w = settings.mini_width(false, false);
+
+        hover.expanded.store(false, Ordering::Relaxed);
+
+        let mut app = Self {
+            open: Spring::from_spec(0.0, MORPH_OPEN_W),
+            open_h: Spring::from_spec(0.0, MORPH_OPEN_H),
+            hovered: false,
+            hover,
+            renderer,
+            frames: 0,
+            last_frame: Instant::now(),
+            anim: Instant::now(),
+            seek_at: None,
+            settings,
+            theme,
+            show_settings: false,
+            settings_tab: SettingsTab::General,
+            dock_open: Spring::from_spec(0.0, MORPH_DOCK),
+            dock_hover_since: None,
+            dock_linger: Instant::now(),
+            current_page: NotchPage::Music,
+            pomodoro: PomodoroState::default(),
+            is_charging: false,
+            battery_pct: 100,
+            last_power_check: Instant::now(),
+            last_pomodoro_tick: Instant::now(),
+            sys: SysSampler::default(),
+            stats_at: Instant::now(),
+            todos: Vec::new(),
+            todo_input: String::new(),
+            scratchpad: Scratchpad::default(),
+            notes_save_at: None,
+            notes_mode: false,
+            media: MediaState::default(),
+            media_paused_since: None,
+            lyrics: Vec::new(),
+            lyrics_synced: false,
+            lyrics_status: LyricsStatus::Idle,
+            lyrics_provider: String::new(),
+            music: music::MusicHandle::dummy(),
+            lyrics_client: lyrics_client::LyricsHandle::dummy(),
+            art: None,
+            art_for: String::new(),
+            lyrics_for: String::new(),
+            lyrics_req_gen: 0,
+            chat: Vec::new(),
+            chat_input: String::new(),
+            ai: ai::AiHandle::dummy(),
+            api_key: String::new(),
+            api_key_input: String::new(),
+            ai_busy: false,
+            weather: weather::WeatherHandle::dummy(),
+            weather_now: None,
+            weather_city: String::new(),
+            quota: None,
+            quota_worker: crate::infrastructure::quota::QuotaHandle::dummy(),
+            updater: crate::infrastructure::updater::UpdaterHandle::dummy(),
+            update_status: crate::infrastructure::updater::UpdateStatus::Idle,
+            reduce_motion: false,
+            minimal_mix: Spring::from_spec(0.0, MORPH_MINIMAL_OUT),
+            transisi_at: None,
+            peek_until: None,
+            hover_since: None,
+            glass_tex: None,
+            blur_worker: crate::infrastructure::blur::BlurHandle::dummy(),
+            glass_has_capture: false,
+            glass_in_flight: false,
+            glass_gen: 0,
+            glass_dirty: false,
+            custom_accent_input: String::new(),
+            lyric_manual_at: Instant::now() - std::time::Duration::from_secs(10),
+            album_accent: None,
+            scrubber_expand: Spring::with(0.0, 280.0, 22.0),
+            lyrics_anim: Spring::from_spec(1.0, MORPH_LYRICS),
+            pill: Spring::from_spec(pill_w, MORPH_PILL),
+            last_active_lyric: None,
+            lyric_line_active_at: Instant::now() - std::time::Duration::from_secs(10),
+            lyric_scroll_pos: 0.0,
+            lyric_target_scroll: 0.0,
+            lyric_anim_pos: Spring::from_spec(0.0, MORPH_LYRIC_LINE),
+            mini_prev_lyric: None,
+            mini_curr_lyric: None,
+            mini_lyric_at: Instant::now() - std::time::Duration::from_secs(10),
+            bands: crate::infrastructure::audio::AudioHandle::dummy(),
+            levels: [0.0; 4],
+            banner: None,
+            save_at: None,
+            settings_epoch: 0,
+            ask_epoch: 0,
+            persist_gen: 0,
+            shutdown_snapshot_gen: 0,
+            shutdown_attempt_id: 0,
+            active_shutdown_attempt: None,
+            shutdown_pending: false,
+            shutdown_staged_restart: false,
+            shutdown_started_at: None,
+            shutdown_gate: None,
+            quit_flag: Some(Arc::new(std::sync::atomic::AtomicBool::new(false))),
+            allow_force_quit_until: None,
+            lang,
+            idle_since: None,
+            trimmed: false,
+            suppress_hover: false,
+            confirm_reset_at: None,
+            show_diag_logs: false,
+            diag_logs_cache: String::new(),
+            agent: noktah_core::model::AgentState::default(),
+            mascot: crate::presentation::mascot::MascotState::new(),
+            pending_permissions: VecDeque::new(),
+            ipc: crate::infrastructure::ipc::IpcHandle::dummy(),
+            calendar_events: Vec::new(),
+            calendar_error: None,
+            calendar_path: String::new(),
+            last_calendar_check: Instant::now() - std::time::Duration::from_secs(60),
+            calendar_worker: crate::infrastructure::calendar_worker::CalendarHandle::dummy(),
+            calendar_debounce_at: None,
+            file_shelf: Vec::new(),
+            last_audio_dev_name: None,
+            custom_tiles: noktah_core::TileStore::default(),
+            system_tiles_mode: false,
+            bg_io: crate::infrastructure::bg_io::BgIoHandle::dummy(),
+            hook_path_cached: None,
+            hook_path_checking: false,
+            hook_path_busy: false,
+            cjk_fonts_rx: None,
+        };
+        if let Some(p) = app.resolve_default_page() {
+            app.current_page = p;
+        }
+        app
     }
 
     pub fn tr(&self, key: &str) -> &'static str {
         i18n::t(self.lang, key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_settings_gagal_mempertahankan_setelan_dan_tidak_dirty() {
+        use crate::infrastructure::bg_io::{process_cmd, BgIoCmd, BgIoHandle};
+        use std::sync::mpsc::channel;
+
+        let ctx = egui::Context::default();
+        let hover = Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        let (cmd_tx, _) = channel();
+        let (ev_tx, ev_rx) = channel();
+        app.bg_io = BgIoHandle {
+            tx: cmd_tx,
+            rx: ev_rx,
+        };
+        app.settings.language = Lang::En;
+        app.lang = Lang::En;
+        app.settings.city = "Surabaya".into();
+        app.settings.focus_minutes = 45;
+        app.save_at = None;
+        app.banner = None;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "noktah_import_settings_test_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let run_import = |app: &mut Noktah, path: &std::path::Path| {
+            let ev = process_cmd(BgIoCmd::ImportSettings {
+                path: path.to_path_buf(),
+                epoch: app.settings_epoch,
+            })
+            .expect("ImportSettings harus menghasilkan event");
+            ev_tx.send(ev).unwrap();
+            app.poll_bg_io(&ctx);
+        };
+
+        // 1. Missing file: preserves settings, save_at stays None, error banner set
+        let missing_path = tmp_dir.join("missing.json");
+        run_import(&mut app, &missing_path);
+        assert_eq!(app.settings.city, "Surabaya");
+        assert_eq!(app.settings.focus_minutes, 45);
+        assert!(app.save_at.is_none(), "missing import must not schedule settings save");
+        assert_eq!(
+            app.banner.as_ref().map(|(msg, _)| msg.as_str()),
+            Some("Failed to import settings: file missing or invalid JSON")
+        );
+
+        // 2. Malformed JSON in Indonesian UI: preserves settings, save_at stays None, ID error banner
+        app.settings.language = Lang::Id;
+        app.lang = Lang::Id;
+        app.banner = None;
+        let broken_path = tmp_dir.join("broken.json");
+        std::fs::write(&broken_path, b"{ invalid json").unwrap();
+        run_import(&mut app, &broken_path);
+        assert_eq!(app.settings.city, "Surabaya");
+        assert_eq!(app.settings.focus_minutes, 45);
+        assert!(app.save_at.is_none(), "malformed import must not schedule settings save");
+        assert_eq!(
+            app.banner.as_ref().map(|(msg, _)| msg.as_str()),
+            Some("Gagal mengimpor setelan: berkas tidak ditemukan atau JSON tidak valid")
+        );
+
+        // 3. Valid JSON: applies settings, marks dirty, shows imported banner
+        let valid_path = tmp_dir.join("valid.json");
+        std::fs::write(&valid_path, br#"{"city":"Yogyakarta","focus_minutes":50,"language":"en"}"#)
+            .unwrap();
+        run_import(&mut app, &valid_path);
+        assert_eq!(app.settings.city, "Yogyakarta");
+        assert_eq!(app.settings.focus_minutes, 50);
+        assert_eq!(app.lang, Lang::En);
+        assert!(app.save_at.is_some());
+        assert_eq!(
+            app.banner.as_ref().map(|(msg, _)| msg.as_str()),
+            Some("Settings imported")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

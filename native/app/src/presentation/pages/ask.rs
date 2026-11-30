@@ -6,9 +6,24 @@
 //! percakapan kosong ada lencana aksen di tengah — bukan teks polos yang
 //! mengambang tanpa jangkar.
 
-use crate::app::{Noktah, NotchPage};
+use crate::app::Noktah;
+use crate::infrastructure::bg_io::{AskQuickAction, BgIoCmd};
 use crate::presentation::{icons::Icon, style, widgets};
 use eframe::egui::{self, Color32, Rect, Rounding, Sense};
+
+pub(crate) fn ask_quick_prompt(action: AskQuickAction, src: &str) -> String {
+    match action {
+        AskQuickAction::Translate => format!(
+            "Translate the following text between Indonesian and English naturally and concisely:\n\n{src}"
+        ),
+        AskQuickAction::Summarize => format!(
+            "Summarize the key points of the following text concisely (respond in the same language as the input):\n\n{src}"
+        ),
+        AskQuickAction::Explain => format!(
+            "Explain the following text or code clearly and concisely (respond in the same language as the input):\n\n{src}"
+        ),
+    }
+}
 
 impl Noktah {
     /// Ask: streaming chat against the user's own key.
@@ -135,6 +150,19 @@ impl Noktah {
         const INPUT_H: f32 = 32.0;
         let list_h = (area.bottom() - ui.cursor().top() - INPUT_H - style::S1).max(20.0);
 
+        #[derive(Clone, Copy)]
+        enum QuickAction {
+            Translate,
+            Summarize,
+            Explain,
+            Clear,
+        }
+        let mut quick_action: Option<QuickAction> = None;
+        let lbl_translate = self.tr("ai.quick_translate").to_string();
+        let lbl_summarize = self.tr("ai.quick_summarize").to_string();
+        let lbl_explain = self.tr("ai.quick_explain").to_string();
+        let lbl_clear = self.tr("ai.quick_clear").to_string();
+
         egui::ScrollArea::vertical()
             .id_salt("ask_chat")
             .max_height(list_h)
@@ -144,6 +172,24 @@ impl Noktah {
             .show(ui, |ui| {
                 ui.set_width(area.width());
                 ui.spacing_mut().item_spacing.y = style::S1;
+
+                if !self.ai_busy {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(style::S1, style::S1);
+                        if widgets::chip_button(ui, &lbl_translate, false, &theme) {
+                            quick_action = Some(QuickAction::Translate);
+                        }
+                        if widgets::chip_button(ui, &lbl_summarize, false, &theme) {
+                            quick_action = Some(QuickAction::Summarize);
+                        }
+                        if widgets::chip_button(ui, &lbl_explain, false, &theme) {
+                            quick_action = Some(QuickAction::Explain);
+                        }
+                        if !self.chat.is_empty() && widgets::chip_button(ui, &lbl_clear, false, &theme) {
+                            quick_action = Some(QuickAction::Clear);
+                        }
+                    });
+                }
 
                 if self.chat.is_empty() {
                     // `.askbody` + `.spk`: lencana aksen, judul, keterangan.
@@ -232,6 +278,45 @@ impl Noktah {
                     ui.output_mut(|o| o.copied_text = teks);
                 }
             });
+
+        if let Some(act) = quick_action {
+            match act {
+                QuickAction::Clear => {
+                    self.chat.clear();
+                    self.ask_epoch = self.ask_epoch.wrapping_add(1);
+                    self.save_chat();
+                }
+                QuickAction::Translate | QuickAction::Summarize | QuickAction::Explain => {
+                    let bg_act = match act {
+                        QuickAction::Translate => AskQuickAction::Translate,
+                        QuickAction::Summarize => AskQuickAction::Summarize,
+                        QuickAction::Explain => AskQuickAction::Explain,
+                        QuickAction::Clear => unreachable!(),
+                    };
+                    let typed = self.chat_input.trim().to_string();
+                    if !typed.is_empty() {
+                        self.chat_input.clear();
+                        self.send_prompt(ask_quick_prompt(bg_act, &typed));
+                    } else {
+                        let expected_seq = crate::infrastructure::os::clipboard_sequence_number();
+                        let target = crate::infrastructure::bg_io::AskTargetSnapshot {
+                            provider: self.settings.provider,
+                            base_url: self.settings.base_url.clone(),
+                            model: self.settings.model.clone(),
+                            epoch: self.ask_epoch,
+                        };
+                        let _ = self
+                            .bg_io
+                            .tx
+                            .send(BgIoCmd::ReadClipboardForAsk {
+                                action: bg_act,
+                                expected_seq,
+                                target,
+                            });
+                    }
+                }
+            }
+        }
 
         // ---- Baris tulis (`.askform`) ----
         ui.horizontal(|ui| {

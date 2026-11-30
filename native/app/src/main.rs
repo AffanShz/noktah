@@ -34,20 +34,12 @@ mod presentation;
 // Modul yang belum dipindah ke lapisannya. Setiap penghapusan di daftar ini
 // adalah satu langkah refactor yang selesai.
 mod app;
-mod tabs;
 
 #[cfg(test)]
 mod layout_test;
 
 #[cfg(test)]
 mod page_fit_test;
-
-// Re-export supaya path lama (`crate::presentation::style`, `crate::infrastructure::store`, ...) tetap
-// berfungsi selama migrasi bertahap. Setelah semua pemanggil memakai path
-// berlapis, blok ini dihapus.
-pub(crate) use application as app_layer;
-pub(crate) use infrastructure as infra;
-pub(crate) use presentation as ui;
 
 use eframe::egui;
 use eframe::glow::HasContext;
@@ -98,10 +90,23 @@ fn setup_panic_logger() {
             use std::io::Write;
             let _ = f.write_all(log_line.as_bytes());
         }
+
+        infrastructure::logger::error_sync(
+            "panic",
+            &format!("thread '{}' at {}: {}", thread_name, location, payload),
+        );
     }));
 }
 
 fn main() -> eframe::Result<()> {
+    // Pastikan working directory selalu berada di folder executable,
+    // bukan di C:\Windows\System32 saat dijalankan via registry Run.
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            let _ = std::env::set_current_dir(exe_dir);
+        }
+    }
+
     setup_panic_logger();
 
     // Satu instance saja: notch kedua akan menimpa yang pertama.
@@ -109,7 +114,17 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    infrastructure::logger::info(
+        "app",
+        &format!("Noktah v{} started", env!("CARGO_PKG_VERSION")),
+    );
+
     let settings: noktah_core::settings::Settings = infrastructure::store::load("settings.json");
+
+    // Entri autostart disinkronkan di sini, bukan di `Noktah::new`: konstruktor
+    // itu juga dipanggil harness test dan tidak boleh menyentuh registry pengguna.
+    infrastructure::os::sync_autostart(settings.start_with_windows);
+
     let x = infrastructure::platform::initial_position();
 
     let mut viewport = egui::ViewportBuilder::default()

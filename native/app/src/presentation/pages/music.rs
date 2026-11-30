@@ -27,16 +27,43 @@ pub(crate) const LYRIC_SIZE: f32 = 13.5;
 /// kembali, tetapi geometrinya (tinggi slot tiap baris) dibekukan di ukuran
 /// BESAR ini — lihat `lyric_size` dan komentar reservasi di `draw_page_music`.
 /// Baris non-aktif tetap 13.5 px.
+#[allow(dead_code)]
 pub(crate) const LYRIC_SIZE_BIG: f32 = 16.0;
+/// Selisih ukuran baris aktif terhadap ukuran dasar (`16.0 - 13.5 = 2.5`).
+pub(crate) const LYRIC_ACTIVE_BOOST: f32 = 2.5;
 
-/// Ukuran huruf baris lirik sebagai fungsi jarak `d = |idx − posisi_aktif|`.
-///
-/// Kontinu: baris baru membesar dan baris lama menyusut dari SATU pegas yang
-/// sama, bukan dari dua animasi terpisah. Baris aktif (d=0) = 16 px, tetangga
-/// (d≥1) = 13.5 px, di antaranya interpolasi linier.
-pub(crate) fn lyric_size(d: f32) -> f32 {
+/// Ukuran huruf baris lirik aktif untuk ukuran dasar tertentu.
+pub(crate) fn lyric_size_big_for(base: f32) -> f32 {
+    let clean = if base.is_finite() {
+        base.clamp(
+            noktah_core::Settings::LYRIC_FONT_SIZE_MIN,
+            noktah_core::Settings::LYRIC_FONT_SIZE_MAX,
+        )
+    } else {
+        LYRIC_SIZE
+    };
+    clean + LYRIC_ACTIVE_BOOST
+}
+
+/// Ukuran huruf baris lirik sebagai fungsi ukuran dasar dan jarak `d = |idx − posisi_aktif|`.
+pub(crate) fn lyric_size_with(base: f32, d: f32) -> f32 {
+    let clean = if base.is_finite() {
+        base.clamp(
+            noktah_core::Settings::LYRIC_FONT_SIZE_MIN,
+            noktah_core::Settings::LYRIC_FONT_SIZE_MAX,
+        )
+    } else {
+        LYRIC_SIZE
+    };
+    let big = lyric_size_big_for(clean);
     let t = 1.0 - d.clamp(0.0, 1.0); // d=0 → 1 (paling besar), d>=1 → 0
-    LYRIC_SIZE + (LYRIC_SIZE_BIG - LYRIC_SIZE) * t
+    clean + (big - clean) * t
+}
+
+/// Ukuran huruf baris lirik dengan dasar bawaan (`13.5`..`16.0`).
+#[allow(dead_code)]
+pub(crate) fn lyric_size(d: f32) -> f32 {
+    lyric_size_with(LYRIC_SIZE, d)
 }
 
 /// Tinggi area lirik yang terlihat, dalam koordinat lokal galley.
@@ -88,11 +115,14 @@ pub(crate) fn lyric_row_centers(slot_galley_h: &[f32]) -> Vec<f32> {
 /// justru diukur dari ukuran baris itu sendiri, vektor ini akan berubah saat
 /// baris aktif berganti — itulah regresi yang dijaga tes. Dipakai bersama
 /// `lyric_row_centers` supaya tidak ada model kedua yang bisa menyimpang.
-pub(crate) fn lyric_row_centers_for(
+#[allow(dead_code)]
+pub(crate) fn lyric_row_centers_for_size(
     ctx: &egui::Context,
     texts: &[String],
     col_right_w: f32,
+    base_size: f32,
 ) -> Vec<f32> {
+    let big = lyric_size_big_for(base_size);
     let wrap_w = (col_right_w - style::S2).max(10.0);
     let slot_galley_h: Vec<f32> = ctx.fonts(|f| {
         texts
@@ -104,7 +134,7 @@ pub(crate) fn lyric_row_centers_for(
                     t,
                     0.0,
                     egui::TextFormat {
-                        font_id: egui::FontId::proportional(LYRIC_SIZE_BIG),
+                        font_id: egui::FontId::proportional(big),
                         color: egui::Color32::PLACEHOLDER,
                         ..Default::default()
                     },
@@ -114,6 +144,43 @@ pub(crate) fn lyric_row_centers_for(
             .collect()
     });
     lyric_row_centers(&slot_galley_h)
+}
+
+#[allow(dead_code)]
+pub(crate) fn lyric_row_centers_for(
+    ctx: &egui::Context,
+    texts: &[String],
+    col_right_w: f32,
+) -> Vec<f32> {
+    lyric_row_centers_for_size(ctx, texts, col_right_w, LYRIC_SIZE)
+}
+
+/// Celah vertikal antar sub-baris (asli -> romaji -> terjemahan) dalam satu slot.
+pub(crate) const LYRIC_SUB_GAP: f32 = 2.0;
+
+/// Ukuran huruf sub-baris (romaji / terjemahan) relatif terhadap ukuran dasar lirik.
+pub(crate) fn lyric_sub_size(base: f32) -> f32 {
+    let clean = if base.is_finite() {
+        base.clamp(
+            noktah_core::Settings::LYRIC_FONT_SIZE_MIN,
+            noktah_core::Settings::LYRIC_FONT_SIZE_MAX,
+        )
+    } else {
+        LYRIC_SIZE
+    };
+    (clean * 0.78).clamp(9.5, 15.0)
+}
+
+/// Tinggi slot satu baris lirik (termasuk sub-baris romaji/terjemahan opsional)
+/// dihitung dari tinggi galley geometri utama (`big_lyric_size`) dan sub-baris.
+pub(crate) fn lyric_stacked_slot_h(main_big_h: f32, sub_heights: &[f32]) -> f32 {
+    if sub_heights.is_empty() {
+        lyric_slot_h(main_big_h)
+    } else {
+        let sub_sum: f32 = sub_heights.iter().sum();
+        let gaps = LYRIC_SUB_GAP * (sub_heights.len() as f32);
+        main_big_h + gaps + sub_sum + LYRIC_TEXT_SLACK
+    }
 }
 
 /// Alpha baris lirik sebagai fungsi jarak `d` = |indeks_baris − posisi_aktif|.
@@ -201,6 +268,8 @@ impl Noktah {
             }
         }
         let mut seek: Option<i64> = None;
+        let mut toggle_romaji = false;
+        let mut toggle_translate = false;
 
         // Buka-tutup kolom lirik dengan animasi pegas yang smooth:
         let gap_max = style::S3;
@@ -554,9 +623,112 @@ impl Noktah {
                         ui.label(style::text(msg, faint_color));
                     });
                 } else {
+                    lyrics_ui.spacing_mut().item_spacing.y = 0.0;
+                    let show_rt_chips =
+                        noktah_core::translit::lyrics_need_quick_toggles(&self.lyrics);
+                    let header_h = if show_rt_chips { 22.0 } else { 0.0 };
+                    let scroll_h = (body_h - header_h).max(24.0);
+                    let scroll_area_rect = Rect::from_min_size(
+                        egui::pos2(lyrics_area.left(), lyrics_area.top() + header_h),
+                        egui::vec2(col_right_w, scroll_h),
+                    );
+
+                    if show_rt_chips {
+                        lyrics_ui.allocate_ui_with_layout(
+                            egui::vec2(col_right_w, header_h),
+                            egui::Layout::right_to_left(egui::Align::TOP),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let mut draw_chip =
+                                    |id_salt: &str, label: &str, active: bool, tip_key: &str| -> bool {
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(20.0, 18.0),
+                                            Sense::hover(),
+                                        );
+                                        let resp =
+                                            ui.interact(rect, Id::new(id_salt), Sense::click());
+                                        let bg = if active {
+                                            let c = theme.accent;
+                                            Color32::from_rgba_unmultiplied(
+                                                c.r(),
+                                                c.g(),
+                                                c.b(),
+                                                ((c.a() as f32) * t_lyr).round() as u8,
+                                            )
+                                        } else {
+                                            let a = if resp.hovered() { 34.0 } else { 18.0 };
+                                            Color32::from_rgba_unmultiplied(
+                                                theme.ink.r(),
+                                                theme.ink.g(),
+                                                theme.ink.b(),
+                                                (a * t_lyr).round() as u8,
+                                            )
+                                        };
+                                        let fg_base = if active {
+                                            crate::presentation::theme::on_color(theme.accent)
+                                        } else {
+                                            theme.dim
+                                        };
+                                        let fg = Color32::from_rgba_unmultiplied(
+                                            fg_base.r(),
+                                            fg_base.g(),
+                                            fg_base.b(),
+                                            ((fg_base.a() as f32) * t_lyr).round() as u8,
+                                        );
+                                        ui.painter().rect_filled(rect, Rounding::same(6.0), bg);
+                                        if !active {
+                                            ui.painter().rect_stroke(
+                                                rect,
+                                                Rounding::same(6.0),
+                                                Stroke::new(
+                                                    0.5,
+                                                    Color32::from_rgba_unmultiplied(
+                                                        theme.ink.r(),
+                                                        theme.ink.g(),
+                                                        theme.ink.b(),
+                                                        (28.0 * t_lyr).round() as u8,
+                                                    ),
+                                                ),
+                                            );
+                                        }
+                                        ui.painter().text(
+                                            rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            label,
+                                            egui::FontId::proportional(10.5),
+                                            fg,
+                                        );
+                                        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(noktah_core::i18n::t(
+                                                self.settings.language,
+                                                tip_key,
+                                            ))
+                                            .clicked()
+                                    };
+
+                                if draw_chip(
+                                    "p_lyr_quick_t",
+                                    "T",
+                                    self.settings.lyrics_translate,
+                                    "settings.lyrics_translate",
+                                ) {
+                                    toggle_translate = true;
+                                }
+                                if draw_chip(
+                                    "p_lyr_quick_r",
+                                    "R",
+                                    self.settings.lyrics_romaji,
+                                    "settings.lyrics_romaji",
+                                ) {
+                                    toggle_romaji = true;
+                                }
+                            },
+                        );
+                    }
+
                     let mut scroll_area = egui::ScrollArea::vertical()
                         .id_salt("page_lyrics_scroll")
-                        .max_height(body_h)
+                        .max_height(scroll_h)
                         .auto_shrink([false, false])
                         .drag_to_scroll(true)
                         .scroll_bar_visibility(
@@ -579,6 +751,12 @@ impl Noktah {
                         // Jarak galley slot tiap baris, diukur pada ukuran BESAR yang
                         // konstan — inilah yang membuat tinggi kolom tidak bergantung
                         // pada baris mana yang aktif.
+                        let base_lyric_size = self.settings.clamped_lyric_font_size();
+                        let big_lyric_size = lyric_size_big_for(base_lyric_size);
+                        let show_romaji = self.settings.lyrics_romaji;
+                        let show_translate = self.settings.lyrics_translate;
+                        let sub_size = lyric_sub_size(base_lyric_size);
+                        let sub_font_id = egui::FontId::proportional(sub_size);
                         let mut slot_galley_h: Vec<f32> = Vec::with_capacity(self.lyrics.len());
 
                         for (idx, line) in self.lyrics.iter().enumerate() {
@@ -595,12 +773,12 @@ impl Noktah {
                             };
 
                             // Ukuran huruf baris ini sebagai fungsi jarak dari posisi
-                            // aktif (kontinu). Baris tetangga/selebihnya = 13.5 px.
+                            // aktif (kontinu). Baris tetangga/selebihnya = `base_lyric_size`.
                             let d = (idx as f32 - self.lyric_anim_pos.pos).abs();
                             let size_teks = if self.is_lyrics_synced() {
-                                lyric_size(d)
+                                lyric_size_with(base_lyric_size, d)
                             } else {
-                                LYRIC_SIZE
+                                base_lyric_size
                             };
                             let font_id = egui::FontId::proportional(size_teks);
 
@@ -611,30 +789,88 @@ impl Noktah {
                                 theme.ink.b(),
                                 item_alpha.round() as u8,
                             );
+                            let sub_alpha = (item_alpha * 0.72).round() as u8;
+                            let sub_color = Color32::from_rgba_unmultiplied(
+                                theme.dim.r(),
+                                theme.dim.g(),
+                                theme.dim.b(),
+                                sub_alpha,
+                            );
 
                             let wrap_w = (col_right_w - style::S2).max(10.0);
 
-                            // GEOMETRI: diukur SELALU di LYRIC_SIZE_BIG. Tinggi slot
+                            // GEOMETRI: diukur SELALU di `big_lyric_size` (`base + 2.5 px`). Tinggi slot
                             // tidak boleh menurun saat ukuran naik, jadi ini batas atas
-                            // yang selalu cukup untuk teks 13.5..16 px.
+                            // yang selalu cukup untuk teks `base..base + 2.5 px`.
                             let mut job_geom = egui::text::LayoutJob::default();
                             job_geom.wrap.max_width = wrap_w;
                             job_geom.append(
                                 &line.text,
                                 0.0,
                                 egui::TextFormat {
-                                    font_id: egui::FontId::proportional(LYRIC_SIZE_BIG),
+                                    font_id: egui::FontId::proportional(big_lyric_size),
                                     color: egui::Color32::PLACEHOLDER,
                                     ..Default::default()
                                 },
                             );
                             let galley_geom = ui.painter().layout_job(job_geom);
-                            slot_galley_h.push(galley_geom.size().y);
-                            let slot_h = lyric_slot_h(galley_geom.size().y);
+
+                            let mut sub_galleys = Vec::with_capacity(2);
+                            let mut sub_heights = Vec::with_capacity(2);
+                            if show_romaji {
+                                if let Some(rom) = line
+                                    .romaji
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty() && *s != line.text.trim())
+                                {
+                                    let mut sub_job = egui::text::LayoutJob::default();
+                                    sub_job.wrap.max_width = wrap_w;
+                                    sub_job.append(
+                                        rom,
+                                        0.0,
+                                        egui::TextFormat {
+                                            font_id: sub_font_id.clone(),
+                                            color: sub_color,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    let sub_galley = ui.painter().layout_job(sub_job);
+                                    sub_heights.push(sub_galley.size().y);
+                                    sub_galleys.push(sub_galley);
+                                }
+                            }
+                            if show_translate {
+                                if let Some(tr) = line
+                                    .translation
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    let mut sub_job = egui::text::LayoutJob::default();
+                                    sub_job.wrap.max_width = wrap_w;
+                                    sub_job.append(
+                                        tr,
+                                        0.0,
+                                        egui::TextFormat {
+                                            font_id: sub_font_id.clone(),
+                                            color: sub_color,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    let sub_galley = ui.painter().layout_job(sub_job);
+                                    sub_heights.push(sub_galley.size().y);
+                                    sub_galleys.push(sub_galley);
+                                }
+                            }
+
+                            let slot_h =
+                                lyric_stacked_slot_h(galley_geom.size().y, &sub_heights);
+                            slot_galley_h.push((slot_h - LYRIC_TEXT_SLACK).max(0.0));
 
                             // TEKS: digambar di ukuran baris itu sendiri, dipusatkan di
-                            // slot. Galley ini di-cache egui; baris jauh konstan 13.5 px
-                            // sehingga cache-hit. Wrapping alami ke newline, bukan ellipsis.
+                            // slot. Galley ini di-cache egui; baris jauh konstan
+                            // `base_lyric_size` sehingga cache-hit. Wrapping alami ke newline.
                             let mut job = egui::text::LayoutJob::default();
                             job.wrap.max_width = wrap_w;
                             job.append(
@@ -653,16 +889,25 @@ impl Noktah {
                                 egui::vec2(col_right_w, slot_h),
                                 Sense::hover(),
                             );
-                            // Pusatkan teks vertikal di slot: di 13.5 px teks lebih
-                            // pendek dari slot 16 px, jadi ada sedikit celah atas-bawah.
-                            // Itu harga jujur dari reservasi tinggi konstan ini — kolom
-                            // lirik jadi lebih longgar beberapa px per baris.
-                            let ty = row.top() + ((slot_h - galley.size().y) * 0.5).max(0.0);
-                            ui.painter().galley(
-                                egui::pos2(row.left(), ty),
-                                galley,
-                                warna,
-                            );
+                            let sub_total_h: f32 = sub_galleys
+                                .iter()
+                                .map(|g| LYRIC_SUB_GAP + g.size().y)
+                                .sum();
+                            let stack_h = galley.size().y + sub_total_h;
+                            let mut cy = row.top() + ((slot_h - stack_h) * 0.5).max(0.0);
+                            let main_h = galley.size().y;
+                            ui.painter().galley(egui::pos2(row.left(), cy), galley, warna);
+                            cy += main_h;
+                            for sub_galley in sub_galleys {
+                                cy += LYRIC_SUB_GAP;
+                                let sh = sub_galley.size().y;
+                                ui.painter().galley(
+                                    egui::pos2(row.left(), cy),
+                                    sub_galley,
+                                    sub_color,
+                                );
+                                cy += sh;
+                            }
                             let line_resp = ui.interact(
                                 row,
                                 Id::new("p_lyric_click").with(idx),
@@ -681,7 +926,7 @@ impl Noktah {
                         // Pusat baris dari tinggi galley slot (model murni bersama tes).
                         row_center = lyric_row_centers(&slot_galley_h);
 
-                        ui.add_space(body_h * 0.5);
+                        ui.add_space(scroll_h * 0.5);
                     });
 
                     // Target gulir diinterpolasi dari posisi spring (indeks pecahan),
@@ -697,7 +942,7 @@ impl Noktah {
                         let i1 = (i0 + 1).min(n - 1);
                         let f = p - i0 as f32;
                         let cy = egui::lerp(row_center[i0]..=row_center[i1], f);
-                        let target = (cy - body_h * 0.5).max(0.0);
+                        let target = (cy - scroll_h * 0.5).max(0.0);
                         if (self.lyric_target_scroll - target).abs() > 0.5 {
                             self.lyric_target_scroll = target;
                             if auto_scroll {
@@ -723,7 +968,7 @@ impl Noktah {
                         mask_a,
                     );
 
-                    let top_rect = Rect::from_min_size(lyrics_area.min, egui::vec2(col_right_w, MASK_H));
+                    let top_rect = Rect::from_min_size(scroll_area_rect.min, egui::vec2(col_right_w, MASK_H));
                     let mut top_mesh = egui::Mesh::default();
                     top_mesh.colored_vertex(top_rect.left_top(), mask_color);
                     top_mesh.colored_vertex(top_rect.right_top(), mask_color);
@@ -734,7 +979,7 @@ impl Noktah {
                     ui.painter().add(egui::Shape::mesh(top_mesh));
 
                     let bot_rect = Rect::from_min_size(
-                        egui::pos2(lyrics_area.left(), lyrics_area.bottom() - MASK_H),
+                        egui::pos2(scroll_area_rect.left(), scroll_area_rect.bottom() - MASK_H),
                         egui::vec2(col_right_w, MASK_H),
                     );
                     let mut bot_mesh = egui::Mesh::default();
@@ -749,9 +994,44 @@ impl Noktah {
             }
         });
 
+        if toggle_romaji {
+            self.settings.lyrics_romaji = !self.settings.lyrics_romaji;
+            self.touch_settings();
+            self.refresh_lyrics_enrichment();
+            ui.ctx().request_repaint();
+        }
+        if toggle_translate {
+            self.settings.lyrics_translate = !self.settings.lyrics_translate;
+            self.touch_settings();
+            self.refresh_lyrics_enrichment();
+            ui.ctx().request_repaint();
+        }
+
         if let Some(target) = seek {
             self.lyric_manual_at = std::time::Instant::now() - std::time::Duration::from_secs(10);
             self.request_seek(target);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lyric_sub_size_scales_and_clamps_cleanly() {
+        assert!((lyric_sub_size(13.5) - (13.5 * 0.78)).abs() < 0.01);
+        assert!(lyric_sub_size(11.0) >= 9.5);
+        assert!((lyric_sub_size(20.0) - 15.0).abs() < 0.01);
+        assert!((lyric_sub_size(f32::NAN) - lyric_sub_size(LYRIC_SIZE)).abs() < 0.01);
+    }
+
+    #[test]
+    fn lyric_stacked_slot_h_preserves_base_when_no_sub_lines() {
+        assert_eq!(lyric_stacked_slot_h(22.0, &[]), lyric_slot_h(22.0));
+        assert_eq!(
+            lyric_stacked_slot_h(22.0, &[14.0, 15.0]),
+            22.0 + 14.0 + 15.0 + 2.0 * LYRIC_SUB_GAP + LYRIC_TEXT_SLACK
+        );
     }
 }
