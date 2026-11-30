@@ -3667,6 +3667,7 @@ mod tests {
         app.lyrics_client = LyricsHandle {
             rx: rx_res,
             tx: tx_req,
+            latest_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         };
         app.media.active = true;
         app.media.title = "Track".into();

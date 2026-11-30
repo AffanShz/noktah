@@ -1,6 +1,6 @@
 [package]
 name = "noktah-native"
-version = "2.1.0"
+version = "2.1.1"
 edition = "2021"
 
 [build-dependencies]
@@ -23,6 +23,7 @@ mimalloc = { version = "0.1", default-features = false }
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
     "Foundation",
+    "Foundation_Collections",
     "Media_Control",
     "Storage_Streams",
     "Win32_Foundation",

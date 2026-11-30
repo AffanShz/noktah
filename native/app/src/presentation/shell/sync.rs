@@ -94,6 +94,7 @@ impl Noktah {
                 self.lyrics_for.clear();
                 self.lyrics_synced = false;
                 self.lyrics_req_gen = self.lyrics_req_gen.wrapping_add(1);
+                self.lyrics_client.set_latest_gen(self.lyrics_req_gen);
             }
         }
 
@@ -141,6 +142,7 @@ impl Noktah {
 
     pub(crate) fn build_lyrics_request(&mut self, track_id: String) -> lyrics_client::Request {
         self.lyrics_req_gen = self.lyrics_req_gen.wrapping_add(1);
+        self.lyrics_client.set_latest_gen(self.lyrics_req_gen);
         lyrics_client::Request {
             track_id,
             request_id: self.lyrics_req_gen,
@@ -197,6 +199,7 @@ impl Noktah {
             line.translation = None;
         }
         self.lyrics_req_gen = self.lyrics_req_gen.wrapping_add(1);
+        self.lyrics_client.set_latest_gen(self.lyrics_req_gen);
         self.refresh_lyrics_enrichment();
     }
 
