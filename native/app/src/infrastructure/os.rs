@@ -138,6 +138,8 @@ fn set_autostart_for(exe: &std::path::Path, enabled: bool) -> Result<(), String>
 
             set_res
         } else {
+            use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+
             let del_res = RegDeleteValueW(key, PCWSTR(nama.as_ptr()));
 
             let mut app_key = HKEY::default();
@@ -154,8 +156,11 @@ fn set_autostart_for(exe: &std::path::Path, enabled: bool) -> Result<(), String>
                 let _ = RegCloseKey(app_key);
             }
 
-            let _ = del_res;
-            Ok(())
+            if del_res == ERROR_SUCCESS || del_res == ERROR_FILE_NOT_FOUND {
+                Ok(())
+            } else {
+                Err(del_res.to_hresult().message())
+            }
         };
 
         let _ = RegCloseKey(key);
@@ -553,6 +558,9 @@ pub fn set_hook_in_user_path(_enabled: bool) -> Result<(), String> {
 /// Menempelkan jendela di atas semua aplikasi lain, atau melepasnya.
 #[cfg(windows)]
 pub fn set_always_on_top(on: bool) {
+    if cfg!(test) {
+        return;
+    }
     use windows::Win32::UI::WindowsAndMessaging::{
         FindWindowW, SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
         SWP_NOSIZE,

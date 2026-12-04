@@ -602,6 +602,17 @@ impl Noktah {
                 |ui| {
                     if widgets::toggle(ui, &mut self.settings.lyrics_enabled, &theme) {
                         self.touch_settings();
+                        if self.settings.lyrics_enabled && self.media.active {
+                            let track = format!("{}|{}", self.media.title, self.media.artist);
+                            if self.lyrics_for != track || self.lyrics.is_empty() {
+                                self.lyrics_for = track.clone();
+                                self.lyrics_status = crate::app::LyricsStatus::Searching;
+                                self.lyrics_provider.clear();
+                                self.lyrics_synced = false;
+                                let req = self.build_lyrics_request(track);
+                                let _ = self.lyrics_client.tx.send(req);
+                            }
+                        }
                     }
                 },
             );
@@ -1117,14 +1128,62 @@ impl Noktah {
             });
             widgets::card_divider(ui);
             widgets::row(ui, i18n::t(lang, "settings.model"), &theme, |ui| {
-                if ui
-                    .add(egui::TextEdit::singleline(&mut self.settings.model).desired_width(190.0))
-                    .changed()
-                {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.model).desired_width(190.0),
+                );
+                if resp.changed() {
+                    self.ask_epoch = self.ask_epoch.wrapping_add(1);
+                    self.touch_settings();
+                }
+                if resp.lost_focus() && self.settings.model.trim().is_empty() {
+                    self.settings.model = self.settings.provider.default_model().to_string();
                     self.ask_epoch = self.ask_epoch.wrapping_add(1);
                     self.touch_settings();
                 }
             });
+            if !self.settings.provider.keyless() {
+                widgets::card_divider(ui);
+                widgets::row(ui, i18n::t(lang, "settings.api_key"), &theme, |ui| {
+                    let hint = if !self.api_key.is_empty() {
+                        "••••••••"
+                    } else {
+                        "sk-…"
+                    };
+                    let input_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.api_key_input)
+                            .password(true)
+                            .hint_text(hint)
+                            .desired_width(140.0),
+                    );
+                    let enter_submit =
+                        input_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let can_save = !self.api_key_input.trim().is_empty();
+                    if (widgets::chip_button(
+                        ui,
+                        if is_id { "Simpan" } else { "Save" },
+                        can_save,
+                        &theme,
+                    ) || enter_submit)
+                        && can_save
+                    {
+                        let key = self.api_key_input.trim().to_string();
+                        self.set_api_key(key);
+                        self.api_key_input.clear();
+                        self.refresh_lyrics_enrichment();
+                    }
+                    if !self.api_key.is_empty()
+                        && widgets::chip_button(
+                            ui,
+                            if is_id { "Hapus" } else { "Clear" },
+                            false,
+                            &theme,
+                        )
+                    {
+                        self.set_api_key(String::new());
+                        self.api_key_input.clear();
+                    }
+                });
+            }
         });
 
         widgets::section(
@@ -1620,6 +1679,11 @@ impl Noktah {
                         self.api_key_input.clear();
                         self.lyrics.clear();
                         self.lyrics_for.clear();
+                        self.lyrics_status = crate::app::LyricsStatus::Idle;
+                        self.lyrics_provider.clear();
+                        self.lyrics_synced = false;
+                        self.lyrics_req_gen = self.lyrics_req_gen.wrapping_add(1);
+                        self.lyrics_client.set_latest_gen(self.lyrics_req_gen);
                         self.custom_tiles.clear();
                         self.system_tiles_mode = false;
                         self.file_shelf.clear();
@@ -1632,6 +1696,12 @@ impl Noktah {
                         self.glass_has_capture = false;
                         self.glass_in_flight = false;
                         self.confirm_reset_at = None;
+                        let _ = crate::infrastructure::os::set_autostart(
+                            self.settings.start_with_windows,
+                        );
+                        crate::infrastructure::os::set_always_on_top(self.settings.always_on_top);
+                        self.reduce_motion = !crate::infrastructure::os::animations_enabled()
+                            && !self.settings.force_animation;
                         self.touch_settings();
                         self.banner = Some((
                             i18n::t(lang, "settings.reset_done").into(),
