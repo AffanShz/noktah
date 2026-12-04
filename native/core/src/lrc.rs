@@ -32,7 +32,7 @@ fn parse_stamp(inner: &str) -> Option<f64> {
     let mut parts = inner.split([':', '.']);
     let menit: f64 = parts.next()?.trim().parse().ok()?;
     let detik: f64 = parts.next()?.trim().parse().ok()?;
-    if menit < 0.0 || detik < 0.0 || detik >= 60.0 {
+    if !menit.is_finite() || !detik.is_finite() || menit < 0.0 || detik < 0.0 || detik >= 60.0 {
         return None;
     }
 
@@ -171,7 +171,10 @@ pub fn align_secondary_lrc(primary: &mut [LrcLine], secondary_raw: &str, as_roma
 
             if let Some((_, txt)) = best {
                 if as_romaji {
-                    line.romaji = Some(txt.to_string());
+                    let clean = crate::translit::normalize_romaji(txt);
+                    if crate::translit::is_clean_romaji(&clean) && clean != line.text.trim() {
+                        line.romaji = Some(clean);
+                    }
                 } else {
                     line.translation = Some(txt.to_string());
                 }
@@ -190,7 +193,10 @@ pub fn align_secondary_lrc(primary: &mut [LrcLine], secondary_raw: &str, as_roma
             for (line, sec) in primary.iter_mut().zip(plain.into_iter()) {
                 if sec != line.text.trim() {
                     if as_romaji {
-                        line.romaji = Some(sec.to_string());
+                        let clean = crate::translit::normalize_romaji(sec);
+                        if crate::translit::is_clean_romaji(&clean) && clean != line.text.trim() {
+                            line.romaji = Some(clean);
+                        }
                     } else {
                         line.translation = Some(sec.to_string());
                     }
@@ -218,7 +224,7 @@ pub fn display_for_mini(line: &LrcLine, show_romaji: bool, show_translate: bool)
             .romaji
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && crate::translit::is_clean_romaji(s))
         {
             return ro;
         }
@@ -319,7 +325,7 @@ mod tests {
 
     #[test]
     fn timestamp_rusak_dilewati() {
-        let lines = parse_lrc("[xx:yy]bukan\n[00:05.00]asli");
+        let lines = parse_lrc("[xx:yy]bukan\n[NaN:00.00]nan\n[00:inf]inf\n[00:05.00]asli");
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].text, "asli");
     }
@@ -347,5 +353,26 @@ mod tests {
         assert_eq!(display_for_mini(&lines[0], true, false), "saranghae");
         assert_eq!(display_for_mini(&lines[0], false, false), "사랑해");
         assert_eq!(display_for_mini(&lines[1], true, true), "밤하늘");
+
+        let mut dirty_jp = LrcLine::new(20.0, "頭をなでられ君が笑います");
+        dirty_jp.romaji = Some("頭onaderare君ga笑imasu".into());
+        assert_eq!(
+            display_for_mini(&dirty_jp, true, false),
+            "頭をなでられ君が笑います"
+        );
+        dirty_jp.romaji = Some("Atama o naderare kimi ga waraimasu".into());
+        assert_eq!(
+            display_for_mini(&dirty_jp, true, false),
+            "Atama o naderare kimi ga waraimasu"
+        );
+
+        let mut macrons = parse_lrc("[00:10.00]夜に駆ける\n[00:15.00]東京");
+        align_secondary_lrc(
+            &mut macrons,
+            "[00:10.00]Yoru ni kakeru\n[00:15.00]東京Tōkyō",
+            true,
+        );
+        assert_eq!(macrons[0].romaji.as_deref(), Some("Yoru ni kakeru"));
+        assert_eq!(macrons[1].romaji, None);
     }
 }

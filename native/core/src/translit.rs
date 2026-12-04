@@ -14,9 +14,12 @@ pub fn is_hiragana(c: char) -> bool {
     ('\u{3040}'..='\u{309F}').contains(&c)
 }
 
-/// Apakah karakter termasuk Katakana Jepang.
+/// Apakah karakter termasuk Katakana Jepang (tidak termasuk tanda baca `゠`, `・`, `ー`).
 pub fn is_katakana(c: char) -> bool {
-    matches!(c, '\u{30A0}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}')
+    matches!(
+        c,
+        '\u{30A1}'..='\u{30FA}' | '\u{30FD}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}'
+    )
 }
 
 /// Apakah karakter termasuk Kana Jepang (Hiragana atau Katakana).
@@ -41,9 +44,56 @@ pub fn contains_cjk_ideograph(s: &str) -> bool {
     s.chars().any(is_cjk_ideograph)
 }
 
-/// Benar bila teks mengandung aksara Hangul Korea atau Kana Jepang.
+/// Benar bila string adalah hasil romaji yang bersih (tidak kosong dan bebas CJK/Kana/Hangul).
+pub fn is_clean_romaji(s: &str) -> bool {
+    let trimmed = s.trim();
+    !trimmed.is_empty()
+        && !contains_cjk_ideograph(trimmed)
+        && !contains_kana(trimmed)
+        && !contains_hangul(trimmed)
+}
+
+/// Menormalkan diakritik/makron Latin dari romanizer (mis. `ō` -> `o`, `ū` -> `u`)
+/// agar font UI tidak menampilkan kotak glif hilang, serta merapikan spasi ganda.
+pub fn normalize_romaji(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = false;
+
+    for ch in s.trim().chars() {
+        let mapped = match ch {
+            'ā' | 'á' | 'à' | 'ǎ' => 'a',
+            'Ā' | 'Á' | 'À' | 'Ǎ' => 'A',
+            'ī' | 'í' | 'ì' | 'ǐ' => 'i',
+            'Ī' | 'Í' | 'Ì' | 'Ǐ' => 'I',
+            'ū' | 'ú' | 'ù' | 'ǔ' | 'ǖ' | 'ǘ' | 'ǚ' | 'ǜ' | 'ü' => 'u',
+            'Ū' | 'Ú' | 'Ù' | 'Ǔ' | 'Ǖ' | 'Ǘ' | 'Ǚ' | 'Ǜ' | 'Ü' => 'U',
+            'ē' | 'é' | 'è' | 'ě' => 'e',
+            'Ē' | 'É' | 'È' | 'Ě' => 'E',
+            'ō' | 'ó' | 'ò' | 'ǒ' => 'o',
+            'Ō' | 'Ó' | 'Ò' | 'Ǒ' => 'O',
+            c if c.is_whitespace() => {
+                if !prev_space && !out.is_empty() {
+                    out.push(' ');
+                    prev_space = true;
+                }
+                continue;
+            }
+            c => c,
+        };
+        out.push(mapped);
+        prev_space = false;
+    }
+
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Benar bila teks mengandung aksara Hangul Korea, Kana Jepang, atau ideograf CJK (Kanji/Hanzi).
 pub fn needs_transliteration(s: &str) -> bool {
-    s.chars().any(|c| is_hangul(c) || is_kana(c))
+    s.chars()
+        .any(|c| is_hangul(c) || is_kana(c) || is_cjk_ideograph(c))
 }
 
 /// Tombol cepat `R` / `T` pada halaman Musik hanya muncul bila ada baris beraksara Hangul/Kana.
@@ -347,6 +397,9 @@ pub fn transliterate_line(line: &str) -> Option<String> {
     if !needs_transliteration(line) {
         return None;
     }
+    if contains_cjk_ideograph(line) {
+        return None;
+    }
 
     let chars: Vec<char> = line.chars().collect();
     let mut out = String::with_capacity(line.len() * 2);
@@ -438,7 +491,7 @@ pub fn transliterate_line(line: &str) -> Option<String> {
     }
 
     let cleaned = out.trim().to_string();
-    if cleaned.is_empty() || cleaned == line.trim() {
+    if cleaned.is_empty() || cleaned == line.trim() || !is_clean_romaji(&cleaned) {
         None
     } else {
         Some(cleaned)
@@ -488,11 +541,27 @@ mod tests {
             transliterate_line("しんや コーヒー").as_deref(),
             Some("shin'ya koohii")
         );
-        assert_eq!(
-            transliterate_line("夜に駆ける").as_deref(),
-            Some("夜ni駆keru")
-        );
+        assert_eq!(transliterate_line("夜に駆ける"), None);
         assert!(contains_cjk_ideograph("夜に駆ける"));
+        assert!(needs_transliteration("夜に駆ける"));
+        assert!(needs_transliteration("今晚月色真美"));
+        assert!(!contains_kana("周杰伦・晴天"));
+    }
+
+    #[test]
+    fn validasi_clean_romaji_dan_normalisasi_makron() {
+        assert!(is_clean_romaji("Guuzen to natsu no mahou"));
+        assert!(!is_clean_romaji(""));
+        assert!(!is_clean_romaji("   "));
+        assert!(!is_clean_romaji("頭onaderare君ga笑imasu"));
+        assert!(!is_clean_romaji("きらきら"));
+        assert!(!is_clean_romaji("사랑해"));
+
+        assert_eq!(
+            normalize_romaji("  Gūzen   to natsu no mahō  "),
+            "Guzen to natsu no maho"
+        );
+        assert_eq!(normalize_romaji("Ōsaka ǖ"), "Osaka u");
     }
 
     #[test]
