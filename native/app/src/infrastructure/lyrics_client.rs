@@ -164,8 +164,8 @@ fn get_json(
             return None;
         }
         match agent.get(url).call() {
-            Ok(resp) => return resp.into_json().ok(),
-            Err(ureq::Error::Status(code, _)) if code == 429 || code >= 500 => {
+            Ok(resp) => return resp.into_body().read_json().ok(),
+            Err(ureq::Error::StatusCode(code)) if code == 429 || code >= 500 => {
                 if cancelled() {
                     return None;
                 }
@@ -450,12 +450,12 @@ fn call_ai_json_array(
         ],
         "stream": false,
     });
-    let mut request = agent.post(url).set("Content-Type", "application/json");
+    let mut request = agent.post(url).header("Content-Type", "application/json");
     if !ai.api_key.trim().is_empty() {
-        request = request.set("Authorization", &format!("Bearer {}", ai.api_key.trim()));
+        request = request.header("Authorization", &format!("Bearer {}", ai.api_key.trim()));
     }
-    let resp = request.send_string(&body.to_string()).ok()?;
-    let json: serde_json::Value = resp.into_json().ok()?;
+    let resp = request.send(&body.to_string()).ok()?;
+    let json: serde_json::Value = resp.into_body().read_json().ok()?;
     let content = json["choices"][0]["message"]["content"].as_str()?;
     parse_batch_ai_response(content, expected_len)
 }
@@ -615,11 +615,12 @@ where
         .name("noktah-lyrics".into())
         .stack_size(256 * 1024)
         .spawn(move || {
-            let ai_agent = ureq::AgentBuilder::new()
-                .timeout_connect(Duration::from_secs(6))
-                .timeout(Duration::from_secs(20))
-                .user_agent("Noktah/1.0 (https://github.com/AffanShz/noktah)")
-                .build();
+            let ai_agent: ureq::Agent = ureq::Agent::config_builder()
+                    .timeout_connect(Some(Duration::from_secs(6)))
+                    .timeout_global(Some(Duration::from_secs(20)))
+                    .user_agent("Noktah/1.0 (https://github.com/AffanShz/noktah)")
+                    .build()
+                    .into();
 
             let mut pending: Option<Request> = None;
             loop {
@@ -740,10 +741,11 @@ where
 }
 
 fn fetch(req: &Request, cancelled: &dyn Fn() -> bool) -> Option<LyricsResult> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(8))
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(8)))
         .user_agent("Noktah/1.0 (https://github.com/AffanShz/noktah)")
-        .build();
+        .build()
+        .into();
 
     let clean_title = noktah_core::lyrics::clean_search_title(&req.title);
     let title_to_use = if clean_title.is_empty() {

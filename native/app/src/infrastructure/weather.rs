@@ -62,16 +62,17 @@ pub fn spawn(ctx: egui::Context) -> WeatherHandle {
 }
 
 fn fetch(kota: &str) -> Option<WeatherNow> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(8))
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(8)))
         .user_agent("Noktah/0.2")
-        .build();
+        .build()
+        .into();
 
     let cari = format!(
         "https://geocoding-api.open-meteo.com/v1/search?name={}&count=1&language=id&format=json",
         urlencode(kota)
     );
-    let geo: serde_json::Value = agent.get(&cari).call().ok()?.into_json().ok()?;
+    let geo: serde_json::Value = agent.get(&cari).call().ok()?.into_body().read_json().ok()?;
     let tempat = geo["results"].get(0)?;
 
     let lat = tempat["latitude"].as_f64()?;
@@ -85,7 +86,7 @@ fn fetch(kota: &str) -> Option<WeatherNow> {
          &daily=weather_code,temperature_2m_max,temperature_2m_min&forecast_days=5\
          &timezone=auto"
     );
-    let data: serde_json::Value = agent.get(&url).call().ok()?.into_json().ok()?;
+    let data: serde_json::Value = agent.get(&url).call().ok()?.into_body().read_json().ok()?;
     let cur = &data["current"];
 
     // Strip per jam: mulai dari jam berjalan, ambil 6 titik.
