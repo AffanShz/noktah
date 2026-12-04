@@ -27,7 +27,7 @@ impl Noktah {
             // (lagu berjalan terus), jadi tahanan slider boleh dilepas.
             if let Some((target, at)) = self.seek_at {
                 let confirm =
-                    update.state.position_ms >= target.saturating_sub(250) && update.state.active;
+                    update.state.active && update.state.position_ms.abs_diff(target) <= 1500;
                 let kadaluarsa = at.elapsed() >= std::time::Duration::from_secs(3);
                 if confirm || kadaluarsa {
                     self.seek_at = None;
@@ -66,6 +66,7 @@ impl Noktah {
                     self.peek_until = Some(Instant::now() + SNEAK_PEEK);
                 }
                 self.lyrics_for = track.clone();
+                self.seek_at = None;
                 self.lyrics_status = LyricsStatus::Searching;
                 self.lyrics_provider.clear();
                 self.lyrics.clear();
@@ -80,6 +81,7 @@ impl Noktah {
             }
 
             if !self.media.active {
+                self.seek_at = None;
                 self.art = None;
                 self.art_for.clear();
                 self.album_accent = None;
@@ -169,13 +171,12 @@ impl Noktah {
     pub(crate) fn refresh_lyrics_enrichment(&mut self) {
         if self.settings.lyrics_romaji {
             for line in &mut self.lyrics {
-                let missing = line
-                    .romaji
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .is_none();
-                if missing {
+                if let Some(ro) = line.romaji.as_deref() {
+                    if !noktah_core::translit::is_clean_romaji(ro) {
+                        line.romaji = None;
+                    }
+                }
+                if line.romaji.is_none() {
                     if let Some(ro) = noktah_core::translit::transliterate_line(&line.text) {
                         line.romaji = Some(ro);
                     }
@@ -190,6 +191,9 @@ impl Noktah {
             let for_track = self.lyrics_for.clone();
             let req = self.build_lyrics_request(for_track);
             let _ = self.lyrics_client.tx.send(req);
+        } else {
+            self.lyrics_req_gen = self.lyrics_req_gen.wrapping_add(1);
+            self.lyrics_client.set_latest_gen(self.lyrics_req_gen);
         }
     }
 

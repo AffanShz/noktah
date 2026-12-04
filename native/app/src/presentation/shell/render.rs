@@ -469,20 +469,19 @@ impl Noktah {
 
                 // Isi baris minimized hanya terlihat saat hampir tertutup.
                 let mini_alpha = ((0.35 - t_h) / 0.35).clamp(0.0, 1.0) * (1.0 - mix);
-                if mini_alpha > 0.01 {
-                    let lyric = lrc::active_line(
-                        &self.lyrics,
-                        self.media.position_ms + self.settings.lyric_offset_ms,
+                let lyric = lrc::active_line(
+                    &self.lyrics,
+                    self.media.position_ms + self.settings.lyric_offset_ms,
+                )
+                .and_then(|i| self.lyrics.get(i))
+                .map(|l| {
+                    lrc::display_for_mini(
+                        l,
+                        self.settings.lyrics_romaji,
+                        self.settings.lyrics_translate,
                     )
-                    .and_then(|i| self.lyrics.get(i))
-                    .map(|l| {
-                        lrc::display_for_mini(
-                            l,
-                            self.settings.lyrics_romaji,
-                            self.settings.lyrics_translate,
-                        )
-                    });
-
+                });
+                if mini_alpha > 0.01 {
                     if lyric != self.mini_curr_lyric.as_deref() {
                         self.mini_prev_lyric = self.mini_curr_lyric.take();
                         self.mini_curr_lyric = lyric.map(|s| s.to_string());
@@ -495,8 +494,12 @@ impl Noktah {
                     } else {
                         (elapsed / 0.32).clamp(0.0, 1.0)
                     };
-                    if lyric_trans < 1.0
-                        || (self.media.active && self.media.playing && self.settings.mini_lyrics)
+                    if !self.reduce_motion
+                        && (lyric_trans < 1.0
+                            || (self.media.active
+                                && self.media.playing
+                                && self.settings.mini_lyrics
+                                && self.has_lyrics()))
                     {
                         ui.ctx().request_repaint();
                     }
@@ -576,6 +579,9 @@ impl Noktah {
                     )
                     .intersect(painter.clip_rect());
                     mini::draw(&painter.with_clip_rect(aura_clip), outer_rect, &mini_ctx);
+                } else {
+                    self.mini_curr_lyric = lyric.map(str::to_string);
+                    self.mini_prev_lyric = None;
                 }
             });
     }

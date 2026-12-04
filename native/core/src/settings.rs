@@ -764,7 +764,7 @@ impl Settings {
     /// Membetulkan nilai yang tidak masuk akal setelah dibaca dari disk.
     pub fn sanitize(&mut self) {
 
-        self.opacity = self.opacity.clamp(0.5, 1.0);
+        self.opacity = clamp_finite(self.opacity, 0.5, 1.0, 0.94);
         self.lyric_offset_ms = self.lyric_offset_ms.clamp(-10_000, 10_000);
         self.focus_minutes = self.focus_minutes.clamp(1, 180);
         self.break_minutes = self.break_minutes.clamp(1, 60);
@@ -1005,6 +1005,14 @@ mod tests {
         assert_eq!(Accent::Orange.rgb(), [0xFF, 0x9F, 0x43]);
         assert_eq!(Accent::Green.rgb(), [0x5B, 0xD9, 0x8C]);
         assert_eq!(Accent::default(), Accent::Teal);
+    }
+
+    #[test]
+    fn sanitize_menjaga_opacity_nan() {
+        let mut s = Settings::default();
+        s.opacity = f32::NAN;
+        s.sanitize();
+        assert_eq!(s.opacity, 0.94);
     }
 
     #[test]

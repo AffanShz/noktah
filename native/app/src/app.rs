@@ -402,6 +402,10 @@ impl Noktah {
         self.settings = baru;
         self.ask_epoch = self.ask_epoch.wrapping_add(1);
         self.custom_accent_input = self.settings.custom_accent_hex.clone().unwrap_or_default();
+        let _ = crate::infrastructure::os::set_autostart(self.settings.start_with_windows);
+        crate::infrastructure::os::set_always_on_top(self.settings.always_on_top);
+        self.reduce_motion = !crate::infrastructure::os::animations_enabled()
+            && !self.settings.force_animation;
 
         if !new_enabled {
             self.calendar_events.clear();

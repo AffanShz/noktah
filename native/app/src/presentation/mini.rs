@@ -607,15 +607,14 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
     } else {
         rect.right() - PAD
     };
-    let slot_right = (right_boundary - 8.0).max(slot_left + 20.0);
-
-    let slot_w = (slot_right - slot_left).max(20.0);
+    let slot_right = right_boundary - 8.0;
+    let slot_w = slot_right - slot_left;
     let slot_x = slot_left;
     let lyr_font_size = LYR_FONT_SIZE * scale;
     let lyr_half_h = mini_lyr_half_h(scale, rect.height());
     let slot_clip = Rect::from_min_max(
         egui::pos2(slot_left, (cy - lyr_half_h).max(rect.top() + 2.0)),
-        egui::pos2(slot_right, (cy + lyr_half_h).min(rect.bottom() - 2.0)),
+        egui::pos2(slot_right.max(slot_left), (cy + lyr_half_h).min(rect.bottom() - 2.0)),
     )
     .intersect(painter.clip_rect());
 
@@ -629,6 +628,9 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
                      slot_w: f32,
                      cy: f32,
                      font: FontId| {
+        if slot_w <= 20.0 {
+            return;
+        }
         let full = painter.layout_no_wrap(text.to_owned(), font.clone(), color);
         let (pos_x, galley) = if full.size().x <= slot_w {
             // Muat utuh: kumpulkan di tengah slot.

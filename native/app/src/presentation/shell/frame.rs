@@ -236,9 +236,12 @@ impl Noktah {
             }
         }
 
-        // Bangun tepat saat debounce input kalender .ics selesai (400 ms).
-        if let Some(at) = self.calendar_debounce_at {
-            let elapsed = at.elapsed();
+        // Bangun tepat saat debounce simpan setelan / catatan / kalender .ics selesai (400 ms).
+        for debounce_at in [self.save_at, self.notes_save_at, self.calendar_debounce_at]
+            .into_iter()
+            .flatten()
+        {
+            let elapsed = debounce_at.elapsed();
             let rem = Duration::from_millis(400)
                 .saturating_sub(elapsed)
                 .max(Duration::from_millis(16));
