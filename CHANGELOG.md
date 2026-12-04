@@ -3,6 +3,22 @@
 Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/),
 versi mengikuti [SemVer](https://semver.org/lang/id/).
 
+## [2.2.0] - 2026-12-05
+
+### Ditambahkan
+- **Romanisasi Kanji Tanpa API Key (`lyrics_client`, `translit`)** — menambahkan pengayaan romaji online *keyless* via Google Translate (`dt=rm`) dengan *batching* sentinel numerik, *fallback* per-baris, serta normalisasi makron/diakritik (`normalize_romaji`) agar lirik Jepang berkanji tetap tampil dalam romaji bersih tanpa memerlukan API key AI.
+- **Pengelolaan API Key di *Settings → AI* (`pages/settings.rs`)** — menambahkan input tersembunyi untuk menyimpan, mengganti, dan menghapus API key secara langsung dari halaman Settings beserta pemulihan otomatis model *default* saat kolom model dikosongkan.
+
+### Diperbaiki
+- **Penghapusan Romaji Campuran Kanji/Kana & Sanitasi Cache (`translit`, `lrc`, `lyrics_client`, `music`, `sync`)** — menolak hasil transliterasi lokal setengah jadi yang masih menyisakan Kanji (`is_clean_romaji`), membersihkan entri romaji kotor dari cache disk lama, menormalkan `romalrc` NetEase, memfilter `is_katakana` dari tanda baca, memvalidasi timestamp `NaN`/`inf`, memperbaiki *fallback* parser AI/LRCLIB/KuGou/NetEase, dan melengkapi terjemahan parsial.
+- **Sinkronisasi Seek & Tampilan Lirik (`sync`, `music`, `render`, `mini`)** — memperbaiki konfirmasi *backward seek* (`abs_diff <= 1500`), membersihkan `seek_at` saat pergantian lagu/idle, mencegah pembesaran lirik intro sebelum aktif, menghilangkan lag 1-frame saat drag *scrubber*, mencegah *cross-fade* lirik mini usang saat panel diciutkan, serta mencegah *overlap* slot lirik pada pill sempit.
+- **Keandalan Setelan & Integrasi OS (`settings`, `theme_preset`, `os`, `frame`, `app`)** — menjaga `opacity` dari nilai `NaN` di `Settings::sanitize`, melengkapi `RECOGNIZED_KEYS` preset tema, memeriksa error `RegDeleteValueW` pada `set_autostart_for`, menyamakan `next_wake` untuk *debounce* simpan setelan/catatan, memicu *fetch* lirik instan saat `lyrics_enabled` dinyalakan, serta menyinkronkan *autostart*, *always-on-top*, `reduce_motion`, dan status lirik saat reset maupun impor setelan (#32).
+
+## [2.1.1] - 2026-11-30
+
+### Diperbaiki
+- **Pemilihan Sesi SMTC & Status Lirik (`music`, `lyrics_client`, `sync`)** — memprioritaskan sesi SMTC pemutar musik aktif, membatalkan *fetch* lirik usang, dan mengirim status `NotFound` secara akurat.
+
 ## [2.1.0] - 2026-11-29
 
 ### Ditambahkan
