@@ -284,14 +284,18 @@ impl ThemePreset {
 
         const RECOGNIZED_KEYS: &[&str] = &[
             "schema_version",
+            "name",
             "accent",
             "custom_accent_hex",
+            "dynamic_accent",
             "glass_effect",
             "opacity",
             "glass_tint_rgb",
             "glass_specular",
             "glass_blur_radius",
             "glass_saturation",
+            "squircle",
+            "ears",
         ];
 
         let has_recognized_key = obj.keys().any(|k| RECOGNIZED_KEYS.contains(&k.as_str()));
@@ -387,6 +391,11 @@ mod tests {
         assert!(ThemePreset::from_json_str("{}").is_err());
         assert!(ThemePreset::from_json_str(r#"{"hello": "world"}"#).is_err());
         assert!(ThemePreset::from_json_str(r#"{"foo": 123, "bar": false}"#).is_err());
+
+        // Accept partial presets containing only appearance/name keys
+        let partial = ThemePreset::from_json_str(r#"{"name":"Minimal","ears":false}"#).unwrap();
+        assert_eq!(partial.name, "Minimal");
+        assert!(!partial.ears);
     }
 
     #[test]
