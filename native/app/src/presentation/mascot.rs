@@ -169,6 +169,11 @@ impl MascotState {
             // Hover dekat maskot (< 42 px): ekspresi tersenyum ceria (^ ^)
             self.is_happy = dist < 42.0;
 
+            // Auto-reset ekspresi terkejut jika kursor diam > 0.8 detik
+            if self.is_surprised && (t - self.last_move_sec) > 0.8 {
+                self.is_surprised = false;
+            }
+
             // Inaktivitas kursor > 45 detik: tidur tenang (- -)
             if t - self.last_move_sec > 45.0 {
                 self.is_sleeping = true;

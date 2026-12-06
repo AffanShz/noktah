@@ -14,7 +14,9 @@ fn secret_path_in(dir: &Path) -> PathBuf {
 #[cfg(windows)]
 pub(crate) fn save_in(dir: &Path, value: &str) -> Result<(), String> {
     use windows::Win32::Foundation::{HLOCAL, LocalFree};
-    use windows::Win32::Security::Cryptography::{CryptProtectData, CRYPT_INTEGER_BLOB};
+    use windows::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
 
     let path = secret_path_in(dir);
     if value.is_empty() {
@@ -34,11 +36,29 @@ pub(crate) fn save_in(dir: &Path, value: &str) -> Result<(), String> {
         };
         let mut blob_out = CRYPT_INTEGER_BLOB::default();
 
-        CryptProtectData(&blob_in, None, None, None, None, 0, &mut blob_out)
-            .map_err(|e| e.to_string())?;
+        CryptProtectData(
+            &blob_in,
+            None,
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut blob_out,
+        )
+        .map_err(|e| e.to_string())?;
 
-        let bytes = std::slice::from_raw_parts(blob_out.pbData, blob_out.cbData as usize).to_vec();
-        let _ = LocalFree(HLOCAL(blob_out.pbData as *mut _));
+        std::ptr::write_bytes(input.as_mut_ptr(), 0, input.len());
+
+        let bytes = if !blob_out.pbData.is_null() && blob_out.cbData > 0 {
+            let v = std::slice::from_raw_parts(blob_out.pbData, blob_out.cbData as usize).to_vec();
+            let _ = LocalFree(HLOCAL(blob_out.pbData as *mut _));
+            v
+        } else {
+            if !blob_out.pbData.is_null() {
+                let _ = LocalFree(HLOCAL(blob_out.pbData as *mut _));
+            }
+            return Err("DPAPI returned empty cipher blob".to_string());
+        };
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
@@ -55,7 +75,9 @@ pub fn save(value: &str) -> Result<(), String> {
 #[cfg(windows)]
 pub fn load() -> String {
     use windows::Win32::Foundation::{HLOCAL, LocalFree};
-    use windows::Win32::Security::Cryptography::{CryptUnprotectData, CRYPT_INTEGER_BLOB};
+    use windows::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
 
     let path = secret_path_in(&crate::infrastructure::store::data_dir());
     let Ok(mut raw) = std::fs::read(path) else {
@@ -72,11 +94,30 @@ pub fn load() -> String {
         };
         let mut blob_out = CRYPT_INTEGER_BLOB::default();
 
-        if CryptUnprotectData(&blob_in, None, None, None, None, 0, &mut blob_out).is_err() {
+        if CryptUnprotectData(
+            &blob_in,
+            None,
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut blob_out,
+        )
+        .is_err()
+        {
             return String::new();
         }
 
-        let bytes = std::slice::from_raw_parts(blob_out.pbData, blob_out.cbData as usize).to_vec();
+        if blob_out.pbData.is_null() || blob_out.cbData == 0 {
+            if !blob_out.pbData.is_null() {
+                let _ = LocalFree(HLOCAL(blob_out.pbData as *mut _));
+            }
+            return String::new();
+        }
+
+        let len = blob_out.cbData as usize;
+        let bytes = std::slice::from_raw_parts(blob_out.pbData, len).to_vec();
+        std::ptr::write_bytes(blob_out.pbData, 0, len);
         let _ = LocalFree(HLOCAL(blob_out.pbData as *mut _));
         String::from_utf8(bytes).unwrap_or_default()
     }

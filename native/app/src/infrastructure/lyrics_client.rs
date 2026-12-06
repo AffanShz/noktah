@@ -62,7 +62,12 @@ fn build_lines_from_cached(cached: &Cached, target_lang: noktah_core::Lang) -> V
         .map(|(i, (time, text))| LrcLine {
             time: *time,
             text: text.clone(),
-            romaji: cached.romaji.get(i).cloned().flatten(),
+            romaji: cached
+                .romaji
+                .get(i)
+                .cloned()
+                .flatten()
+                .filter(|r| translit::is_clean_romaji(r)),
             translation: tr_vec.and_then(|v| v.get(i)).cloned().flatten(),
         })
         .collect()
@@ -216,12 +221,23 @@ impl LyricsHandle {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AiConfigSnapshot {
     pub base_url: String,
     pub model: String,
     pub api_key: String,
     pub keyless: bool,
+}
+
+impl std::fmt::Debug for AiConfigSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AiConfigSnapshot")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key", &if self.api_key.is_empty() { "" } else { "[REDACTED]" })
+            .field("keyless", &self.keyless)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -238,17 +254,18 @@ pub struct Request {
     pub ai: Option<AiConfigSnapshot>,
 }
 
-/// Menambahkan transliterasi offline deterministik Hangul/Kana ke baris yang belum punya romaji.
+/// Menambahkan transliterasi offline deterministik Hangul/Kana ke baris yang belum punya romaji,
+/// sekaligus membersihkan entri romaji kotor yang masih bercampur Kanji/Kana/Hangul.
 pub(crate) fn apply_local_romaji(lines: &mut [LrcLine]) -> bool {
     let mut changed = false;
     for line in lines.iter_mut() {
-        let missing = line
-            .romaji
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_none();
-        if missing {
+        if let Some(existing) = line.romaji.as_deref() {
+            if !translit::is_clean_romaji(existing) {
+                line.romaji = None;
+                changed = true;
+            }
+        }
+        if line.romaji.is_none() {
             if let Some(ro) = translit::transliterate_line(&line.text) {
                 line.romaji = Some(ro);
                 changed = true;
@@ -258,22 +275,46 @@ pub(crate) fn apply_local_romaji(lines: &mut [LrcLine]) -> bool {
     changed
 }
 
-fn needs_ai_romaji(lines: &[LrcLine]) -> bool {
+fn needs_remote_romaji(lines: &[LrcLine]) -> bool {
     lines.iter().any(|l| {
-        let cur = l.romaji.as_deref().unwrap_or(&l.text);
-        translit::contains_cjk_ideograph(cur)
+        translit::needs_transliteration(&l.text)
+            && !l
+                .romaji
+                .as_deref()
+                .map(translit::is_clean_romaji)
+                .unwrap_or(false)
     })
 }
 
 fn needs_ai_translate(lines: &[LrcLine]) -> bool {
-    lines.iter().any(|l| !l.text.trim().is_empty())
-        && !lines.iter().any(|l| {
-            l.translation
+    lines.iter().any(|l| {
+        !l.text.trim().is_empty()
+            && l.translation
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_some()
-        })
+                .unwrap_or("")
+                .is_empty()
+    })
+}
+
+fn strip_list_prefix(line: &str) -> &str {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
+        return rest.trim();
+    }
+    let digit_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len > 0 {
+        let after_digits = &trimmed[digit_len..];
+        if let Some(after_punct) = after_digits
+            .strip_prefix('.')
+            .or_else(|| after_digits.strip_prefix(')'))
+        {
+            if after_punct.starts_with(char::is_whitespace) {
+                return after_punct.trim();
+            }
+        }
+    }
+    trimmed
 }
 
 /// Mem-parse output array string JSON (atau daftar bernomor) dari AI batch enrichment.
@@ -297,16 +338,15 @@ pub(crate) fn parse_batch_ai_response(raw: &str, expected_len: usize) -> Option<
         }
     }
 
+    if trimmed.starts_with('[') {
+        return None;
+    }
+
     let cleaned_lines: Vec<String> = trimmed
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with("```"))
-        .map(|l| {
-            let no_num = l
-                .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ')' || c == '-')
-                .trim();
-            no_num.trim_matches('"').to_string()
-        })
+        .map(|l| strip_list_prefix(l).trim_matches('"').to_string())
         .collect();
     if cleaned_lines.len() == expected_len {
         return Some(cleaned_lines);
@@ -333,9 +373,9 @@ fn ai_enrich_batch(
 
     for chunk in lines.chunks_mut(CHUNK_LEN) {
         if cancelled() {
-            return false;
+            return updated;
         }
-        let need_ro_chunk = want_romaji && needs_ai_romaji(chunk);
+        let need_ro_chunk = want_romaji && needs_remote_romaji(chunk);
         let need_tr_chunk = want_translate && needs_ai_translate(chunk);
         if !need_ro_chunk && !need_tr_chunk {
             continue;
@@ -355,16 +395,18 @@ fn ai_enrich_batch(
             );
             if let Some(items) = call_ai_json_array(agent, &url, ai, &prompt, chunk.len()) {
                 for (line, val) in chunk.iter_mut().zip(items.into_iter()) {
-                    let v = val.trim();
-                    let can_overwrite_romaji = (translit::needs_transliteration(&line.text)
-                        || translit::contains_cjk_ideograph(&line.text))
-                        && line
+                    let clean = translit::normalize_romaji(&val);
+                    let can_overwrite_romaji = translit::needs_transliteration(&line.text)
+                        && !line
                             .romaji
                             .as_deref()
-                            .map(translit::contains_cjk_ideograph)
-                            .unwrap_or(true);
-                    if can_overwrite_romaji && !v.is_empty() && v != line.text.trim() {
-                        line.romaji = Some(v.to_string());
+                            .map(translit::is_clean_romaji)
+                            .unwrap_or(false);
+                    if can_overwrite_romaji
+                        && translit::is_clean_romaji(&clean)
+                        && clean != line.text.trim()
+                    {
+                        line.romaji = Some(clean);
                         updated = true;
                     }
                 }
@@ -372,6 +414,9 @@ fn ai_enrich_batch(
         }
 
         if need_tr_chunk {
+            if cancelled() {
+                return updated;
+            }
             let lang_name = match target_lang {
                 noktah_core::Lang::Id => "natural Indonesian",
                 noktah_core::Lang::En => "natural English",
@@ -387,7 +432,13 @@ fn ai_enrich_batch(
             if let Some(items) = call_ai_json_array(agent, &url, ai, &prompt, chunk.len()) {
                 for (line, val) in chunk.iter_mut().zip(items.into_iter()) {
                     let v = val.trim();
-                    if !v.is_empty() && v != line.text.trim() {
+                    let missing_tr = line
+                        .translation
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .is_empty();
+                    if missing_tr && !v.is_empty() && v != line.text.trim() {
                         line.translation = Some(v.to_string());
                         updated = true;
                     }
@@ -421,6 +472,144 @@ fn call_ai_json_array(
     let json: serde_json::Value = resp.into_body().read_json().ok()?;
     let content = json["choices"][0]["message"]["content"].as_str()?;
     parse_batch_ai_response(content, expected_len)
+}
+
+/// Mengekstrak string romanisasi dari respons JSON Google Translate `dt=rm`.
+pub(crate) fn parse_google_dt_rm(json: &serde_json::Value) -> Option<String> {
+    let segs = json.get(0)?.as_array()?;
+    let mut out = String::new();
+    for seg in segs {
+        if let Some(rm) = seg.get(3).and_then(|v| v.as_str()) {
+            let trimmed = rm.trim();
+            if !trimmed.is_empty() {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(trimmed);
+            }
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn fetch_google_dt_rm(agent: &ureq::Agent, sl: &str, text: &str) -> Option<String> {
+    let url = format!(
+        "https://translate.googleapis.com/translate_a/single?client=gtx&sl={}&tl=en&dt=rm&q={}",
+        sl,
+        urlencode(text)
+    );
+    let resp = agent.get(&url).call().ok()?;
+    let json: serde_json::Value = resp.into_body().read_json().ok()?;
+    parse_google_dt_rm(&json)
+}
+
+/// Romanisasi online tanpa API key via Google Translate `dt=rm` untuk baris berkanji/CJK.
+fn google_romaji_batch(
+    agent: &ureq::Agent,
+    lines: &mut [LrcLine],
+    cancelled: &dyn Fn() -> bool,
+) -> bool {
+    if cfg!(test) {
+        return false;
+    }
+
+    let sl = if lines.iter().any(|l| translit::contains_kana(&l.text)) {
+        "ja"
+    } else if lines.iter().any(|l| translit::contains_hangul(&l.text)) {
+        "ko"
+    } else if lines.iter().any(|l| translit::contains_cjk_ideograph(&l.text)) {
+        "zh-CN"
+    } else {
+        "auto"
+    };
+
+    let targets: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| {
+            translit::contains_cjk_ideograph(&l.text)
+                && !l
+                    .romaji
+                    .as_deref()
+                    .map(translit::is_clean_romaji)
+                    .unwrap_or(false)
+        })
+        .map(|(i, _)| i)
+        .collect();
+
+    if targets.is_empty() {
+        return false;
+    }
+
+    let mut chunks: Vec<Vec<usize>> = Vec::new();
+    let mut cur_chunk: Vec<usize> = Vec::new();
+    let mut cur_enc_len = 0usize;
+    for idx in targets {
+        let enc_len = urlencode(&lines[idx].text).len();
+        if !cur_chunk.is_empty() && (cur_chunk.len() >= 10 || cur_enc_len + enc_len > 1400) {
+            chunks.push(std::mem::take(&mut cur_chunk));
+            cur_enc_len = 0;
+        }
+        cur_chunk.push(idx);
+        cur_enc_len += enc_len;
+    }
+    if !cur_chunk.is_empty() {
+        chunks.push(cur_chunk);
+    }
+
+    let mut updated = false;
+    for chunk in chunks {
+        if cancelled() {
+            return updated;
+        }
+
+        let mut sentinel_num: u32 = 90713;
+        let mut sentinel = sentinel_num.to_string();
+        while chunk.iter().any(|&idx| lines[idx].text.contains(&sentinel)) {
+            sentinel_num += 1;
+            sentinel = sentinel_num.to_string();
+        }
+
+        let joined = chunk
+            .iter()
+            .map(|&idx| lines[idx].text.replace(['\r', '\n'], " "))
+            .collect::<Vec<_>>()
+            .join(&format!("\n{sentinel}\n"));
+
+        if let Some(raw_rm) = fetch_google_dt_rm(agent, sl, &joined) {
+            let parts: Vec<&str> = raw_rm.split(&sentinel).collect();
+            if parts.len() == chunk.len() {
+                for (&idx, part) in chunk.iter().zip(parts.into_iter()) {
+                    let clean = translit::normalize_romaji(part);
+                    if translit::is_clean_romaji(&clean) && clean != lines[idx].text.trim() {
+                        lines[idx].romaji = Some(clean);
+                        updated = true;
+                    }
+                }
+                continue;
+            }
+        }
+
+        // Fallback per-baris jika jumlah pemisah sentinel tidak cocok.
+        for &idx in &chunk {
+            if cancelled() {
+                return updated;
+            }
+            if let Some(raw_rm) = fetch_google_dt_rm(agent, sl, &lines[idx].text) {
+                let clean = translit::normalize_romaji(&raw_rm);
+                if translit::is_clean_romaji(&clean) && clean != lines[idx].text.trim() {
+                    lines[idx].romaji = Some(clean);
+                    updated = true;
+                }
+            }
+        }
+    }
+
+    updated
 }
 
 pub fn spawn(ctx: egui::Context) -> LyricsHandle {
@@ -507,7 +696,26 @@ where
                     continue;
                 }
 
-                let want_ai_ro = req.want_romaji && needs_ai_romaji(&result.lines);
+                if req.want_romaji && needs_remote_romaji(&result.lines) && !result.lines.is_empty() {
+                    if google_romaji_batch(&ai_agent, &mut result.lines, &cancelled) {
+                        let next_cached =
+                            cached_from_result(prev_cached.take(), &result, req.target_lang);
+                        if let Some(dir) = cached_dir.as_deref() {
+                            cache_save_in(dir, &req, &next_cached);
+                        }
+                        prev_cached = Some(next_cached);
+                        if let Ok(newer) = rx_req.try_recv() {
+                            pending = Some(newer);
+                            continue;
+                        }
+                        if !cancelled() {
+                            let _ = tx_result.send(result.clone());
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+
+                let want_ai_ro = req.want_romaji && needs_remote_romaji(&result.lines);
                 let want_ai_tr = req.want_translate && needs_ai_translate(&result.lines);
                 if (want_ai_ro || want_ai_tr) && !result.lines.is_empty() {
                     if let Some(ref ai) = req.ai {
@@ -745,11 +953,20 @@ fn fetch_lrclib(
             ));
         }
 
-        // Prioritas tertinggi: cari kandidat yang punya synced lyrics
+        // Prioritas tertinggi: cari kandidat yang punya synced lyrics valid (bukan tag kosong saja)
         let synced_indices: Vec<usize> = teks
             .iter()
             .enumerate()
-            .filter_map(|(i, (synced, _))| if synced.is_some() { Some(i) } else { None })
+            .filter_map(|(i, (synced, _))| {
+                if synced
+                    .as_deref()
+                    .is_some_and(|raw| !noktah_core::lrc::parse_lrc(raw).is_empty())
+                {
+                    Some(i)
+                } else {
+                    None
+                }
+            })
             .collect();
 
         if !synced_indices.is_empty() {
@@ -858,9 +1075,15 @@ fn fetch_netease(
     let mut ids = Vec::new();
 
     for song in songs {
-        let id = song.get("id")?.as_i64()?;
-        let judul = song.get("name")?.as_str().unwrap_or_default().to_string();
-        let durasi_ms = song.get("duration")?.as_i64().unwrap_or(0);
+        let Some(id) = song.get("id").and_then(|v| v.as_i64()) else {
+            continue;
+        };
+        let judul = song
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let durasi_ms = song.get("duration").and_then(|v| v.as_i64()).unwrap_or(0);
         let durasi = durasi_ms / 1000;
         let mut artis_list = Vec::new();
         if let Some(artists) = song.get("artists").and_then(|a| a.as_array()) {
@@ -960,7 +1183,7 @@ fn fetch_kugou(
         format!("{} - {}", clean_title, req.artist)
     };
     let url = format!(
-        "http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword={}&page=1&pagesize=5",
+        "https://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword={}&page=1&pagesize=5",
         urlencode(&query)
     );
     let json: serde_json::Value = get_json(agent, &url, cancelled)?;
@@ -973,10 +1196,20 @@ fn fetch_kugou(
     let mut hashes = Vec::new();
 
     for song in info {
-        let hash = song.get("hash")?.as_str()?.to_string();
-        let judul = song.get("songname")?.as_str().unwrap_or_default().to_string();
-        let artis = song.get("singername")?.as_str().unwrap_or_default().to_string();
-        let durasi = song.get("duration")?.as_i64().unwrap_or(0);
+        let Some(hash) = song.get("hash").and_then(|v| v.as_str()).map(str::to_string) else {
+            continue;
+        };
+        let judul = song
+            .get("songname")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let artis = song
+            .get("singername")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let durasi = song.get("duration").and_then(|v| v.as_i64()).unwrap_or(0);
 
         kandidat.push(Candidate {
             title: judul,
@@ -990,7 +1223,8 @@ fn fetch_kugou(
     let song_hash = hashes.get(best_idx)?;
 
     let search_lyr_url = format!(
-        "http://lyrics.kugou.com/search?ver=1&man=yes&client=pc&hash={song_hash}"
+        "https://lyrics.kugou.com/search?ver=1&man=yes&client=pc&hash={}",
+        urlencode(song_hash)
     );
     let lyr_json: serde_json::Value = get_json(agent, &search_lyr_url, cancelled)?;
     let candidate = lyr_json.get("candidates")?.as_array()?.first()?;
@@ -998,7 +1232,8 @@ fn fetch_kugou(
     let cand_key = candidate.get("accesskey")?.as_str()?;
 
     let download_url = format!(
-        "http://lyrics.kugou.com/download?ver=1&client=pc&id={cand_id}&accesskey={cand_key}&fmt=lrc&charset=utf8"
+        "https://lyrics.kugou.com/download?ver=1&client=pc&id={cand_id}&accesskey={}&fmt=lrc&charset=utf8",
+        urlencode(cand_key)
     );
     let down_json: serde_json::Value = get_json(agent, &download_url, cancelled)?;
     let b64_content = down_json.get("content")?.as_str()?;
@@ -1023,15 +1258,25 @@ fn decode_base64(input: &str) -> Option<String> {
     let mut bytes = Vec::new();
     let mut buf: u32 = 0;
     let mut bits: u32 = 0;
+    let mut seen_pad = false;
 
     for &b in input.as_bytes() {
+        if matches!(b, b'\r' | b'\n' | b' ') {
+            continue;
+        }
+        if b == b'=' {
+            seen_pad = true;
+            continue;
+        }
+        if seen_pad {
+            return None;
+        }
         let val = match b {
             b'A'..=b'Z' => (b - b'A') as u32,
             b'a'..=b'z' => (b - b'a' + 26) as u32,
             b'0'..=b'9' => (b - b'0' + 52) as u32,
             b'+' => 62,
             b'/' => 63,
-            b'=' | b'\r' | b'\n' | b' ' => continue,
             _ => return None,
         };
         buf = (buf << 6) | val;
@@ -1343,5 +1588,76 @@ mod tests {
         assert_eq!(res3.track_id, "active-track|artist");
         assert_eq!(res3.request_id, 3);
         assert_eq!(res3.lines.len(), 1);
+    }
+
+    #[test]
+    fn test_cache_load_membersihkan_romaji_kotor_dan_apply_local_menolak_kanji() {
+        let dir = std::env::temp_dir().join(format!(
+            "noktah-lyrics-sanitize-{}",
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let req = sample_req(noktah_core::Lang::Id);
+        let key = cache_key(&req);
+        let now_ms = chrono::Local::now().timestamp_millis();
+
+        let poisoned_json = format!(
+            r#"{{"lines":[[10.0,"頭をなでられ君が笑います"],[15.0,"사랑해"],[20.0,"きらきら"]],"synced":true,"provider":"LRCLIB","at":{now_ms},"romaji":["頭onaderare君ga笑imasu","saranghae",null]}}"#
+        );
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{key}.json")), poisoned_json).unwrap();
+
+        let (mut loaded, _) = cache_load_raw_in(&dir, &req).unwrap();
+        assert_eq!(loaded.lines[0].romaji, None);
+        assert_eq!(loaded.lines[1].romaji.as_deref(), Some("saranghae"));
+        assert_eq!(loaded.lines[2].romaji, None);
+
+        assert!(apply_local_romaji(&mut loaded.lines));
+        assert_eq!(loaded.lines[0].romaji, None);
+        assert_eq!(loaded.lines[2].romaji.as_deref(), Some("kirakira"));
+
+        loaded.lines[0].romaji = Some("偶然to夏no魔法".into());
+        assert!(apply_local_romaji(&mut loaded.lines));
+        assert_eq!(loaded.lines[0].romaji, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_google_dt_rm_dan_split_sentinel() {
+        let json = serde_json::json!([
+            [[
+                null,
+                null,
+                null,
+                "Gūzen to natsu no mahō 90713 Atama o naderare kimi ga waraimasu"
+            ]],
+            "ja"
+        ]);
+        let raw = parse_google_dt_rm(&json).unwrap();
+        let parts: Vec<&str> = raw.split("90713").collect();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(
+            translit::normalize_romaji(parts[0]),
+            "Guzen to natsu no maho"
+        );
+        assert_eq!(
+            translit::normalize_romaji(parts[1]),
+            "Atama o naderare kimi ga waraimasu"
+        );
+    }
+
+    #[test]
+    fn test_parse_batch_ai_response_edge_cases_dan_needs_ai_translate_parsial() {
+        assert_eq!(
+            parse_batch_ai_response("1. 1000 miles\n- Halo", 2),
+            Some(vec!["1000 miles".into(), "Halo".into()])
+        );
+        assert_eq!(parse_batch_ai_response("[\n  \"a\",\n  \"b\"\n]", 4), None);
+
+        let mut partial = vec![LrcLine::new(1.0, "一"), LrcLine::new(2.0, "二")];
+        partial[0].translation = Some("Satu".into());
+        assert!(needs_ai_translate(&partial));
+        partial[1].translation = Some("Dua".into());
+        assert!(!needs_ai_translate(&partial));
     }
 }

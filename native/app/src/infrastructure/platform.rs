@@ -23,9 +23,26 @@ use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST, SM_CXSCREEN, SWP_NOACTIVATE,
-    SWP_NOSIZE, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+    GetWindowThreadProcessId, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, SM_CXSCREEN,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
 };
+
+#[cfg(windows)]
+pub(crate) fn find_own_main_window() -> Option<HWND> {
+    let h = unsafe { FindWindowW(None, windows::core::w!("Noktah")) }.ok()?;
+    if h.0.is_null() {
+        return None;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(h, Some(&mut pid));
+    }
+    if pid == std::process::id() {
+        Some(h)
+    } else {
+        None
+    }
+}
 
 /// Jeda minimum antar pemasangan ulang blur-belakang.
 ///
@@ -168,7 +185,7 @@ impl Hover {
             pos: Mutex::new((-1000.0, -1000.0)),
             expanded: AtomicBool::new(false),
             minimal: AtomicBool::new(minimal),
-            through: AtomicBool::new(true),
+            through: AtomicBool::new(false),
             pill_w: AtomicU32::new(193f32.to_bits()),
             ears: AtomicBool::new(false),
             cur: Mutex::new((0.0, 0.0, 0.0, 0.0)),
@@ -178,7 +195,7 @@ impl Hover {
             hwnd: Mutex::new(None),
             #[cfg(windows)]
             last_region: Mutex::new(None),
-            scale: AtomicU32::new(100),
+            scale: AtomicU32::new(96),
             minimal_mix: AtomicU32::new(0.0f32.to_bits()),
             open_w: AtomicU32::new(layout::OPEN_W.to_bits()),
             open_h: AtomicU32::new(layout::OPEN_H.to_bits()),
@@ -322,12 +339,12 @@ pub fn center_window_on_monitor(hwnd: HWND, monitor: windows::Win32::Graphics::G
         let x = work.left + ((work.right - work.left) - width) / 2;
         let _ = SetWindowPos(
             hwnd,
-            HWND_TOPMOST,
+            None,
             x,
             work.top,
             0,
             0,
-            SWP_NOSIZE | SWP_NOACTIVATE,
+            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
         );
     }
 }
@@ -455,8 +472,14 @@ fn set_region(hwnd: HWND, rect: egui::Rect, scale: f32, margin: f32) -> bool {
         if rgn.is_invalid() {
             return false;
         }
-        // SetWindowRgn mengambil alih kepemilikan region; jangan dihapus.
-        SetWindowRgn(hwnd, rgn, true) != 0
+        // SetWindowRgn mengambil alih kepemilikan hanya jika sukses (nonzero);
+        // bila gagal, pemanggil wajib membebaskan HRGN agar tidak bocor.
+        if SetWindowRgn(hwnd, rgn, true) != 0 {
+            true
+        } else {
+            let _ = windows::Win32::Graphics::Gdi::DeleteObject(rgn);
+            false
+        }
     }
 }
 
@@ -532,9 +555,6 @@ pub fn sync_region(_hover: &Hover, _shape: egui::Rect, _scale: f32) {}
 /// manusia, dan tanpa perlu mengganti window procedure milik winit.
 #[cfg(windows)]
 pub fn set_click_through(hover: &Hover, through: bool) {
-    if hover.through.swap(through, Ordering::Relaxed) == through {
-        return;
-    }
     let hwnd = match hover.hwnd.lock() {
         Ok(guard) => match *guard {
             Some(h) => HWND(h as *mut core::ffi::c_void),
@@ -542,6 +562,9 @@ pub fn set_click_through(hover: &Hover, through: bool) {
         },
         Err(_) => return,
     };
+    if hover.through.swap(through, Ordering::Relaxed) == through {
+        return;
+    }
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let flag = WS_EX_TRANSPARENT.0 as isize;
@@ -568,6 +591,10 @@ pub fn spawn_watcher(ctx: Context, minimal: bool) -> Arc<Hover> {
             .stack_size(256 * 1024)
             .spawn(move || {
                 let mut last_near = false;
+            let mut last_idx_check = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(5))
+                .unwrap_or_else(std::time::Instant::now);
+            let mut cached_idx_mon: Option<windows::Win32::Graphics::Gdi::HMONITOR> = None;
                 let mut last_cursor_pos: Option<(f32, f32)> = None;
                 let mut hwnd: Option<HWND> = None;
                 let mut last_width: Option<i32> = None;
@@ -588,37 +615,34 @@ pub fn spawn_watcher(ctx: Context, minimal: bool) -> Arc<Hover> {
                 std::thread::sleep(jeda);
 
                 if hwnd.is_none() {
-                    match unsafe { FindWindowW(None, windows::core::w!("Noktah")) } {
-                        Ok(h) => {
-                            // Pastikan ini jendela utama, bukan jendela lain
-                            // yang kebetulan berjudul sama: ukurannya harus
-                            // selebar jendela notch.
-                            let mut cek = RECT::default();
-                            if unsafe { GetWindowRect(h, &mut cek) }.is_err()
-                                || (cek.right - cek.left) < 300
-                            {
-                                continue;
-                            }
-                            hwnd = Some(h);
-                            if let Ok(mut slot) = hover_thread.hwnd.lock() {
-                                *slot = Some(h.0 as isize);
-                            }
-                            // Sejak detik pertama jendela ditemukan, pastikan
-                            // DWM mengomposit alpha per pikselnya (paksa, tanpa
-                            // menunggu jeda).
-                            unsafe {
-                                force_alpha_visible(h);
-                                let style = GetWindowLongPtrW(h, GWL_EXSTYLE);
-                                SetWindowLongPtrW(
-                                    h,
-                                    GWL_EXSTYLE,
-                                    style | WS_EX_NOACTIVATE.0 as isize,
-                                );
-                            }
-                            center_window(h);
-                            last_width = Some(cek.right - cek.left);
+                    if let Some(h) = find_own_main_window() {
+                        let mut cek = RECT::default();
+                        if unsafe { GetWindowRect(h, &mut cek) }.is_err()
+                            || (cek.right - cek.left) < 300
+                        {
+                            continue;
                         }
-                        Err(_) => continue,
+                        hwnd = Some(h);
+                        if let Ok(mut slot) = hover_thread.hwnd.lock() {
+                            *slot = Some(h.0 as isize);
+                        }
+                        if let Ok(mut reg) = hover_thread.last_region.lock() {
+                            *reg = None;
+                        }
+                        hover_thread.through.store(false, Ordering::Relaxed);
+                        unsafe {
+                            force_alpha_visible(h);
+                            let style = GetWindowLongPtrW(h, GWL_EXSTYLE);
+                            SetWindowLongPtrW(
+                                h,
+                                GWL_EXSTYLE,
+                                style | WS_EX_NOACTIVATE.0 as isize,
+                            );
+                        }
+                        center_window(h);
+                        last_width = Some(cek.right - cek.left);
+                    } else {
+                        continue;
                     }
                 }
                 let Some(h) = hwnd else { continue };
@@ -664,9 +688,16 @@ pub fn spawn_watcher(ctx: Context, minimal: bool) -> Arc<Hover> {
                         ctx.request_repaint();
                     }
                 } else {
-                    // Mode Index (mode >= 2): index monitor tetap (mode - 2)
-                    let idx = (mode - 2) as usize;
-                    let target_mon = monitor_by_index(idx).unwrap_or_else(primary_monitor);
+                    // Mode Index (mode >= 2): index monitor tetap (mode - 2), cache enumerasi tiap 1 detik
+                    if last_mode != mode
+                        || cached_idx_mon.is_none()
+                        || last_idx_check.elapsed() >= std::time::Duration::from_secs(1)
+                    {
+                        let idx = (mode - 2) as usize;
+                        cached_idx_mon = Some(monitor_by_index(idx).unwrap_or_else(primary_monitor));
+                        last_idx_check = std::time::Instant::now();
+                    }
+                    let target_mon = cached_idx_mon.unwrap_or_else(primary_monitor);
                     if last_mode != mode || last_monitor_h != Some(target_mon.0 as isize) {
                         last_monitor_h = Some(target_mon.0 as isize);
                         center_window_on_monitor(h, target_mon);
@@ -686,6 +717,10 @@ pub fn spawn_watcher(ctx: Context, minimal: bool) -> Arc<Hover> {
                     if let Ok(mut slot) = hover_thread.hwnd.lock() {
                         *slot = None;
                     }
+                    if let Ok(mut reg) = hover_thread.last_region.lock() {
+                        *reg = None;
+                    }
+                    hover_thread.through.store(false, Ordering::Relaxed);
                     continue;
                 }
 
@@ -736,7 +771,7 @@ pub fn spawn_watcher(ctx: Context, minimal: bool) -> Arc<Hover> {
                 // Repaint jika kursor dekat notch, status berubah, atau kursor bergerak untuk gaze tracking
                 let zone = if expanded { shape } else { shape.expand(24.0) };
                 let near = zone.contains(cursor);
-                if near || near != last_near || cursor_moved {
+                if near != last_near || ((near || expanded) && cursor_moved) {
                     ctx.request_repaint();
                 }
                 last_near = near;

@@ -764,24 +764,27 @@ impl Settings {
     /// Membetulkan nilai yang tidak masuk akal setelah dibaca dari disk.
     pub fn sanitize(&mut self) {
 
-        self.opacity = self.opacity.clamp(0.5, 1.0);
+        self.opacity = clamp_finite(self.opacity, 0.5, 1.0, 0.94);
         self.lyric_offset_ms = self.lyric_offset_ms.clamp(-10_000, 10_000);
         self.focus_minutes = self.focus_minutes.clamp(1, 180);
         self.break_minutes = self.break_minutes.clamp(1, 60);
+        self.hover_delay_ms = self.hover_delay_ms.clamp(0, 2000);
         if self.model.trim().is_empty() {
             self.model = self.provider.default_model().into();
+        } else {
+            self.model = self.model.trim().to_string();
         }
         if self.base_url.trim().is_empty() {
             self.base_url = self.provider.base_url().into();
+        } else {
+            self.base_url = self.base_url.trim().to_string();
         }
         if self.city.trim().is_empty() {
             self.city = "Jakarta".into();
-        }
-        self.glass_specular = if self.glass_specular.is_finite() {
-            self.glass_specular.clamp(0.0, 1.0)
         } else {
-            0.0
-        };
+            self.city = self.city.trim().to_string();
+        }
+        self.glass_specular = clamp_finite(self.glass_specular, 0.0, 1.0, 0.0);
         self.glass_blur_radius = self.glass_blur_radius.clamp(1, 5);
         self.glass_saturation = clamp_finite(self.glass_saturation, 0.8, 2.0, 1.35);
         self.mini_font_scale = self.clamped_mini_font_scale();
@@ -795,7 +798,17 @@ impl Settings {
         }
         if self.theme_preset.trim().is_empty() {
             self.theme_preset = "obsidian".into();
+        } else {
+            self.theme_preset = self.theme_preset.trim().to_string();
         }
+    }
+}
+
+fn clamp_finite(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback
     }
 }
 
@@ -1008,6 +1021,14 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_menjaga_opacity_nan() {
+        let mut s = Settings::default();
+        s.opacity = f32::NAN;
+        s.sanitize();
+        assert_eq!(s.opacity, 0.94);
+    }
+
+    #[test]
     fn ganti_penyedia_menimpa_model_dan_url() {
         let mut s = Settings::default();
         s.switch_provider(Provider::Groq);
@@ -1142,13 +1163,5 @@ mod tests {
         assert!(!legacy.lyrics_romaji);
         assert!(!legacy.lyrics_translate);
         assert_eq!(legacy.lyrics_translate_lang, LyricTranslateTarget::App);
-    }
-}
-
-fn clamp_finite(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
-    if value.is_finite() {
-        value.clamp(min, max)
-    } else {
-        fallback
     }
 }

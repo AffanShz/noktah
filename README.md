@@ -33,21 +33,21 @@ Saat minimized, notch menyusut menjadi garis tipis (pill) yang dinamis:
 
 ## Fitur Utama
 
-### 1. Maskot Noki & Universal Gaze Tracking
-- **Noki si Blob Ungu**: Karakter maskot interaktif yang hidup di notch dan baris minimized.
-- **Universal Gaze Tracking**: Bola mata Noki bereaksi dinamis melirik ke elemen yang sedang aktif — memperhatikan lirik lagu yang sedang bergulir, melirik kursor mouse saat mendekat, mengamati tombol saat di-hover, atau siaga saat ada notifikasi.
-- **Ekspresi Kontekstual**: Tidur saat santai/idle, fokus saat musik diputar, dan waspada saat menunggu izin Claude Code.
+### 1. Maskot Noki & Gaze Tracking
+- **Noki si Maskot Interaktif**: Karakter maskot yang hidup di halaman Agent dan baris minimized (berwarna putih/slate saat idle, ungu saat memproses prompt, toska saat selesai, dan merah saat error).
+- **Gaze Tracking**: Bola mata Noki bereaksi dinamis mengikuti kursor mouse saat mendekat, tersenyum saat di-hover, terkejut saat kursor bergerak cepat, serta tertidur tenang saat idle > 45 detik.
+- **Ekspresi Kontekstual**: Bergetar tekun saat mengeksekusi tool dan waspada saat menunggu izin Claude Code.
 
 ### 2. Musik & Lirik Cerdas
 - **Integrasi Windows SMTC**: Terhubung otomatis dengan aplikasi pemutar media apa pun di Windows melalui API System Media Transport Controls (SMTC) tanpa plugin, login, atau token tambahan.
-- **Slot Lirik Dinamis**: Pada baris minimized, lirik bergulir halus secara elastis bolak-balik tanpa menabrak kontrol media maupun maskot Noki.
+- **Slot Lirik Dinamis**: Pada baris minimized, lirik aktif ditampilkan rapi dengan pemotongan adaptif (`...`) tanpa menabrak kontrol media maupun maskot Noki.
 - **Fallback Multi-Provider & Lirik Polos**: Mencari lirik tersinkronisasi (LRC) secara berjenjang. Bila lirik tersinkron tidak tersedia, Noktah otomatis menampilkan lirik polos (plain text) per baris agar teks lagu tetap dapat dibaca.
 - **Seekable Lyrics**: Klik pada baris lirik di panel musik untuk langsung melompat (seek) ke bagian lagu tersebut.
 
 ### 3. Jendela Setelan Mandiri (Secondary Viewport)
 - **Viewport Sekunder Native**: Jendela Setelan hadir dalam jendela mandiri terpisah yang elegan melalui teknologi *eframe secondary viewport*.
 - **Always-on-Top & Independen**: Membuka dan mengubah setelan tidak lagi menutup notch utama, sehingga perubahan konfigurasi pill atau tema dapat langsung dipantau secara real-time.
-- **Navigasi Tab Terstruktur**: Tata letak rapi untuk Umum, Tampilan, Baris Minimized, Musik & Lirik, AI, Kuota, dan Informasi Aplikasi.
+- **Navigasi Tab Terstruktur**: Tata letak rapi untuk Umum, Layar, Tampilan, Musik & Lirik, Tugas, Pomodoro, AI, dan Tentang Aplikasi.
 
 ### 4. Integrasi Claude Code & Persetujuan Cepat
 - **Halaman Agent**: Menerima permintaan izin (*permission request*) dari Claude Code secara instan melalui named pipe `noktah-hook.exe`.
@@ -83,12 +83,12 @@ Saat notch tertutup, tampilannya menyusut menjadi kapsul ramping (pill). Kamu da
 
 | Preset | Isinya |
 | --- | --- |
-| **Standar** | Sampul, judul, waveform, progres, jam, agent/Noki |
-| **Mode Lirik** | Sampul, lirik dinamis, waveform, progres, agent/Noki |
+| **Standar** | Mode ringkas tanpa lirik (`[sampul][waveform][Noki]`), progres, dan kontrol dasar |
+| **Mode Lirik** | Sampul, lirik dinamis, waveform, progres, dan agent/Noki |
 | **Fokus Lirik** | Lirik dinamis dan progres lagu |
-| **Lengkap** | Seluruh elemen preset menyala bersamaan |
+| **Lengkap** | Seluruh elemen preset (termasuk judul, kontrol, dan jam) menyala bersamaan |
 
-*Catatan: Indikator CPU dan RAM memiliki sakelar independen di luar preset.*
+*Catatan: Indikator CPU dan RAM memiliki sakelar independen saat tampilan lirik aktif.*
 
 ## Unduh & Pemasangan
 

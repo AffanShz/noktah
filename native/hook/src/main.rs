@@ -4,28 +4,38 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "console")]
 
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::io::{stdin, stdout, IsTerminal, Read, Write};
+#[cfg(windows)]
 use windows::core::{HSTRING, PCWSTR, PWSTR};
+#[cfg(windows)]
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
     GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL,
 };
+#[cfg(windows)]
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+#[cfg(windows)]
 use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+#[cfg(windows)]
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile as ReadFileOverlapped, WriteFile as WriteFileOverlapped,
     FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
 };
+#[cfg(windows)]
 use windows::Win32::System::IO::{
     CancelIoEx, GetOverlappedResult, OVERLAPPED,
 };
+#[cfg(windows)]
 use windows::Win32::System::Pipes::WaitNamedPipeW;
+#[cfg(windows)]
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, OpenProcessToken, WaitForSingleObject,
 };
 
 /// Menghasilkan nama pipe unik per-user session.
+#[cfg(windows)]
 fn get_user_pipe_name() -> String {
     unsafe {
         let mut token = HANDLE::default();
@@ -65,78 +75,118 @@ fn get_user_pipe_name() -> String {
     format!(r"\\.\pipe\noktah-{}", username)
 }
 
-/// Menulis buffer ke named pipe secara overlapped dengan timeout opsional.
+/// Menulis seluruh buffer ke named pipe secara overlapped dengan timeout per chunk.
+#[cfg(windows)]
 unsafe fn write_exact_overlapped(pipe: HANDLE, data: &[u8], timeout_ms: u32) -> bool {
     let event = match CreateEventW(None, true, false, PCWSTR::null()) {
         Ok(h) => h,
         Err(_) => return false,
     };
 
-    let mut ol = OVERLAPPED::default();
-    ol.hEvent = event;
+    let mut offset = 0usize;
+    let mut ok_all = true;
 
-    let mut written = 0u32;
-    let ok = WriteFileOverlapped(
-        pipe,
-        Some(data),
-        Some(&mut written),
-        Some(&mut ol),
-    );
+    while offset < data.len() {
+        let mut ol = OVERLAPPED::default();
+        ol.hEvent = event;
 
-    let res = if ok.is_ok() {
-        true
-    } else if GetLastError() == ERROR_IO_PENDING {
-        let wait_res = WaitForSingleObject(event, timeout_ms);
-        if wait_res.0 == 0 {
-            GetOverlappedResult(pipe, &ol, &mut written, false).is_ok()
-                && written as usize == data.len()
+        let mut written = 0u32;
+        let chunk = &data[offset..];
+        let ok = WriteFileOverlapped(
+            pipe,
+            Some(chunk),
+            Some(&mut written),
+            Some(&mut ol),
+        );
+
+        let n = if ok.is_ok() {
+            written as usize
+        } else if GetLastError() == ERROR_IO_PENDING {
+            let wait_res = WaitForSingleObject(event, timeout_ms);
+            if wait_res.0 == 0 {
+                if GetOverlappedResult(pipe, &ol, &mut written, false).is_ok() {
+                    written as usize
+                } else {
+                    0
+                }
+            } else {
+                let _ = CancelIoEx(pipe, Some(&ol));
+                let mut _dummy = 0u32;
+                let _ = GetOverlappedResult(pipe, &ol, &mut _dummy, true);
+                ok_all = false;
+                break;
+            }
         } else {
-            let _ = CancelIoEx(pipe, Some(&ol));
-            false
+            ok_all = false;
+            break;
+        };
+
+        if n == 0 {
+            ok_all = false;
+            break;
         }
-    } else {
-        false
-    };
+        offset += n;
+    }
 
     let _ = CloseHandle(event);
-    res
+    ok_all && offset == data.len()
 }
 
-/// Membaca buffer dari named pipe secara overlapped dengan timeout tertentu.
+/// Membaca tepat seluruh buffer dari named pipe secara overlapped dengan timeout tertentu.
+#[cfg(windows)]
 unsafe fn read_exact_overlapped(pipe: HANDLE, buf: &mut [u8], timeout_ms: u32) -> bool {
     let event = match CreateEventW(None, true, false, PCWSTR::null()) {
         Ok(h) => h,
         Err(_) => return false,
     };
 
-    let mut ol = OVERLAPPED::default();
-    ol.hEvent = event;
+    let mut offset = 0usize;
+    let mut ok_all = true;
 
-    let mut read_bytes = 0u32;
-    let ok = ReadFileOverlapped(
-        pipe,
-        Some(buf),
-        Some(&mut read_bytes),
-        Some(&mut ol),
-    );
+    while offset < buf.len() {
+        let mut ol = OVERLAPPED::default();
+        ol.hEvent = event;
 
-    let res = if ok.is_ok() {
-        read_bytes as usize == buf.len()
-    } else if GetLastError() == ERROR_IO_PENDING {
-        let wait_res = WaitForSingleObject(event, timeout_ms);
-        if wait_res.0 == 0 {
-            GetOverlappedResult(pipe, &ol, &mut read_bytes, false).is_ok()
-                && read_bytes as usize == buf.len()
+        let mut read_bytes = 0u32;
+        let chunk = &mut buf[offset..];
+        let ok = ReadFileOverlapped(
+            pipe,
+            Some(chunk),
+            Some(&mut read_bytes),
+            Some(&mut ol),
+        );
+
+        let n = if ok.is_ok() {
+            read_bytes as usize
+        } else if GetLastError() == ERROR_IO_PENDING {
+            let wait_res = WaitForSingleObject(event, timeout_ms);
+            if wait_res.0 == 0 {
+                if GetOverlappedResult(pipe, &ol, &mut read_bytes, false).is_ok() {
+                    read_bytes as usize
+                } else {
+                    0
+                }
+            } else {
+                let _ = CancelIoEx(pipe, Some(&ol));
+                let mut _dummy = 0u32;
+                let _ = GetOverlappedResult(pipe, &ol, &mut _dummy, true);
+                ok_all = false;
+                break;
+            }
         } else {
-            let _ = CancelIoEx(pipe, Some(&ol));
-            false
+            ok_all = false;
+            break;
+        };
+
+        if n == 0 {
+            ok_all = false;
+            break;
         }
-    } else {
-        false
-    };
+        offset += n;
+    }
 
     let _ = CloseHandle(event);
-    res
+    ok_all && offset == buf.len()
 }
 
 fn print_help() {
@@ -203,12 +253,7 @@ pub fn build_payload_from_args(
     stdin_payload: serde_json::Value,
 ) -> Option<serde_json::Value> {
     let actual_args = if !args.is_empty()
-        && (args[0].ends_with("noktah-hook")
-            || args[0].ends_with("noktah-hook.exe")
-            || (args.len() > 1
-                && !args[0].starts_with('-')
-                && !args[0].starts_with('/')
-                && (args[0].contains('/') || args[0].contains('\\'))))
+        && (args[0].ends_with("noktah-hook") || args[0].ends_with("noktah-hook.exe"))
     {
         &args[1..]
     } else {
@@ -318,7 +363,7 @@ pub fn build_payload_from_args(
                 if i + 1 < actual_args.len() {
                     if let Ok(p) = actual_args[i + 1].parse::<f32>() {
                         if p.is_finite() {
-                            let norm = if p > 1.0 && p <= 100.0 { p / 100.0 } else { p };
+                            let norm = if p > 1.0 { p / 100.0 } else { p };
                             options_tile_progress = Some(norm.clamp(0.0, 1.0));
                         }
                     }
@@ -334,7 +379,11 @@ pub fn build_payload_from_args(
             "--pin-mini" => {
                 options_tile_pin_mini = Some(true);
             }
-            pos if !pos.starts_with('-') => {
+            pos if !pos.starts_with('-')
+                || (options_event.is_some()
+                    && pos.starts_with('-')
+                    && !pos.starts_with("--")
+                    && pos.chars().nth(1).is_some_and(|c| c.is_ascii_digit())) => {
                 if options_event.is_none() {
                     options_event = Some(pos.to_string());
                 } else {
@@ -486,11 +535,16 @@ pub fn build_payload_from_args(
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cli_args = if args.len() > 1 { &args[1..] } else { &[] };
+    if cli_args.iter().any(|a| a == "--help" || a == "-h" || a == "/?") {
+        print_help();
+        return;
+    }
+
     let is_stdin_piped = !stdin().is_terminal();
     let stdin_payload: serde_json::Value = if is_stdin_piped {
         let mut stdin_bytes = Vec::new();
-        let _ = stdin().read_to_end(&mut stdin_bytes);
-        if !stdin_bytes.is_empty() {
+        let _ = stdin().take(2 * 1024 * 1024 + 1).read_to_end(&mut stdin_bytes);
+        if stdin_bytes.len() <= 2 * 1024 * 1024 && !stdin_bytes.is_empty() {
             serde_json::from_slice(&stdin_bytes).unwrap_or_else(|_| serde_json::json!({}))
         } else {
             serde_json::json!({})
@@ -520,86 +574,95 @@ fn main() {
         .to_lowercase();
     let is_permission_request = matches!(ev.as_str(), "permissionrequest" | "permission" | "approval" | "ask");
 
-    let serialized_payload = match serde_json::to_vec(&payload) {
-        Ok(v) => v,
-        Err(_) => std::process::exit(0),
-    };
-
-    let pipe_name = get_user_pipe_name();
-    let pipe_w = HSTRING::from(&pipe_name);
-
-    // 2. Hubungkan ke Named Pipe Noktah dengan fail-fast
-    let mut handle = unsafe {
-        CreateFileW(
-            PCWSTR(pipe_w.as_ptr()),
-            GENERIC_READ.0 | GENERIC_WRITE.0,
-            Default::default(),
-            None,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
-            HANDLE::default(),
-        )
-    };
-
-    if handle.is_err() || handle.as_ref().unwrap().is_invalid() {
-        let err = unsafe { GetLastError() };
-        if err == ERROR_PIPE_BUSY {
-            // Tunggu maksimal 25ms jika pipe sedang sibuk sesaat
-            let _ = unsafe { WaitNamedPipeW(PCWSTR(pipe_w.as_ptr()), 25) };
-            handle = unsafe {
-                CreateFileW(
-                    PCWSTR(pipe_w.as_ptr()),
-                    GENERIC_READ.0 | GENERIC_WRITE.0,
-                    Default::default(),
-                    None,
-                    OPEN_EXISTING,
-                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
-                    HANDLE::default(),
-                )
-            };
-        }
-    }
-
-    // FAIL-SAFE: Jika Noktah tidak aktif / pipe tidak ditemukan, silent exit 0 (fail-open)
-    let pipe = match handle {
-        Ok(h) if !h.is_invalid() => h,
-        _ => std::process::exit(0),
-    };
-
-    // 3. Kirim Frame Permintaan: 4 byte panjang + payload UTF-8 JSON
-    let len_prefix = (serialized_payload.len() as u32).to_le_bytes();
-    let write_ok = unsafe {
-        write_exact_overlapped(pipe, &len_prefix, 2000)
-            && write_exact_overlapped(pipe, &serialized_payload, 5000)
-    };
-
-    if !write_ok {
-        unsafe { let _ = CloseHandle(pipe); }
+    #[cfg(not(windows))]
+    {
+        let _ = (&payload, is_permission_request);
         std::process::exit(0);
     }
 
-    // 4. Baca Frame Jawaban:
-    // - Untuk event biasa: timeout 150ms (hanya menunggu ACK 0-byte)
-    // - Untuk PermissionRequest: timeout 110 detik (menunggu keputusan user di GUI Notch)
-    let timeout_ms = if is_permission_request { 110_000 } else { 150 };
+    #[cfg(windows)]
+    {
+        let serialized_payload = match serde_json::to_vec(&payload) {
+            Ok(v) if v.len() <= 2 * 1024 * 1024 => v,
+            _ => std::process::exit(0),
+        };
 
-    let mut resp_len_buf = [0u8; 4];
-    let read_len_ok = unsafe { read_exact_overlapped(pipe, &mut resp_len_buf, timeout_ms) };
+        let pipe_name = get_user_pipe_name();
+        let pipe_w = HSTRING::from(&pipe_name);
 
-    if read_len_ok {
-        let resp_len = u32::from_le_bytes(resp_len_buf) as usize;
-        if resp_len > 0 && resp_len <= 10 * 1024 * 1024 {
-            let mut resp_buf = vec![0u8; resp_len];
-            let read_data_ok = unsafe { read_exact_overlapped(pipe, &mut resp_buf, 5000) };
-            if read_data_ok {
-                let _ = stdout().write_all(&resp_buf);
-                let _ = stdout().flush();
+        // 2. Hubungkan ke Named Pipe Noktah dengan fail-fast
+        let mut handle = unsafe {
+            CreateFileW(
+                PCWSTR(pipe_w.as_ptr()),
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                Default::default(),
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+                HANDLE::default(),
+            )
+        };
+
+        if handle.is_err() || handle.as_ref().unwrap().is_invalid() {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_PIPE_BUSY {
+                // Tunggu maksimal 25ms jika pipe sedang sibuk sesaat
+                let _ = unsafe { WaitNamedPipeW(PCWSTR(pipe_w.as_ptr()), 25) };
+                handle = unsafe {
+                    CreateFileW(
+                        PCWSTR(pipe_w.as_ptr()),
+                        GENERIC_READ.0 | GENERIC_WRITE.0,
+                        Default::default(),
+                        None,
+                        OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+                        HANDLE::default(),
+                    )
+                };
             }
         }
-    }
 
-    unsafe { let _ = CloseHandle(pipe); }
-    std::process::exit(0);
+        // FAIL-SAFE: Jika Noktah tidak aktif / pipe tidak ditemukan, silent exit 0 (fail-open)
+        let pipe = match handle {
+            Ok(h) if !h.is_invalid() => h,
+            _ => std::process::exit(0),
+        };
+
+        // 3. Kirim Frame Permintaan: 4 byte panjang + payload UTF-8 JSON
+        let len_prefix = (serialized_payload.len() as u32).to_le_bytes();
+        let write_ok = unsafe {
+            write_exact_overlapped(pipe, &len_prefix, 2000)
+                && write_exact_overlapped(pipe, &serialized_payload, 5000)
+        };
+
+        if !write_ok {
+            unsafe { let _ = CloseHandle(pipe); }
+            std::process::exit(0);
+        }
+
+        // 4. Baca Frame Jawaban:
+        // - Untuk event biasa: timeout 150ms (hanya menunggu ACK 0-byte)
+        // - Untuk PermissionRequest: timeout 110 detik (menunggu keputusan user di GUI Notch)
+        let timeout_ms = if is_permission_request { 110_000 } else { 150 };
+
+        let mut resp_len_buf = [0u8; 4];
+        let read_len_ok = unsafe { read_exact_overlapped(pipe, &mut resp_len_buf, timeout_ms) };
+
+        if read_len_ok {
+            let resp_len = u32::from_le_bytes(resp_len_buf) as usize;
+            if resp_len > 0 && resp_len <= 10 * 1024 * 1024 {
+                let mut resp_buf = vec![0u8; resp_len];
+                let read_data_ok = unsafe { read_exact_overlapped(pipe, &mut resp_buf, 5000) };
+                if read_data_ok {
+                    let _ = stdout().write_all(&resp_buf);
+                    let _ = stdout().flush();
+                }
+            }
+        }
+
+        unsafe { let _ = CloseHandle(pipe); }
+        std::process::exit(0);
+    }
 }
 
 #[cfg(test)]

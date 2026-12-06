@@ -29,41 +29,50 @@ impl LrcLine {
 
 /// Membaca `mm:ss`, `mm:ss.ff`, atau `mm:ss:fff` menjadi detik.
 fn parse_stamp(inner: &str) -> Option<f64> {
-    let mut parts = inner.split([':', '.']);
-    let menit: f64 = parts.next()?.trim().parse().ok()?;
-    let detik: f64 = parts.next()?.trim().parse().ok()?;
-    if menit < 0.0 || detik < 0.0 || detik >= 60.0 {
+    let (menit_raw, rest) = inner.trim().split_once(':')?;
+    let menit: u64 = menit_raw.trim().parse().ok()?;
+    let (detik_raw, frac_raw) = match rest.split_once(['.', ':']) {
+        Some((d, f)) => (d, Some(f)),
+        None => (rest, None),
+    };
+    let detik: f64 = detik_raw.trim().parse().ok()?;
+    if !detik.is_finite() || !(0.0..60.0).contains(&detik) {
         return None;
     }
 
-    let pecahan = match parts.next() {
+    let pecahan = match frac_raw {
         Some(f) => {
-            let digits: String = f.trim().chars().take(3).collect();
-            if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+            let f_trim = f.trim();
+            if f_trim.is_empty() || !f_trim.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
-            // "5" = 0.5 detik, "05" = 0.05, "500" = 0.5
+            let digits: String = f_trim.chars().take(3).collect();
             let padded = format!("{digits:0<3}");
             padded.parse::<f64>().ok()? / 1000.0
         }
         None => 0.0,
     };
 
-    Some(menit * 60.0 + detik + pecahan)
+    let total = (menit as f64) * 60.0 + detik + pecahan;
+    total.is_finite().then_some(total)
 }
 
-/// Membuang semua kelompok `[...]` yang tersisa di dalam teks.
+/// Membuang semua kelompok `[...]` yang tertutup rapi di dalam teks.
 fn strip_brackets(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut depth = 0usize;
-    for c in input.chars() {
-        match c {
-            '[' => depth += 1,
-            ']' => depth = depth.saturating_sub(1),
-            _ if depth == 0 => out.push(c),
-            _ => {}
+    let mut rest = input;
+    while let Some(open) = rest.find('[') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find(']') {
+            rest = &after_open[close + 1..];
+        } else {
+            // Kurung '[' tanpa penutup ']': pertahankan apa adanya agar teks tidak terhapus habis.
+            out.push('[');
+            rest = after_open;
         }
     }
+    out.push_str(rest);
     out
 }
 
@@ -76,6 +85,7 @@ pub fn parse_lrc(raw: &str) -> Vec<LrcLine> {
 
         // Hanya timestamp di awal baris yang dihitung sebagai waktu.
         loop {
+            rest = rest.trim_start();
             if !rest.starts_with('[') {
                 break;
             }
@@ -140,7 +150,12 @@ pub fn active_line(lines: &[LrcLine], position_ms: i64) -> Option<usize> {
 /// Baris dianggap aktif saat `posisi + offset >= waktu baris`, jadi untuk
 /// mendarat tepat di baris itu posisinya harus `waktu - offset`.
 pub fn seek_target_ms(line_time_sec: f64, offset_ms: i64) -> i64 {
-    (line_time_sec * 1000.0).round() as i64 - offset_ms
+    if !line_time_sec.is_finite() {
+        return 0;
+    }
+    let ms = (line_time_sec * 1000.0).round();
+    let base = ms.clamp(i64::MIN as f64, i64::MAX as f64) as i64;
+    base.saturating_sub(offset_ms).max(0)
 }
 
 /// Menyelaraskan LRC sekunder (`romalrc` atau `tlyric`) ke daftar baris utama
@@ -171,7 +186,10 @@ pub fn align_secondary_lrc(primary: &mut [LrcLine], secondary_raw: &str, as_roma
 
             if let Some((_, txt)) = best {
                 if as_romaji {
-                    line.romaji = Some(txt.to_string());
+                    let clean = crate::translit::normalize_romaji(txt);
+                    if crate::translit::is_clean_romaji(&clean) && clean != line.text.trim() {
+                        line.romaji = Some(clean);
+                    }
                 } else {
                     line.translation = Some(txt.to_string());
                 }
@@ -181,18 +199,21 @@ pub fn align_secondary_lrc(primary: &mut [LrcLine], secondary_raw: &str, as_roma
     }
 
     if !primary.is_empty() && primary.iter().all(|l| l.time < 0.0) {
-        let plain: Vec<&str> = secondary_raw
+        let plain: Vec<String> = secondary_raw
             .lines()
-            .map(str::trim)
+            .map(|l| strip_brackets(l).trim().to_string())
             .filter(|l| !l.is_empty())
             .collect();
         if plain.len() == primary.len() {
             for (line, sec) in primary.iter_mut().zip(plain.into_iter()) {
                 if sec != line.text.trim() {
                     if as_romaji {
-                        line.romaji = Some(sec.to_string());
+                        let clean = crate::translit::normalize_romaji(&sec);
+                        if crate::translit::is_clean_romaji(&clean) && clean != line.text.trim() {
+                            line.romaji = Some(clean);
+                        }
                     } else {
-                        line.translation = Some(sec.to_string());
+                        line.translation = Some(sec);
                     }
                 }
             }
@@ -218,7 +239,7 @@ pub fn display_for_mini(line: &LrcLine, show_romaji: bool, show_translate: bool)
             .romaji
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && crate::translit::is_clean_romaji(s))
         {
             return ro;
         }
@@ -319,7 +340,7 @@ mod tests {
 
     #[test]
     fn timestamp_rusak_dilewati() {
-        let lines = parse_lrc("[xx:yy]bukan\n[00:05.00]asli");
+        let lines = parse_lrc("[xx:yy]bukan\n[NaN:00.00]nan\n[00:inf]inf\n[00:05.00]asli");
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].text, "asli");
     }
@@ -347,5 +368,26 @@ mod tests {
         assert_eq!(display_for_mini(&lines[0], true, false), "saranghae");
         assert_eq!(display_for_mini(&lines[0], false, false), "사랑해");
         assert_eq!(display_for_mini(&lines[1], true, true), "밤하늘");
+
+        let mut dirty_jp = LrcLine::new(20.0, "頭をなでられ君が笑います");
+        dirty_jp.romaji = Some("頭onaderare君ga笑imasu".into());
+        assert_eq!(
+            display_for_mini(&dirty_jp, true, false),
+            "頭をなでられ君が笑います"
+        );
+        dirty_jp.romaji = Some("Atama o naderare kimi ga waraimasu".into());
+        assert_eq!(
+            display_for_mini(&dirty_jp, true, false),
+            "Atama o naderare kimi ga waraimasu"
+        );
+
+        let mut macrons = parse_lrc("[00:10.00]夜に駆ける\n[00:15.00]東京");
+        align_secondary_lrc(
+            &mut macrons,
+            "[00:10.00]Yoru ni kakeru\n[00:15.00]東京Tōkyō",
+            true,
+        );
+        assert_eq!(macrons[0].romaji.as_deref(), Some("Yoru ni kakeru"));
+        assert_eq!(macrons[1].romaji, None);
     }
 }

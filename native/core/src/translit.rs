@@ -14,9 +14,12 @@ pub fn is_hiragana(c: char) -> bool {
     ('\u{3040}'..='\u{309F}').contains(&c)
 }
 
-/// Apakah karakter termasuk Katakana Jepang.
+/// Apakah karakter termasuk Katakana Jepang (tidak termasuk tanda baca `゠`, `・`, `ー`).
 pub fn is_katakana(c: char) -> bool {
-    matches!(c, '\u{30A0}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}')
+    matches!(
+        c,
+        '\u{30A1}'..='\u{30FA}' | '\u{30FD}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}'
+    )
 }
 
 /// Apakah karakter termasuk Kana Jepang (Hiragana atau Katakana).
@@ -41,9 +44,56 @@ pub fn contains_cjk_ideograph(s: &str) -> bool {
     s.chars().any(is_cjk_ideograph)
 }
 
-/// Benar bila teks mengandung aksara Hangul Korea atau Kana Jepang.
+/// Benar bila string adalah hasil romaji yang bersih (tidak kosong dan bebas CJK/Kana/Hangul).
+pub fn is_clean_romaji(s: &str) -> bool {
+    let trimmed = s.trim();
+    !trimmed.is_empty()
+        && !contains_cjk_ideograph(trimmed)
+        && !contains_kana(trimmed)
+        && !contains_hangul(trimmed)
+}
+
+/// Menormalkan diakritik/makron Latin dari romanizer (mis. `ō` -> `o`, `ū` -> `u`)
+/// agar font UI tidak menampilkan kotak glif hilang, serta merapikan spasi ganda.
+pub fn normalize_romaji(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = false;
+
+    for ch in s.trim().chars() {
+        let mapped = match ch {
+            'ā' | 'á' | 'à' | 'ǎ' => 'a',
+            'Ā' | 'Á' | 'À' | 'Ǎ' => 'A',
+            'ī' | 'í' | 'ì' | 'ǐ' => 'i',
+            'Ī' | 'Í' | 'Ì' | 'Ǐ' => 'I',
+            'ū' | 'ú' | 'ù' | 'ǔ' | 'ǖ' | 'ǘ' | 'ǚ' | 'ǜ' | 'ü' => 'u',
+            'Ū' | 'Ú' | 'Ù' | 'Ǔ' | 'Ǖ' | 'Ǘ' | 'Ǚ' | 'Ǜ' | 'Ü' => 'U',
+            'ē' | 'é' | 'è' | 'ě' => 'e',
+            'Ē' | 'É' | 'È' | 'Ě' => 'E',
+            'ō' | 'ó' | 'ò' | 'ǒ' => 'o',
+            'Ō' | 'Ó' | 'Ò' | 'Ǒ' => 'O',
+            c if c.is_whitespace() => {
+                if !prev_space && !out.is_empty() {
+                    out.push(' ');
+                    prev_space = true;
+                }
+                continue;
+            }
+            c => c,
+        };
+        out.push(mapped);
+        prev_space = false;
+    }
+
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Benar bila teks mengandung aksara Hangul Korea, Kana Jepang, atau ideograf CJK (Kanji/Hanzi).
 pub fn needs_transliteration(s: &str) -> bool {
-    s.chars().any(|c| is_hangul(c) || is_kana(c))
+    s.chars()
+        .any(|c| is_hangul(c) || is_kana(c) || is_cjk_ideograph(c))
 }
 
 /// Tombol cepat `R` / `T` pada halaman Musik hanya muncul bila ada baris beraksara Hangul/Kana.
@@ -63,8 +113,15 @@ pub fn looks_like_target_lang(lines: &[&str], target: Lang) -> bool {
         if trimmed.is_empty() {
             continue;
         }
-        joined.push_str(&trimmed.to_lowercase());
-        joined.push(' ');
+        let tokens: Vec<String> = trimmed
+            .split(|c: char| c.is_whitespace() || (c.is_ascii_punctuation() && c != '\''))
+            .filter(|w| !w.is_empty())
+            .map(|w| w.to_lowercase())
+            .collect();
+        for w in tokens {
+            joined.push_str(&w);
+            joined.push(' ');
+        }
         for c in trimmed.chars() {
             if c.is_whitespace() || c.is_ascii_punctuation() {
                 continue;
@@ -80,25 +137,20 @@ pub fn looks_like_target_lang(lines: &[&str], target: Lang) -> bool {
         return false;
     }
 
-    if target == Lang::Id {
-        const EN_MARKERS: [&str; 8] = [
-            " the ", " you ", " i'm ", " with ", " your ", " don't ", " when ", " that ",
-        ];
-        const ID_MARKERS: [&str; 12] = [
-            " yang ", " dan ", " aku ", " kamu ", " ku ", " tidak ", " untuk ", " ini ", " itu ",
-            " di ", " ke ", " kau ",
-        ];
-        let en_hits = EN_MARKERS
-            .iter()
-            .filter(|&&m| joined.contains(m))
-            .count();
-        let id_hits = ID_MARKERS
-            .iter()
-            .filter(|&&m| joined.contains(m))
-            .count();
-        if en_hits >= 2 && id_hits == 0 {
-            return false;
-        }
+    const EN_MARKERS: [&str; 8] = [
+        " the ", " you ", " i'm ", " with ", " your ", " don't ", " when ", " that ",
+    ];
+    const ID_MARKERS: [&str; 12] = [
+        " yang ", " dan ", " aku ", " kamu ", " ku ", " tidak ", " untuk ", " ini ", " itu ",
+        " di ", " ke ", " kau ",
+    ];
+    let en_hits = EN_MARKERS.iter().filter(|&&m| joined.contains(m)).count();
+    let id_hits = ID_MARKERS.iter().filter(|&&m| joined.contains(m)).count();
+    if target == Lang::Id && en_hits >= 2 && id_hits == 0 {
+        return false;
+    }
+    if target == Lang::En && id_hits >= 2 && en_hits == 0 {
+        return false;
     }
 
     true
@@ -115,7 +167,7 @@ const HANGUL_MEDIALS: [&str; 21] = [
 ];
 
 const HANGUL_FINALS: [&str; 28] = [
-    "", "k", "k", "k", "n", "n", "n", "t", "l", "k", "m", "p", "l", "l", "l", "l", "m", "p",
+    "", "k", "k", "k", "n", "n", "n", "t", "l", "k", "m", "p", "l", "l", "p", "l", "m", "p",
     "p", "t", "t", "ng", "t", "t", "k", "t", "p", "t",
 ];
 
@@ -135,11 +187,21 @@ fn liaison_coda(tail: usize) -> Option<(&'static str, &'static str)> {
     match tail {
         1 => Some(("", "g")),
         2 => Some(("", "kk")),
+        3 => Some(("k", "s")),   // ㄳ
         4 => Some(("", "n")),
+        5 => Some(("n", "j")),   // ㄵ
+        6 => Some(("n", "")),    // ㄶ
         7 => Some(("", "d")),
         8 => Some(("", "r")),
+        9 => Some(("l", "g")),   // ㄺ
+        11 => Some(("l", "b")),  // ㄼ
+        12 => Some(("l", "s")),  // ㄽ
+        13 => Some(("l", "t")),  // ㄾ
+        14 => Some(("l", "p")),  // ㄿ
+        15 => Some(("l", "")),   // ㅀ
         16 => Some(("", "m")),
         17 => Some(("", "b")),
+        18 => Some(("p", "s")),  // ㅄ
         19 => Some(("", "s")),
         20 => Some(("", "ss")),
         22 => Some(("", "j")),
@@ -147,6 +209,53 @@ fn liaison_coda(tail: usize) -> Option<(&'static str, &'static str)> {
         24 => Some(("", "k")),
         25 => Some(("", "t")),
         26 => Some(("", "p")),
+        27 => Some(("", "")),    // ㅎ sebelum vokal luruh
+        _ => None,
+    }
+}
+
+fn compat_jamo_romaji(c: char) -> Option<&'static str> {
+    match c {
+        'ㄱ' => Some("g"),
+        'ㄲ' => Some("kk"),
+        'ㄴ' => Some("n"),
+        'ㄷ' => Some("d"),
+        'ㄸ' => Some("tt"),
+        'ㄹ' => Some("r"),
+        'ㅁ' => Some("m"),
+        'ㅂ' => Some("b"),
+        'ㅃ' => Some("pp"),
+        'ㅅ' => Some("s"),
+        'ㅆ' => Some("ss"),
+        'ㅇ' => Some(""),
+        'ㅈ' => Some("j"),
+        'ㅉ' => Some("jj"),
+        'ㅊ' => Some("ch"),
+        'ㅋ' => Some("k"),
+        'ㅌ' => Some("t"),
+        'ㅍ' => Some("p"),
+        'ㅎ' => Some("h"),
+        'ㅏ' => Some("a"),
+        'ㅐ' => Some("ae"),
+        'ㅑ' => Some("ya"),
+        'ㅒ' => Some("yae"),
+        'ㅓ' => Some("eo"),
+        'ㅔ' => Some("e"),
+        'ㅕ' => Some("yeo"),
+        'ㅖ' => Some("ye"),
+        'ㅗ' => Some("o"),
+        'ㅘ' => Some("wa"),
+        'ㅙ' => Some("wae"),
+        'ㅚ' => Some("oe"),
+        'ㅛ' => Some("yo"),
+        'ㅜ' => Some("u"),
+        'ㅝ' => Some("wo"),
+        'ㅞ' => Some("we"),
+        'ㅟ' => Some("wi"),
+        'ㅠ' => Some("yu"),
+        'ㅡ' => Some("eu"),
+        'ㅢ' => Some("ui"),
+        'ㅣ' => Some("i"),
         _ => None,
     }
 }
@@ -347,6 +456,9 @@ pub fn transliterate_line(line: &str) -> Option<String> {
     if !needs_transliteration(line) {
         return None;
     }
+    if contains_cjk_ideograph(line) {
+        return None;
+    }
 
     let chars: Vec<char> = line.chars().collect();
     let mut out = String::with_capacity(line.len() * 2);
@@ -424,12 +536,35 @@ pub fn transliterate_line(line: &str) -> Option<String> {
             continue;
         }
 
+        if let Some(jamo) = compat_jamo_romaji(ch) {
+            out.push_str(jamo);
+            i += 1;
+            continue;
+        }
+
         if is_kana(ch) {
             let (tok, consumed) = read_kana_token(&chars, i);
             if let Some(r) = tok {
                 out.push_str(r);
                 i += consumed;
                 continue;
+            }
+            match ch {
+                'ヵ' | 'ゕ' => {
+                    out.push_str("ka");
+                    i += 1;
+                    continue;
+                }
+                'ヶ' | 'ゖ' => {
+                    out.push_str("ke");
+                    i += 1;
+                    continue;
+                }
+                '゛' | '゜' | 'ゝ' | 'ゞ' | 'ヽ' | 'ヾ' => {
+                    i += 1;
+                    continue;
+                }
+                _ => {}
             }
         }
 
@@ -438,7 +573,7 @@ pub fn transliterate_line(line: &str) -> Option<String> {
     }
 
     let cleaned = out.trim().to_string();
-    if cleaned.is_empty() || cleaned == line.trim() {
+    if cleaned.is_empty() || cleaned == line.trim() || !is_clean_romaji(&cleaned) {
         None
     } else {
         Some(cleaned)
@@ -488,11 +623,27 @@ mod tests {
             transliterate_line("しんや コーヒー").as_deref(),
             Some("shin'ya koohii")
         );
-        assert_eq!(
-            transliterate_line("夜に駆ける").as_deref(),
-            Some("夜ni駆keru")
-        );
+        assert_eq!(transliterate_line("夜に駆ける"), None);
         assert!(contains_cjk_ideograph("夜に駆ける"));
+        assert!(needs_transliteration("夜に駆ける"));
+        assert!(needs_transliteration("今晚月色真美"));
+        assert!(!contains_kana("周杰伦・晴天"));
+    }
+
+    #[test]
+    fn validasi_clean_romaji_dan_normalisasi_makron() {
+        assert!(is_clean_romaji("Guuzen to natsu no mahou"));
+        assert!(!is_clean_romaji(""));
+        assert!(!is_clean_romaji("   "));
+        assert!(!is_clean_romaji("頭onaderare君ga笑imasu"));
+        assert!(!is_clean_romaji("きらきら"));
+        assert!(!is_clean_romaji("사랑해"));
+
+        assert_eq!(
+            normalize_romaji("  Gūzen   to natsu no mahō  "),
+            "Guzen to natsu no maho"
+        );
+        assert_eq!(normalize_romaji("Ōsaka ǖ"), "Osaka u");
     }
 
     #[test]

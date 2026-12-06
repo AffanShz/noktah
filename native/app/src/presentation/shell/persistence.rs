@@ -106,6 +106,7 @@ impl Noktah {
         {
             let _ = crate::infrastructure::logger::flush_pending(Duration::from_millis(300));
             if !cfg!(test) {
+                crate::infrastructure::os::cleanup_tray();
                 std::process::exit(0);
             }
             self.allow_force_quit_until = None;

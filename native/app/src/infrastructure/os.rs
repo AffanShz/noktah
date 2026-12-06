@@ -138,6 +138,8 @@ fn set_autostart_for(exe: &std::path::Path, enabled: bool) -> Result<(), String>
 
             set_res
         } else {
+            use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+
             let del_res = RegDeleteValueW(key, PCWSTR(nama.as_ptr()));
 
             let mut app_key = HKEY::default();
@@ -154,8 +156,11 @@ fn set_autostart_for(exe: &std::path::Path, enabled: bool) -> Result<(), String>
                 let _ = RegCloseKey(app_key);
             }
 
-            let _ = del_res;
-            Ok(())
+            if del_res == ERROR_SUCCESS || del_res == ERROR_FILE_NOT_FOUND {
+                Ok(())
+            } else {
+                Err(del_res.to_hresult().message())
+            }
         };
 
         let _ = RegCloseKey(key);
@@ -553,13 +558,15 @@ pub fn set_hook_in_user_path(_enabled: bool) -> Result<(), String> {
 /// Menempelkan jendela di atas semua aplikasi lain, atau melepasnya.
 #[cfg(windows)]
 pub fn set_always_on_top(on: bool) {
+    if cfg!(test) {
+        return;
+    }
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE,
+        SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     };
 
     unsafe {
-        if let Ok(h) = FindWindowW(None, windows::core::w!("Noktah")) {
+        if let Some(h) = crate::infrastructure::platform::find_own_main_window() {
             let urutan = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
             let _ = SetWindowPos(
                 h,
@@ -683,7 +690,7 @@ mod tray {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-        DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics,
+        DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
         IsWindowVisible, LoadIconW, LoadImageW, PostQuitMessage, RegisterClassW,
         SetForegroundWindow, ShowWindow, TrackPopupMenu, TranslateMessage, HICON, IDI_APPLICATION,
         IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MF_CHECKED, MF_SEPARATOR, MF_STRING,
@@ -701,9 +708,35 @@ mod tray {
     const WM_TRAY: u32 = WM_APP + 1;
 
     static CONTEXT: OnceLock<egui::Context> = OnceLock::new();
+    static TRAY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+    pub(super) fn cleanup() {
+        let raw = TRAY_HWND.swap(0, std::sync::atomic::Ordering::AcqRel);
+        if raw != 0 {
+            let hwnd = HWND(raw as *mut core::ffi::c_void);
+            unsafe {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey(
+                    hwnd, HOTKEY_ID,
+                );
+                let nid = NOTIFYICONDATAW {
+                    cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: hwnd,
+                    uID: TRAY_ID,
+                    ..Default::default()
+                };
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
 
     fn show_main(show: bool) {
-        if let Ok(h) = unsafe { FindWindowW(None, windows::core::w!("Noktah")) } {
+        if let Some(h) = crate::infrastructure::platform::find_own_main_window() {
             unsafe {
                 let _ = ShowWindow(h, if show { SW_SHOW } else { SW_HIDE });
             }
@@ -750,6 +783,12 @@ mod tray {
                             hwnd,
                             None,
                         );
+                        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            hwnd,
+                            windows::Win32::UI::WindowsAndMessaging::WM_NULL,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
                         let _ = DestroyMenu(menu);
                     }
                 }
@@ -770,8 +809,8 @@ mod tray {
                             // mengirim WM_PAINT; bangunkan tanpa mencuri fokus agar `update_frame`
                             // tetap menjalankan `begin_shutdown(None)` secara terkoordinasi.
                             unsafe {
-                                if let Ok(h) = FindWindowW(None, windows::core::w!("Noktah")) {
-                                    if !h.0.is_null() && !IsWindowVisible(h).as_bool() {
+                                if let Some(h) = crate::infrastructure::platform::find_own_main_window() {
+                                    if !IsWindowVisible(h).as_bool() {
                                         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
                                     }
                                 }
@@ -785,6 +824,7 @@ mod tray {
                                 std::time::Duration::from_millis(1500),
                             );
                             if bg_ok && log_ok {
+                                cleanup();
                                 PostQuitMessage(0);
                                 std::process::exit(0);
                             }
@@ -811,7 +851,7 @@ mod tray {
 
         let _ = std::thread::Builder::new()
             .name("noktah-tray".into())
-            .stack_size(256 * 1024)
+            .stack_size(512 * 1024)
             .spawn(move || unsafe {
                 let nama_kelas: Vec<u16> = "NoktahTray\0".encode_utf16().collect();
             // Judul HARUS berbeda dari jendela utama. Kalau sama,
@@ -849,6 +889,7 @@ mod tray {
             };
 
             let _ = RegisterHotKey(hwnd, HOTKEY_ID, MOD_ALT, 'N' as u32);
+            TRAY_HWND.store(hwnd.0 as isize, std::sync::atomic::Ordering::Release);
 
             let mut nid = NOTIFYICONDATAW {
                 cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -879,15 +920,23 @@ mod tray {
             let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 
             let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
 
-            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            cleanup();
         });
     }
 }
+
+#[cfg(windows)]
+pub fn cleanup_tray() {
+    tray::cleanup();
+}
+
+#[cfg(not(windows))]
+pub fn cleanup_tray() {}
 
 #[cfg(windows)]
 pub fn spawn_tray_and_hotkey(ctx: egui::Context) {
@@ -1023,7 +1072,7 @@ pub(crate) fn evaluate_clipboard_read(
 unsafe fn read_open_clipboard_unicode() -> Option<String> {
     use windows::Win32::Foundation::{HANDLE, HGLOBAL};
     use windows::Win32::System::DataExchange::GetClipboardData;
-    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
     const CF_UNICODETEXT_FMT: u32 = 13;
     const MAX_CHARS: usize = 1_000_000;
@@ -1033,12 +1082,17 @@ unsafe fn read_open_clipboard_unicode() -> Option<String> {
         return None;
     }
     let hglobal = HGLOBAL(handle.0);
+    let size_bytes = GlobalSize(hglobal);
+    let max_u16 = (size_bytes / 2).min(MAX_CHARS);
+    if max_u16 == 0 {
+        return None;
+    }
     let ptr = GlobalLock(hglobal) as *const u16;
     if ptr.is_null() {
         return None;
     }
     let mut len = 0usize;
-    while len < MAX_CHARS && *ptr.add(len) != 0 {
+    while len < max_u16 && *ptr.add(len) != 0 {
         len += 1;
     }
     let slice = std::slice::from_raw_parts(ptr, len);
@@ -1101,6 +1155,17 @@ pub fn read_clipboard_text() -> Option<String> {
 pub fn read_clipboard_text() -> Option<String> {
     None
 }
+
+/// Membuka File Explorer yang menyorot berkas/folder tertentu.
+#[cfg(windows)]
+pub fn open_in_explorer(path: &std::path::Path) {
+    let _ = std::process::Command::new("explorer.exe")
+        .arg(format!("/select,{}", path.display()))
+        .spawn();
+}
+
+#[cfg(not(windows))]
+pub fn open_in_explorer(_path: &std::path::Path) {}
 
 #[cfg(test)]
 mod clipboard_tests {

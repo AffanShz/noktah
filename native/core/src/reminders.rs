@@ -32,8 +32,8 @@ pub fn next_due(todos: &[Todo], now_ms: i64) -> Option<DueReminder> {
             continue;
         }
         let Some(due) = task.due_at else { continue };
-        let in_ms = due - now_ms;
-        if best.as_ref().map_or(true, |b| in_ms < b.in_ms) {
+        let in_ms = due.saturating_sub(now_ms);
+        if best.as_ref().is_none_or(|b| in_ms < b.in_ms) {
             best = Some(DueReminder {
                 task: task.clone(),
                 in_ms,
@@ -58,32 +58,39 @@ pub fn missed_reminders(todos: &[Todo], now_ms: i64) -> Vec<Todo> {
 }
 
 pub fn is_overdue(task: &Todo, now_ms: i64) -> bool {
-    !task.done && task.due_at.map_or(false, |due| due < now_ms)
+    !task.done && task.due_at.is_some_and(|due| due < now_ms)
 }
 
 /// `HH:MM` → epoch ms untuk hari ini; kalau sudah lewat, pakai besok.
 pub fn time_to_due_at(value: &str, now_ms: i64) -> Option<i64> {
-    use chrono::{Local, NaiveTime, TimeZone, Timelike};
+    use chrono::{Local, NaiveTime, TimeZone};
 
     let value = value.trim();
     let (jam_raw, menit_raw) = value.split_once(':')?;
+    if jam_raw.is_empty()
+        || jam_raw.len() > 2
+        || menit_raw.len() != 2
+        || !jam_raw.bytes().all(|b| b.is_ascii_digit())
+        || !menit_raw.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
     let jam: u32 = jam_raw.parse().ok()?;
     let menit: u32 = menit_raw.parse().ok()?;
     if jam > 23 || menit > 59 {
         return None;
     }
 
-    let now = Local.timestamp_millis_opt(now_ms).single()?;
+    let now = Local.timestamp_millis_opt(now_ms).earliest()?;
     let target = NaiveTime::from_hms_opt(jam, menit, 0)?;
     let hari_ini = now.date_naive().and_time(target);
-    let mut due = Local.from_local_datetime(&hari_ini).single()?.timestamp_millis();
+    let mut due = Local.from_local_datetime(&hari_ini).earliest()?.timestamp_millis();
 
     if due <= now_ms {
         let besok = now.date_naive().succ_opt()?.and_time(target);
-        due = Local.from_local_datetime(&besok).single()?.timestamp_millis();
+        due = Local.from_local_datetime(&besok).earliest()?.timestamp_millis();
     }
 
-    let _ = now.hour();
     Some(due)
 }
 
@@ -94,20 +101,19 @@ pub fn time_to_due_at(value: &str, now_ms: i64) -> Option<i64> {
 /// `(raw.trim().to_string(), None)`.
 pub fn extract_inline_due(raw: &str, now_ms: i64) -> (String, Option<i64>) {
     let tokens: Vec<&str> = raw.split_whitespace().collect();
-    if let Some(pos) = tokens.iter().position(|tok| {
+    if let Some((pos, due_ms)) = tokens.iter().enumerate().find_map(|(i, tok)| {
         if tok.starts_with('@') && tok.len() >= 4 {
-            time_to_due_at(&tok[1..], now_ms).is_some()
+            time_to_due_at(&tok[1..], now_ms).map(|due| (i, due))
         } else {
-            false
+            None
         }
     }) {
-        let due_ms = time_to_due_at(&tokens[pos][1..], now_ms);
         let mut remaining_tokens = tokens.clone();
         remaining_tokens.remove(pos);
         let cleaned = remaining_tokens.join(" ");
         let trimmed = cleaned.trim().to_string();
         if !trimmed.is_empty() {
-            return (trimmed, due_ms);
+            return (trimmed, Some(due_ms));
         }
     }
     (raw.trim().to_string(), None)

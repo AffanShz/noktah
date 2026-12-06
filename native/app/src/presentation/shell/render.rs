@@ -469,20 +469,19 @@ impl Noktah {
 
                 // Isi baris minimized hanya terlihat saat hampir tertutup.
                 let mini_alpha = ((0.35 - t_h) / 0.35).clamp(0.0, 1.0) * (1.0 - mix);
-                if mini_alpha > 0.01 {
-                    let lyric = lrc::active_line(
-                        &self.lyrics,
-                        self.media.position_ms + self.settings.lyric_offset_ms,
+                let lyric = lrc::active_line(
+                    &self.lyrics,
+                    self.media.position_ms + self.settings.lyric_offset_ms,
+                )
+                .and_then(|i| self.lyrics.get(i))
+                .map(|l| {
+                    lrc::display_for_mini(
+                        l,
+                        self.settings.lyrics_romaji,
+                        self.settings.lyrics_translate,
                     )
-                    .and_then(|i| self.lyrics.get(i))
-                    .map(|l| {
-                        lrc::display_for_mini(
-                            l,
-                            self.settings.lyrics_romaji,
-                            self.settings.lyrics_translate,
-                        )
-                    });
-
+                });
+                if mini_alpha > 0.01 {
                     if lyric != self.mini_curr_lyric.as_deref() {
                         self.mini_prev_lyric = self.mini_curr_lyric.take();
                         self.mini_curr_lyric = lyric.map(|s| s.to_string());
@@ -495,20 +494,29 @@ impl Noktah {
                     } else {
                         (elapsed / 0.32).clamp(0.0, 1.0)
                     };
-                    if lyric_trans < 1.0
-                        || (self.media.active && self.media.playing && self.settings.mini_lyrics)
-                    {
+                    if !self.reduce_motion && lyric_trans < 1.0 {
                         ui.ctx().request_repaint();
                     }
 
-                    // Klik pada badge maskot saat baris minimized untuk efek squish
+                    // Klik pada badge maskot atau kontrol media mini saat baris minimized
                     if mini_alpha > 0.5 && ui.input(|i| i.pointer.primary_clicked()) {
-                        let badge_center = egui::pos2(outer_rect.left() + 32.0, outer_rect.center().y);
-                        let badge_rect = Rect::from_center_size(badge_center, egui::vec2(28.0, 28.0));
                         if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                            let badge_center = egui::pos2(outer_rect.left() + 32.0, outer_rect.center().y);
+                            let badge_rect = Rect::from_center_size(badge_center, egui::vec2(28.0, 28.0));
                             if badge_rect.contains(pos) {
                                 self.mascot.trigger_squish(self.anim.elapsed().as_secs_f32());
                                 ui.ctx().request_repaint();
+                            } else if let Some((play_r, next_r)) = mini::mini_control_rects(
+                                outer_rect,
+                                &self.settings,
+                                self.show_media_in_mini(),
+                                self.has_lyrics(),
+                            ) {
+                                if play_r.contains(pos) {
+                                    self.media_cmd(crate::infrastructure::music::Cmd::PlayPause);
+                                } else if next_r.contains(pos) {
+                                    self.media_cmd(crate::infrastructure::music::Cmd::Next);
+                                }
                             }
                         }
                     }
@@ -576,6 +584,9 @@ impl Noktah {
                     )
                     .intersect(painter.clip_rect());
                     mini::draw(&painter.with_clip_rect(aura_clip), outer_rect, &mini_ctx);
+                } else {
+                    self.mini_curr_lyric = lyric.map(str::to_string);
+                    self.mini_prev_lyric = None;
                 }
             });
     }

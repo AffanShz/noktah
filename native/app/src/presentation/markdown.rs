@@ -150,13 +150,8 @@ fn render_inline_line(ui: &mut egui::Ui, line: &str, theme: &Theme) {
                                 .color(theme.accent),
                         )
                         .on_hover_text(&url);
-                    if resp.clicked() {
-                        #[cfg(windows)]
-                        {
-                            let _ = std::process::Command::new("cmd")
-                                .args(["/C", "start", "", &url])
-                                .spawn();
-                        }
+                    if resp.clicked() && is_safe_http_url(&url) {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(&url));
                     }
                 }
             }
@@ -273,8 +268,9 @@ pub fn render_markdown(ui: &mut egui::Ui, markdown: &str, theme: &Theme) {
         }
 
         // 5. Ordered list (1. item, 2. item, dsb.)
-        let is_ordered_list = line.chars().next().map_or(false, |c| c.is_ascii_digit())
-            && line.find(". ").is_some();
+        let is_ordered_list = line
+            .split_once(". ")
+            .is_some_and(|(num, _)| !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()));
 
         if is_ordered_list {
             if let Some(dot_idx) = line.find(". ") {
@@ -306,6 +302,14 @@ pub fn render_markdown(ui: &mut egui::Ui, markdown: &str, theme: &Theme) {
     }
 }
 
+fn is_safe_http_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+        && !trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '"' || c == '\'')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,5 +331,14 @@ mod tests {
                 url: "https://coucou.app".into()
             }
         );
+    }
+
+    #[test]
+    fn test_is_safe_http_url() {
+        assert!(is_safe_http_url("https://github.com/AffanShz/noktah"));
+        assert!(is_safe_http_url("http://localhost:8080/a?x=1&y=2"));
+        assert!(!is_safe_http_url("file:///C:/Windows/System32/cmd.exe"));
+        assert!(!is_safe_http_url("https://x.test/a\"&calc.exe"));
+        assert!(!is_safe_http_url("javascript:alert(1)"));
     }
 }

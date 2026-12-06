@@ -158,12 +158,17 @@ impl ThemePreset {
             "aurora" => "aurora".into(),
             "emerald slate" | "emerald-slate" => "emerald-slate".into(),
             _ => {
-                let slug: String = self
-                    .name
-                    .to_lowercase()
-                    .chars()
-                    .map(|c| if c.is_alphanumeric() { c } else { '-' })
-                    .collect();
+                let mut slug = String::new();
+                let mut prev_dash = false;
+                for c in self.name.to_lowercase().chars() {
+                    if c.is_alphanumeric() {
+                        slug.push(c);
+                        prev_dash = false;
+                    } else if !prev_dash && !slug.is_empty() {
+                        slug.push('-');
+                        prev_dash = true;
+                    }
+                }
                 let trimmed = slug.trim_matches('-');
                 if trimmed.is_empty() {
                     "custom".into()
@@ -284,14 +289,18 @@ impl ThemePreset {
 
         const RECOGNIZED_KEYS: &[&str] = &[
             "schema_version",
+            "name",
             "accent",
             "custom_accent_hex",
+            "dynamic_accent",
             "glass_effect",
             "opacity",
             "glass_tint_rgb",
             "glass_specular",
             "glass_blur_radius",
             "glass_saturation",
+            "squircle",
+            "ears",
         ];
 
         let has_recognized_key = obj.keys().any(|k| RECOGNIZED_KEYS.contains(&k.as_str()));
@@ -387,6 +396,11 @@ mod tests {
         assert!(ThemePreset::from_json_str("{}").is_err());
         assert!(ThemePreset::from_json_str(r#"{"hello": "world"}"#).is_err());
         assert!(ThemePreset::from_json_str(r#"{"foo": 123, "bar": false}"#).is_err());
+
+        // Accept partial presets containing only appearance/name keys
+        let partial = ThemePreset::from_json_str(r#"{"name":"Minimal","ears":false}"#).unwrap();
+        assert_eq!(partial.name, "Minimal");
+        assert!(!partial.ears);
     }
 
     #[test]

@@ -80,12 +80,23 @@ pub struct LyricsDoc {
 }
 
 #[allow(dead_code)]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ChatRequest {
     pub base_url: String,
     pub model: String,
     pub api_key: String,
     pub messages: Vec<(noktah_core::model::Role, String)>,
+}
+
+impl std::fmt::Debug for ChatRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatRequest")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key", &if self.api_key.is_empty() { "" } else { "[REDACTED]" })
+            .field("messages", &self.messages)
+            .finish()
+    }
 }
 
 /* ---------------------------------------------------------------- platform OS */

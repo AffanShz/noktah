@@ -10,6 +10,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::Duration;
 
 pub struct AiRequest {
+    pub epoch: u64,
     pub base_url: String,
     pub model: String,
     pub api_key: String,
@@ -17,9 +18,9 @@ pub struct AiRequest {
 }
 
 pub enum AiEvent {
-    Delta(String),
-    Done,
-    Error(String),
+    Delta { epoch: u64, text: String },
+    Done { epoch: u64 },
+    Error { epoch: u64, message: String },
 }
 
 pub struct AiHandle {
@@ -45,12 +46,13 @@ pub fn spawn(ctx: egui::Context) -> AiHandle {
         .stack_size(256 * 1024)
         .spawn(move || {
             while let Ok(req) = rx_req.recv() {
-                match stream(&req, &tx_event) {
+                let epoch = req.epoch;
+                match stream(&req, &tx_event, &ctx) {
                     Ok(()) => {
-                        let _ = tx_event.send(AiEvent::Done);
+                        let _ = tx_event.send(AiEvent::Done { epoch });
                     }
                     Err(err) => {
-                        let _ = tx_event.send(AiEvent::Error(err));
+                        let _ = tx_event.send(AiEvent::Error { epoch, message: err });
                     }
                 }
                 ctx.request_repaint();
@@ -63,9 +65,11 @@ pub fn spawn(ctx: egui::Context) -> AiHandle {
     }
 }
 
-fn stream(req: &AiRequest, tx: &Sender<AiEvent>) -> Result<(), String> {
+fn stream(req: &AiRequest, tx: &Sender<AiEvent>, ctx: &egui::Context) -> Result<(), String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_send_body(Some(Duration::from_secs(15)))
+        .timeout_recv_response(Some(Duration::from_secs(60)))
         .build()
         .into();
 
@@ -102,7 +106,7 @@ fn stream(req: &AiRequest, tx: &Sender<AiEvent>) -> Result<(), String> {
     let reader = BufReader::new(response.into_body().into_reader());
 
     for line in reader.lines() {
-        let Ok(line) = line else { break };
+        let line = line.map_err(|e| format!("Stream read error: {e}"))?;
         let line = line.trim();
         if line.is_empty() || !line.starts_with("data:") {
             continue;
@@ -114,7 +118,11 @@ fn stream(req: &AiRequest, tx: &Sender<AiEvent>) -> Result<(), String> {
         if let Ok(json) = serde_json::from_str::<serde_json::Value>(payload) {
             if let Some(text) = json["choices"][0]["delta"]["content"].as_str() {
                 if !text.is_empty() {
-                    let _ = tx.send(AiEvent::Delta(text.to_string()));
+                    let _ = tx.send(AiEvent::Delta {
+                        epoch: req.epoch,
+                        text: text.to_string(),
+                    });
+                    ctx.request_repaint();
                 }
             }
         }

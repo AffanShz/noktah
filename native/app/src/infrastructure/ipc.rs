@@ -4,38 +4,89 @@
 
 use eframe::egui;
 use noktah_core::model::{AgentHookPayload, PermissionDecision};
-use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
+use std::sync::mpsc::{channel, Receiver, SyncSender};
 use std::sync::Arc;
+
+#[cfg(windows)]
+use std::ffi::c_void;
+#[cfg(windows)]
+use std::sync::atomic::AtomicUsize;
+#[cfg(windows)]
+use std::sync::mpsc::{sync_channel, Sender, TryRecvError};
+#[cfg(windows)]
 use std::time::{Duration, Instant};
+#[cfg(windows)]
 use windows::core::{HSTRING, PCWSTR, PWSTR};
+#[cfg(windows)]
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED,
-    HANDLE, HLOCAL,
+    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_IO_PENDING,
+    ERROR_PIPE_CONNECTED, HANDLE, HLOCAL,
 };
+#[cfg(windows)]
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+#[cfg(windows)]
 use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+#[cfg(windows)]
 use windows::Win32::Storage::FileSystem::{
     ReadFile as ReadFileOverlapped, WriteFile as WriteFileOverlapped,
     FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
 };
+#[cfg(windows)]
 use windows::Win32::System::IO::{
     CancelIoEx, GetOverlappedResult, OVERLAPPED,
 };
+#[cfg(windows)]
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PeekNamedPipe,
-    PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+    PIPE_WAIT,
 };
+#[cfg(windows)]
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, OpenProcessToken, SetEvent, WaitForMultipleObjects,
     WaitForSingleObject,
 };
 
+#[cfg(windows)]
 const PIPE_BUF_SIZE: u32 = 65536;
+#[cfg(windows)]
+const MAX_PAYLOAD_LEN: usize = 2 * 1024 * 1024;
+#[cfg(windows)]
+const MAX_CONCURRENT_CLIENTS: usize = 32;
 
+#[cfg(windows)]
 #[derive(Clone, Copy)]
 struct SendHandle(usize);
+
+#[cfg(windows)]
+struct StopEvent(HANDLE);
+
+#[cfg(windows)]
+unsafe impl Send for StopEvent {}
+#[cfg(windows)]
+unsafe impl Sync for StopEvent {}
+
+#[cfg(windows)]
+impl Drop for StopEvent {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+struct ClientSlot(Arc<AtomicUsize>);
+
+#[cfg(windows)]
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Event yang dikirim dari IPC background thread ke UI thread Noktah.
 pub enum IpcEvent {
@@ -55,7 +106,8 @@ pub enum IpcEvent {
 pub struct IpcHandle {
     pub rx: Receiver<IpcEvent>,
     pub running: Arc<AtomicBool>,
-    stop_event: SendHandle,
+    #[cfg(windows)]
+    stop_event: Option<Arc<StopEvent>>,
 }
 
 impl IpcHandle {
@@ -65,7 +117,8 @@ impl IpcHandle {
         Self {
             rx,
             running: Arc::new(AtomicBool::new(false)),
-            stop_event: SendHandle(0),
+            #[cfg(windows)]
+            stop_event: None,
         }
     }
 }
@@ -73,12 +126,11 @@ impl IpcHandle {
 impl Drop for IpcHandle {
     fn drop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
-        if self.stop_event.0 != 0 {
-            unsafe {
-                let handle = HANDLE(self.stop_event.0 as *mut c_void);
-                if !handle.is_invalid() {
-                    let _ = SetEvent(handle);
-                    let _ = CloseHandle(handle);
+        #[cfg(windows)]
+        if let Some(ref ev) = self.stop_event {
+            if !ev.0.is_invalid() && !ev.0.0.is_null() {
+                unsafe {
+                    let _ = SetEvent(ev.0);
                 }
             }
         }
@@ -86,6 +138,7 @@ impl Drop for IpcHandle {
 }
 
 /// Mendapatkan nama pipe unik per-user session Windows.
+#[cfg(windows)]
 pub fn get_user_pipe_name() -> String {
     unsafe {
         let mut token = HANDLE::default();
@@ -125,83 +178,122 @@ pub fn get_user_pipe_name() -> String {
     format!(r"\\.\pipe\noktah-{}", username)
 }
 
-/// Membaca buffer secara overlapped dengan dukungan pembatalan `stop_event`.
+/// Membaca tepat seluruh `buf` secara overlapped dengan dukungan pembatalan `stop_event`.
+#[cfg(windows)]
 unsafe fn read_overlapped(pipe: HANDLE, buf: &mut [u8], stop_event: HANDLE) -> bool {
     let event = match CreateEventW(None, true, false, PCWSTR::null()) {
         Ok(h) => h,
         Err(_) => return false,
     };
 
-    let mut ol = OVERLAPPED::default();
-    ol.hEvent = event;
+    let mut offset = 0usize;
+    let mut ok_all = true;
 
-    let mut read_bytes = 0u32;
-    let ok = ReadFileOverlapped(
-        pipe,
-        Some(buf),
-        Some(&mut read_bytes),
-        Some(&mut ol),
-    );
+    while offset < buf.len() {
+        let mut ol = OVERLAPPED::default();
+        ol.hEvent = event;
+        let mut read_bytes = 0u32;
+        let chunk = &mut buf[offset..];
+        let ok = ReadFileOverlapped(
+            pipe,
+            Some(chunk),
+            Some(&mut read_bytes),
+            Some(&mut ol),
+        );
 
-    let res = if ok.is_ok() {
-        read_bytes as usize == buf.len()
-    } else if GetLastError() == ERROR_IO_PENDING {
-        let handles = [stop_event, event];
-        let wait_res = WaitForMultipleObjects(&handles, false, 120_000);
-        if wait_res.0 == 1 {
-            GetOverlappedResult(pipe, &ol, &mut read_bytes, false).is_ok()
-                && read_bytes as usize == buf.len()
+        let n = if ok.is_ok() {
+            read_bytes as usize
+        } else if GetLastError() == ERROR_IO_PENDING {
+            let handles = [stop_event, event];
+            let wait_res = WaitForMultipleObjects(&handles, false, 120_000);
+            if wait_res.0 == 1 {
+                if GetOverlappedResult(pipe, &ol, &mut read_bytes, false).is_ok() {
+                    read_bytes as usize
+                } else {
+                    0
+                }
+            } else {
+                let _ = CancelIoEx(pipe, Some(&ol));
+                let mut _dummy = 0u32;
+                let _ = GetOverlappedResult(pipe, &ol, &mut _dummy, true);
+                ok_all = false;
+                break;
+            }
         } else {
-            let _ = CancelIoEx(pipe, Some(&ol));
-            false
+            ok_all = false;
+            break;
+        };
+
+        if n == 0 {
+            ok_all = false;
+            break;
         }
-    } else {
-        false
-    };
+        offset += n;
+    }
 
     let _ = CloseHandle(event);
-    res
+    ok_all && offset == buf.len()
 }
 
-/// Menulis buffer secara overlapped dengan dukungan pembatalan `stop_event`.
+/// Menulis tepat seluruh `data` secara overlapped dengan dukungan pembatalan `stop_event`.
+#[cfg(windows)]
 unsafe fn write_overlapped(pipe: HANDLE, data: &[u8], stop_event: HANDLE) -> bool {
     let event = match CreateEventW(None, true, false, PCWSTR::null()) {
         Ok(h) => h,
         Err(_) => return false,
     };
 
-    let mut ol = OVERLAPPED::default();
-    ol.hEvent = event;
+    let mut offset = 0usize;
+    let mut ok_all = true;
 
-    let mut written = 0u32;
-    let ok = WriteFileOverlapped(
-        pipe,
-        Some(data),
-        Some(&mut written),
-        Some(&mut ol),
-    );
+    while offset < data.len() {
+        let mut ol = OVERLAPPED::default();
+        ol.hEvent = event;
+        let mut written = 0u32;
+        let chunk = &data[offset..];
+        let ok = WriteFileOverlapped(
+            pipe,
+            Some(chunk),
+            Some(&mut written),
+            Some(&mut ol),
+        );
 
-    let res = if ok.is_ok() {
-        written as usize == data.len()
-    } else if GetLastError() == ERROR_IO_PENDING {
-        let handles = [stop_event, event];
-        let wait_res = WaitForMultipleObjects(&handles, false, 10_000);
-        if wait_res.0 == 1 {
-            GetOverlappedResult(pipe, &ol, &mut written, false).is_ok()
-                && written as usize == data.len()
+        let n = if ok.is_ok() {
+            written as usize
+        } else if GetLastError() == ERROR_IO_PENDING {
+            let handles = [stop_event, event];
+            let wait_res = WaitForMultipleObjects(&handles, false, 10_000);
+            if wait_res.0 == 1 {
+                if GetOverlappedResult(pipe, &ol, &mut written, false).is_ok() {
+                    written as usize
+                } else {
+                    0
+                }
+            } else {
+                let _ = CancelIoEx(pipe, Some(&ol));
+                let mut _dummy = 0u32;
+                let _ = GetOverlappedResult(pipe, &ol, &mut _dummy, true);
+                ok_all = false;
+                break;
+            }
         } else {
-            let _ = CancelIoEx(pipe, Some(&ol));
-            false
+            ok_all = false;
+            break;
+        };
+
+        if n == 0 {
+            ok_all = false;
+            break;
         }
-    } else {
-        false
-    };
+        offset += n;
+    }
 
     let _ = CloseHandle(event);
-    res
+    ok_all && offset == data.len()
 }
 
 /// Menulis frame respon (4 byte panjang + payload).
+#[cfg(windows)]
 fn send_response(pipe: HANDLE, data: &[u8], stop_event: HANDLE) -> bool {
     let len = (data.len() as u32).to_le_bytes();
     unsafe {
@@ -216,14 +308,16 @@ fn send_response(pipe: HANDLE, data: &[u8], stop_event: HANDLE) -> bool {
 }
 
 /// Menangani satu koneksi client di thread worker terpisah.
+#[cfg(windows)]
 fn handle_client_connection(
     pipe_handle: SendHandle,
     tx: Sender<IpcEvent>,
     ctx: egui::Context,
-    stop_event_handle: SendHandle,
+    stop_event_arc: Arc<StopEvent>,
+    _slot: ClientSlot,
 ) {
     let pipe = HANDLE(pipe_handle.0 as *mut c_void);
-    let stop_event = HANDLE(stop_event_handle.0 as *mut c_void);
+    let stop_event = stop_event_arc.0;
     let mut len_buf = [0u8; 4];
     if !unsafe { read_overlapped(pipe, &mut len_buf, stop_event) } {
         unsafe {
@@ -234,7 +328,7 @@ fn handle_client_connection(
     }
 
     let payload_len = u32::from_le_bytes(len_buf) as usize;
-    if payload_len == 0 || payload_len > 10 * 1024 * 1024 {
+    if payload_len == 0 || payload_len > MAX_PAYLOAD_LEN {
         unsafe {
             let _ = DisconnectNamedPipe(pipe);
             let _ = CloseHandle(pipe);
@@ -242,8 +336,21 @@ fn handle_client_connection(
         return;
     }
 
-    let mut payload_buf = vec![0u8; payload_len];
-    if !unsafe { read_overlapped(pipe, &mut payload_buf, stop_event) } {
+    // Baca bertahap agar header palsu tidak langsung pre-alokasi buffer besar sebelum data datang.
+    let mut payload_buf = Vec::with_capacity(payload_len.min(PIPE_BUF_SIZE as usize));
+    let mut remaining = payload_len;
+    let mut read_ok = true;
+    let mut chunk_buf = vec![0u8; remaining.min(PIPE_BUF_SIZE as usize)];
+    while remaining > 0 {
+        let want = remaining.min(chunk_buf.len());
+        if !unsafe { read_overlapped(pipe, &mut chunk_buf[..want], stop_event) } {
+            read_ok = false;
+            break;
+        }
+        payload_buf.extend_from_slice(&chunk_buf[..want]);
+        remaining -= want;
+    }
+    if !read_ok {
         unsafe {
             let _ = DisconnectNamedPipe(pipe);
             let _ = CloseHandle(pipe);
@@ -298,9 +405,13 @@ fn handle_client_connection(
 
         while start.elapsed() < timeout {
             // 1. Apakah user sudah klik tombol di GUI?
-            if let Ok(decision) = resp_rx.try_recv() {
-                final_decision = Some(decision);
-                break;
+            match resp_rx.try_recv() {
+                Ok(decision) => {
+                    final_decision = Some(decision);
+                    break;
+                }
+                Err(TryRecvError::Disconnected) => break,
+                Err(TryRecvError::Empty) => {}
             }
 
             // 2. Apakah client masih hidup? (Deteksi Ctrl+C terminal)
@@ -309,9 +420,6 @@ fn handle_client_connection(
                 PeekNamedPipe(pipe, None, 0, None, Some(&mut bytes_avail), None).is_ok()
             };
             if !peek_ok {
-                // Client terputus mendadak! Batalkan modal di GUI
-                let _ = tx.send(IpcEvent::PermissionCanceled(request_id.clone()));
-                ctx.request_repaint();
                 break;
             }
 
@@ -321,6 +429,11 @@ fn handle_client_connection(
             }
 
             std::thread::sleep(Duration::from_millis(25));
+        }
+
+        if final_decision.is_none() {
+            let _ = tx.send(IpcEvent::PermissionCanceled(request_id.clone()));
+            ctx.request_repaint();
         }
 
         if let Some(decision) = final_decision {
@@ -350,17 +463,26 @@ fn handle_client_connection(
 }
 
 /// Menjalankan server Named Pipe Noktah di background thread.
+#[cfg(windows)]
 pub fn spawn(ctx: egui::Context) -> IpcHandle {
     let (tx_event, rx_event) = channel::<IpcEvent>();
     let running = Arc::new(AtomicBool::new(true));
     let pipe_name = get_user_pipe_name();
 
-    let stop_event_handle = unsafe { CreateEventW(None, true, false, PCWSTR::null()).unwrap() };
-    let send_stop = SendHandle(stop_event_handle.0 as usize);
-    let send_stop_thread = send_stop;
+    let Ok(stop_event_handle) = (unsafe { CreateEventW(None, true, false, PCWSTR::null()) }) else {
+        running.store(false, Ordering::SeqCst);
+        return IpcHandle {
+            rx: rx_event,
+            running,
+            stop_event: None,
+        };
+    };
+    let stop_event_arc = Arc::new(StopEvent(stop_event_handle));
+    let stop_listener = stop_event_arc.clone();
 
     let running_thread = running.clone();
     let tx_thread = tx_event;
+    let active_clients = Arc::new(AtomicUsize::new(0));
 
     let _ = std::thread::Builder::new()
         .name("noktah-ipc".into())
@@ -368,7 +490,8 @@ pub fn spawn(ctx: egui::Context) -> IpcHandle {
         .spawn(move || {
             let pipe_w = HSTRING::from(&pipe_name);
             let mut is_first = true;
-            let stop_event = HANDLE(send_stop_thread.0 as *mut c_void);
+            let stop_event = stop_listener.0;
+            let mut backoff_ms = 50u64;
 
             while running_thread.load(Ordering::Relaxed) {
                 let open_mode = if is_first {
@@ -381,7 +504,7 @@ pub fn spawn(ctx: egui::Context) -> IpcHandle {
                     CreateNamedPipeW(
                         PCWSTR(pipe_w.as_ptr()),
                         open_mode,
-                        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                         PIPE_UNLIMITED_INSTANCES,
                         PIPE_BUF_SIZE,
                         PIPE_BUF_SIZE,
@@ -391,10 +514,19 @@ pub fn spawn(ctx: egui::Context) -> IpcHandle {
                 };
 
                 if pipe.is_invalid() {
+                    let err = unsafe { GetLastError() };
+                    if is_first && err == ERROR_ACCESS_DENIED {
+                        // Ada instance pipe milik proses lain/squatter: tetap tahan dengan backoff tanpa menyerah.
+                        std::thread::sleep(Duration::from_millis(backoff_ms));
+                        backoff_ms = (backoff_ms * 2).min(500);
+                        continue;
+                    }
                     is_first = false;
-                    std::thread::sleep(Duration::from_millis(50));
+                    std::thread::sleep(Duration::from_millis(backoff_ms));
+                    backoff_ms = (backoff_ms * 2).min(500);
                     continue;
                 }
+                backoff_ms = 50;
                 is_first = false;
 
                 let mut connect_ol = OVERLAPPED::default();
@@ -410,17 +542,17 @@ pub fn spawn(ctx: egui::Context) -> IpcHandle {
                 let connected = unsafe { ConnectNamedPipe(pipe, Some(&mut connect_ol)) };
                 let last_err = unsafe { GetLastError() };
 
-                let client_ready = if connected.is_ok() {
-                    true
-                } else if last_err == ERROR_PIPE_CONNECTED {
+                let client_ready = if connected.is_ok() || last_err == ERROR_PIPE_CONNECTED {
                     true
                 } else if last_err == ERROR_IO_PENDING {
                     let wait_handles = [stop_event, connect_event];
                     let wait_res = unsafe { WaitForMultipleObjects(&wait_handles, false, 0xFFFFFFFF) };
                     if wait_res.0 == 0 {
-                        // Sinyal shutdown
+                        // Sinyal shutdown: tunggu CancelIoEx tuntas sebelum close event & pipe.
                         unsafe {
                             let _ = CancelIoEx(pipe, Some(&connect_ol));
+                            let mut _dummy = 0u32;
+                            let _ = GetOverlappedResult(pipe, &connect_ol, &mut _dummy, true);
                             let _ = CloseHandle(connect_event);
                             let _ = CloseHandle(pipe);
                         }
@@ -435,18 +567,32 @@ pub fn spawn(ctx: egui::Context) -> IpcHandle {
                 unsafe { let _ = CloseHandle(connect_event); }
 
                 if client_ready {
-                    // Spawn thread worker terpisah untuk menangani client ini
-                    // sehingga server listener tetap bebas menerima client lain (misal subagents)
+                    if active_clients.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_CLIENTS {
+                        active_clients.fetch_sub(1, Ordering::AcqRel);
+                        unsafe {
+                            let _ = DisconnectNamedPipe(pipe);
+                            let _ = CloseHandle(pipe);
+                        }
+                        continue;
+                    }
+                    let slot = ClientSlot(active_clients.clone());
                     let client_tx = tx_thread.clone();
                     let client_ctx = ctx.clone();
                     let send_pipe = SendHandle(pipe.0 as usize);
-                    let send_stop_client = send_stop_thread;
-                    let _ = std::thread::Builder::new()
+                    let client_stop = stop_listener.clone();
+                    if std::thread::Builder::new()
                         .name("noktah-ipc-client".into())
                         .stack_size(256 * 1024)
                         .spawn(move || {
-                            handle_client_connection(send_pipe, client_tx, client_ctx, send_stop_client);
-                        });
+                            handle_client_connection(send_pipe, client_tx, client_ctx, client_stop, slot);
+                        })
+                        .is_err()
+                    {
+                        unsafe {
+                            let _ = DisconnectNamedPipe(pipe);
+                            let _ = CloseHandle(pipe);
+                        }
+                    }
                 } else {
                     unsafe {
                         let _ = DisconnectNamedPipe(pipe);
@@ -459,6 +605,20 @@ pub fn spawn(ctx: egui::Context) -> IpcHandle {
     IpcHandle {
         rx: rx_event,
         running,
-        stop_event: send_stop,
+        stop_event: Some(stop_event_arc),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn get_user_pipe_name() -> String {
+    String::from("/tmp/noktah-ipc.sock")
+}
+
+#[cfg(not(windows))]
+pub fn spawn(_ctx: egui::Context) -> IpcHandle {
+    let (_, rx) = channel::<IpcEvent>();
+    IpcHandle {
+        rx,
+        running: Arc::new(AtomicBool::new(false)),
     }
 }

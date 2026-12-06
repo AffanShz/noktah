@@ -229,17 +229,18 @@ impl Noktah {
                         theme.ink,
                     );
 
+                    let wx_painter = ui.painter().with_clip_rect(wx_rect);
                     // Kondisi 12 px (`.cond`).
-                    ui.painter().text(
+                    wx_painter.text(
                         egui::pos2(left, wx_rect.top() + 32.0),
                         egui::Align2::LEFT_TOP,
                         crate::infrastructure::weather::label(cuaca.code),
-                        egui::FontId::proportional(style::T_SUBTITLE).into(),
+                        egui::FontId::proportional(style::T_SUBTITLE),
                         theme.ink,
                     );
 
                     // Detail tempat di dasar kartu
-                    ui.painter().text(
+                    wx_painter.text(
                         egui::pos2(left, wx_rect.top() + 48.0),
                         egui::Align2::LEFT_TOP,
                         &cuaca.place,

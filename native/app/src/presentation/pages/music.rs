@@ -273,7 +273,7 @@ impl Noktah {
 
         // Buka-tutup kolom lirik dengan animasi pegas yang smooth:
         let gap_max = style::S3;
-        let can_show_lyrics = (area.width() - 192.0 - gap_max).max(0.0) >= 100.0;
+        let can_show_lyrics = self.can_show_lyrics_panel(area.width());
         self.lyrics_anim.target = if self.settings.lyrics_enabled && can_show_lyrics { 1.0 } else { 0.0 };
 
         let t_lyr = if self.reduce_motion {
@@ -390,7 +390,6 @@ impl Noktah {
                             egui::vec2(track_w, 12.0),
                             Sense::click_and_drag(),
                         );
-                        let frac = (pos_s / dur_s).clamp(0.0, 1.0);
 
                         let hover = resp.hovered() || resp.dragged();
                         let jalur_h = if hover { 5.0 } else { 3.5 };
@@ -398,6 +397,38 @@ impl Noktah {
                             jalur_rect.center(),
                             egui::vec2(jalur_rect.width(), jalur_h),
                         );
+
+                        let can_seek = self.media.active && self.media.duration_ms > 0;
+                        let drag_id = Id::new("music_scrubber_drag_pos");
+                        if can_seek && (resp.dragged() || resp.clicked()) {
+                            if let Some(p) = resp.interact_pointer_pos() {
+                                let f = ((p.x - jalur.left()) / jalur.width()).clamp(0.0, 1.0);
+                                pos_s = f * dur_s;
+                                ui.data_mut(|d| d.insert_temp(drag_id, pos_s));
+                                self.lyric_manual_at = std::time::Instant::now();
+                            }
+                        } else if can_seek && resp.drag_stopped() {
+                            if let Some(p) = resp.interact_pointer_pos() {
+                                let f = ((p.x - jalur.left()) / jalur.width()).clamp(0.0, 1.0);
+                                pos_s = f * dur_s;
+                            } else if let Some(saved) = ui.data(|d| d.get_temp::<f32>(drag_id)) {
+                                pos_s = saved.clamp(0.0, dur_s);
+                            }
+                        }
+                        if can_seek && (resp.drag_stopped() || resp.clicked()) {
+                            // Klik langsung DAN lepas drag sama-sama melompat ke
+                            // posisi kursor. Ditahan di `seek_at` supaya thumb
+                            // tidak memantul balik sebelum SMTC mengonfirmasi.
+                            let target_ms = (pos_s * 1000.0) as i64;
+                            self.seek_at = Some((target_ms, std::time::Instant::now()));
+                            self.media_cmd(crate::infrastructure::music::Cmd::Seek(
+                                target_ms,
+                            ));
+                            self.lyric_manual_at = std::time::Instant::now();
+                        }
+
+                        let frac = (pos_s / dur_s).clamp(0.0, 1.0);
+
                         ui.painter().rect_filled(
                             jalur,
                             Rounding::same(jalur_h / 2.0),
@@ -418,26 +449,6 @@ impl Noktah {
                                 5.0,
                                 Color32::WHITE,
                             );
-                        }
-
-                        if (resp.dragged() || resp.clicked())
-                            && resp.interact_pointer_pos().is_some()
-                        {
-                            let p = resp.interact_pointer_pos().unwrap();
-                            let f = ((p.x - jalur.left()) / jalur.width()).clamp(0.0, 1.0);
-                            pos_s = f * dur_s;
-                            self.lyric_manual_at = std::time::Instant::now();
-                        }
-                        if resp.drag_stopped() || resp.clicked() {
-                            // Klik langsung DAN lepas drag sama-sama melompat ke
-                            // posisi kursor. Ditahan di `seek_at` supaya thumb
-                            // tidak memantul balik sebelum SMTC mengonfirmasi.
-                            let target_ms = (pos_s * 1000.0) as i64;
-                            self.seek_at = Some((target_ms, std::time::Instant::now()));
-                            self.media_cmd(crate::infrastructure::music::Cmd::Seek(
-                                target_ms,
-                            ));
-                            self.lyric_manual_at = std::time::Instant::now();
                         }
 
                         ui.add_sized(
@@ -775,7 +786,7 @@ impl Noktah {
                             // Ukuran huruf baris ini sebagai fungsi jarak dari posisi
                             // aktif (kontinu). Baris tetangga/selebihnya = `base_lyric_size`.
                             let d = (idx as f32 - self.lyric_anim_pos.pos).abs();
-                            let size_teks = if self.is_lyrics_synced() {
+                            let size_teks = if self.is_lyrics_synced() && aktif.is_some() {
                                 lyric_size_with(base_lyric_size, d)
                             } else {
                                 base_lyric_size
@@ -822,7 +833,11 @@ impl Noktah {
                                     .romaji
                                     .as_deref()
                                     .map(str::trim)
-                                    .filter(|s| !s.is_empty() && *s != line.text.trim())
+                                    .filter(|s| {
+                                        !s.is_empty()
+                                            && *s != line.text.trim()
+                                            && noktah_core::translit::is_clean_romaji(s)
+                                    })
                                 {
                                     let mut sub_job = egui::text::LayoutJob::default();
                                     sub_job.wrap.max_width = wrap_w;
@@ -919,7 +934,9 @@ impl Noktah {
                                     self.settings.lyric_offset_ms,
                                 ));
                                 // Klik pada baris lirik: langsung sinkron dan auto-follow baris tersebut
-                                self.lyric_manual_at = std::time::Instant::now() - std::time::Duration::from_secs(10);
+                                self.lyric_manual_at = std::time::Instant::now()
+                                    .checked_sub(std::time::Duration::from_secs(10))
+                                    .unwrap_or_else(std::time::Instant::now);
                             }
                         }
 
@@ -1008,7 +1025,9 @@ impl Noktah {
         }
 
         if let Some(target) = seek {
-            self.lyric_manual_at = std::time::Instant::now() - std::time::Duration::from_secs(10);
+            self.lyric_manual_at = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(10))
+                .unwrap_or_else(std::time::Instant::now);
             self.request_seek(target);
         }
     }
