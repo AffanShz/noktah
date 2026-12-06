@@ -167,30 +167,31 @@ pub fn spawn(ctx: egui::Context) -> UpdaterHandle {
 
 /// Memanggil GitHub API untuk memeriksa rilis terbaru.
 pub fn check_github() -> UpdateStatus {
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(6))
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(6)))
         .user_agent("Noktah-App")
-        .build();
+        .build()
+        .into();
 
     let resp = match agent
         .get("https://api.github.com/repos/AffanShz/noktah/releases/latest")
-        .set("Accept", "application/vnd.github.v3+json")
+        .header("Accept", "application/vnd.github.v3+json")
         .call()
     {
         Ok(r) => r,
-        Err(ureq::Error::Status(status, _)) => {
+        Err(ureq::Error::StatusCode(status)) => {
             let err = UpdateError::HttpStatus { status };
             crate::infrastructure::logger::warn("updater", &err.log_detail());
             return UpdateStatus::Error(err);
         }
-        Err(ureq::Error::Transport(t)) => {
-            let err = UpdateError::GitHubUnreachable(t.to_string());
+        Err(e) => {
+            let err = UpdateError::GitHubUnreachable(e.to_string());
             crate::infrastructure::logger::warn("updater", &err.log_detail());
             return UpdateStatus::Error(err);
         }
     };
 
-    let release: ReleaseInfo = match resp.into_json() {
+    let release: ReleaseInfo = match resp.into_body().read_json() {
         Ok(rel) => rel,
         Err(e) => {
             let err = UpdateError::InvalidReleaseJson(e.to_string());
@@ -399,22 +400,23 @@ pub fn download_and_stage(version: &str, zip_url: &str) -> UpdateStatus {
         return UpdateStatus::Error(UpdateError::StagingDirFailed(e.to_string()));
     }
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(60))
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(60)))
         .user_agent("Noktah-App")
-        .build();
+        .build()
+        .into();
 
     let resp = match agent.get(zip_url).call() {
         Ok(r) => r,
-        Err(ureq::Error::Status(status, _)) => {
+        Err(ureq::Error::StatusCode(status)) => {
             let _ = std::fs::remove_dir_all(&stage_dir);
             let err = UpdateError::HttpStatus { status };
             crate::infrastructure::logger::warn("updater", &err.log_detail());
             return UpdateStatus::Error(err);
         }
-        Err(ureq::Error::Transport(t)) => {
+        Err(e) => {
             let _ = std::fs::remove_dir_all(&stage_dir);
-            let err = UpdateError::DownloadFailed(t.to_string());
+            let err = UpdateError::DownloadFailed(e.to_string());
             crate::infrastructure::logger::warn("updater", &err.log_detail());
             return UpdateStatus::Error(err);
         }
@@ -422,7 +424,7 @@ pub fn download_and_stage(version: &str, zip_url: &str) -> UpdateStatus {
 
     let zip_path = stage_dir.join("update.zip");
     {
-        let mut reader = resp.into_reader().take((MAX_RELEASE_BYTES + 1) as u64);
+        let mut reader = resp.into_body().into_reader().take((MAX_RELEASE_BYTES + 1) as u64);
         let mut out = match std::fs::File::create(&zip_path) {
             Ok(f) => f,
             Err(e) => {
