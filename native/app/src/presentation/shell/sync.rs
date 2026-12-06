@@ -26,8 +26,10 @@ impl Noktah {
             // Konfirmasi seek: posisi baru dari SMTC sudah melewati target
             // (lagu berjalan terus), jadi tahanan slider boleh dilepas.
             if let Some((target, at)) = self.seek_at {
-                let confirm =
-                    update.state.active && update.state.position_ms.abs_diff(target) <= 1500;
+                let settle_min = at.elapsed() >= std::time::Duration::from_millis(150);
+                let confirm = settle_min
+                    && update.state.active
+                    && update.state.position_ms.abs_diff(target) <= 1500;
                 let kadaluarsa = at.elapsed() >= std::time::Duration::from_secs(3);
                 if confirm || kadaluarsa {
                     self.seek_at = None;
@@ -49,10 +51,20 @@ impl Noktah {
                         .dominant
                         .map(|[r, g, b]| egui::Color32::from_rgb(r, g, b));
                 }
+            } else if update.track_id != self.art_for {
+                self.art = None;
+                self.art_for = update.track_id.clone();
+                self.album_accent = None;
             }
 
+            let has_metadata =
+                !self.media.title.trim().is_empty() || !self.media.artist.trim().is_empty();
             let track = format!("{}|{}", self.media.title, self.media.artist);
-            if self.media.active && self.settings.lyrics_enabled && track != self.lyrics_for {
+            if self.media.active
+                && has_metadata
+                && self.settings.lyrics_enabled
+                && track != self.lyrics_for
+            {
                 // Lagu berganti (atau baru mulai): bentuk menyusut ke garis
                 // tipis dulu, lalu membesar lagi begitu liriknya siap.
                 if !self.lyrics_for.is_empty() {
@@ -210,17 +222,32 @@ impl Noktah {
     pub(crate) fn poll_ai(&mut self) {
         while let Ok(event) = self.ai.rx.try_recv() {
             match event {
-                AiEvent::Delta(text) => {
+                AiEvent::Delta { epoch, text } => {
+                    if epoch != self.ask_epoch {
+                        continue;
+                    }
                     if let Some(last) = self.chat.last_mut() {
                         last.content.push_str(&text);
                     }
                 }
-                AiEvent::Done => {
+                AiEvent::Done { epoch } => {
+                    if epoch != self.ask_epoch {
+                        continue;
+                    }
                     self.ai_busy = false;
                     self.save_chat();
                 }
-                AiEvent::Error(pesan) => {
+                AiEvent::Error { epoch, message: pesan } => {
+                    if epoch != self.ask_epoch {
+                        continue;
+                    }
                     self.ai_busy = false;
+                    if matches!(
+                        self.chat.last(),
+                        Some(m) if m.role == noktah_core::model::Role::Assistant && m.content.trim().is_empty()
+                    ) {
+                        self.chat.pop();
+                    }
                     crate::infrastructure::logger::error("ai", &pesan);
                     self.banner = Some((format!("AI: {pesan}"), Instant::now()));
                 }
@@ -266,12 +293,26 @@ impl Noktah {
             .map(|m| (m.role, m.content.clone()))
             .collect();
 
-        let _ = self.ai.tx.send(ai::AiRequest {
-            base_url: self.settings.base_url.clone(),
-            model: self.settings.model.clone(),
-            api_key: self.api_key.clone(),
-            messages,
-        });
+        if self
+            .ai
+            .tx
+            .send(ai::AiRequest {
+                epoch: self.ask_epoch,
+                base_url: self.settings.base_url.clone(),
+                model: self.settings.model.clone(),
+                api_key: self.api_key.clone(),
+                messages,
+            })
+            .is_err()
+        {
+            self.ai_busy = false;
+            if matches!(
+                self.chat.last(),
+                Some(m) if m.role == noktah_core::model::Role::Assistant && m.content.trim().is_empty()
+            ) {
+                self.chat.pop();
+            }
+        }
     }
 
     /// Minta worker kuota membaca ulang sekarang, tanpa menunggu 3 menit.
@@ -344,6 +385,7 @@ impl Noktah {
         {
             self.agent.active = false;
             self.agent.status = noktah_core::model::AgentStatus::Idle;
+            self.agent.subagents.clear();
         }
 
         // 2. Tarik event dari IPC channel
@@ -395,7 +437,7 @@ impl Noktah {
                         self.agent.permission_mode = mode;
                     }
 
-                    let ev_clean = payload.hook_event_name.trim().to_lowercase();
+                    let has_pending_perm = !self.pending_permissions.is_empty();
                     if matches!(
                         ev_clean.as_str(),
                         "sessionstart"
@@ -414,7 +456,10 @@ impl Noktah {
                     match ev_clean.as_str() {
                         "sessionstart" | "start" | "idle" | "ready" | "reset" => {
                             self.agent.active = true;
-                            self.agent.status = noktah_core::model::AgentStatus::Idle;
+                            self.agent.subagents.clear();
+                            if !has_pending_perm {
+                                self.agent.status = noktah_core::model::AgentStatus::Idle;
+                            }
                             self.agent.logs.push("[Session Started]".into());
                         }
                         "userpromptsubmit" | "preinvocation" | "prompt" | "query" | "thinking" | "plan" | "planning" | "request" => {
@@ -423,79 +468,98 @@ impl Noktah {
                             if !prompt.is_empty() {
                                 self.agent.logs.push(format!("> {}", prompt));
                             }
-                            self.agent.status = noktah_core::model::AgentStatus::PromptSubmitted {
-                                prompt: if prompt.is_empty() {
-                                    "Thinking...".into()
-                                } else {
-                                    prompt
-                                },
-                                timestamp: now,
-                            };
+                            if !has_pending_perm {
+                                self.agent.status = noktah_core::model::AgentStatus::PromptSubmitted {
+                                    prompt: if prompt.is_empty() {
+                                        "Thinking...".into()
+                                    } else {
+                                        prompt
+                                    },
+                                    timestamp: now,
+                                };
+                            }
                         }
                         "postinvocation" => {
                             self.agent.active = true;
-                            self.agent.status = noktah_core::model::AgentStatus::PromptSubmitted {
-                                prompt: "Processing response...".into(),
-                                timestamp: now,
-                            };
+                            if !has_pending_perm {
+                                self.agent.status = noktah_core::model::AgentStatus::PromptSubmitted {
+                                    prompt: "Processing response...".into(),
+                                    timestamp: now,
+                                };
+                            }
                         }
                         "pretooluse" | "tool" | "working" | "busy" | "run" | "running" | "build" | "building" | "executing" | "work" => {
                             self.agent.active = true;
                             let tool = payload.tool_name.or(payload.prompt).unwrap_or_else(|| "Tool".into());
                             let input = payload.tool_input.unwrap_or_default();
-                            self.agent.status = noktah_core::model::AgentStatus::ToolRunning {
-                                tool,
-                                input,
-                                start_time: now,
-                            };
+                            if !has_pending_perm {
+                                self.agent.status = noktah_core::model::AgentStatus::ToolRunning {
+                                    tool,
+                                    input,
+                                    start_time: now,
+                                };
+                            }
                         }
                         "posttooluse" | "tool_done" | "tool_finish" | "tool_completed" => {
                             self.agent.active = true;
                             let dur = payload.duration_ms.unwrap_or(0);
                             let tool = payload.tool_name.unwrap_or_default();
                             self.agent.logs.push(format!("✔ {} ({}ms)", tool, dur));
-                            self.agent.status = noktah_core::model::AgentStatus::PromptSubmitted {
-                                prompt: "Processing tool response...".into(),
-                                timestamp: now,
-                            };
+                            if !has_pending_perm {
+                                self.agent.status = noktah_core::model::AgentStatus::PromptSubmitted {
+                                    prompt: "Processing tool response...".into(),
+                                    timestamp: now,
+                                };
+                            }
                         }
                         "subagentstart" | "subagent_start" | "spawn" => {
                             self.agent.active = true;
                             if let (Some(id), Some(typ)) = (payload.agent_id, payload.agent_type) {
-                                self.agent.subagents.push(noktah_core::model::SubagentInfo {
-                                    agent_id: id,
-                                    agent_type: typ,
-                                    status: "running".into(),
-                                });
-                                self.agent.status = noktah_core::model::AgentStatus::Subagents(
-                                    self.agent.subagents.clone(),
-                                );
-                            }
-                        }
-                        "subagentstop" | "subagent_stop" => {
-                            self.agent.active = true;
-                            if let Some(id) = payload.agent_id {
-                                self.agent.subagents.retain(|s| s.agent_id != id);
-                                if self.agent.subagents.is_empty() {
-                                    self.agent.status = noktah_core::model::AgentStatus::PromptSubmitted {
-                                        prompt: "Subagents completed".into(),
-                                        timestamp: now,
-                                    };
+                                if let Some(existing) = self.agent.subagents.iter_mut().find(|s| s.agent_id == id) {
+                                    existing.agent_type = typ;
+                                    existing.status = "running".into();
                                 } else {
+                                    self.agent.subagents.push(noktah_core::model::SubagentInfo {
+                                        agent_id: id,
+                                        agent_type: typ,
+                                        status: "running".into(),
+                                    });
+                                }
+                                if !has_pending_perm {
                                     self.agent.status = noktah_core::model::AgentStatus::Subagents(
                                         self.agent.subagents.clone(),
                                     );
                                 }
                             }
                         }
+                        "subagentstop" | "subagent_stop" => {
+                            self.agent.active = true;
+                            if let Some(id) = payload.agent_id {
+                                self.agent.subagents.retain(|s| s.agent_id != id);
+                                if !has_pending_perm {
+                                    if self.agent.subagents.is_empty() {
+                                        self.agent.status = noktah_core::model::AgentStatus::PromptSubmitted {
+                                            prompt: "Subagents completed".into(),
+                                            timestamp: now,
+                                        };
+                                    } else {
+                                        self.agent.status = noktah_core::model::AgentStatus::Subagents(
+                                            self.agent.subagents.clone(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         "stop" | "done" | "completed" | "finish" | "finished" | "success" => {
                             self.agent.active = true;
                             let last_msg = payload.last_assistant_message.or(payload.prompt).unwrap_or_default();
-                            self.agent.status = noktah_core::model::AgentStatus::Completed {
-                                summary: "Task finished".into(),
-                                last_message: last_msg,
-                                timestamp: now,
-                            };
+                            if !has_pending_perm {
+                                self.agent.status = noktah_core::model::AgentStatus::Completed {
+                                    summary: "Task finished".into(),
+                                    last_message: last_msg,
+                                    timestamp: now,
+                                };
+                            }
                         }
                         "error" | "fail" | "failed" | "crash" | "panic" | "exception" => {
                             self.agent.active = true;
@@ -504,12 +568,18 @@ impl Noktah {
                                 .or(payload.tool_name)
                                 .unwrap_or_else(|| "Error occurred".into());
                             self.agent.logs.push(format!("✖ Error: {}", msg));
-                            self.agent.status = noktah_core::model::AgentStatus::Error {
-                                message: msg,
-                                timestamp: now,
-                            };
+                            if !has_pending_perm {
+                                self.agent.status = noktah_core::model::AgentStatus::Error {
+                                    message: msg,
+                                    timestamp: now,
+                                };
+                            }
                         }
                         _ => {}
+                    }
+                    if self.agent.logs.len() > 100 {
+                        let drop_n = self.agent.logs.len() - 100;
+                        self.agent.logs.drain(0..drop_n);
                     }
                 }
                 crate::infrastructure::ipc::IpcEvent::PermissionRequest {
@@ -556,7 +626,7 @@ impl Noktah {
                         } else {
                             self.agent.status = noktah_core::model::AgentStatus::Idle;
                             // Tutup notch jika tidak sedang di-hover kursor
-                            if self.hover_since.is_none() {
+                            if !self.hovered {
                                 self.open.target = 0.0;
                                 self.open_h.target = 0.0;
                             }
@@ -815,6 +885,7 @@ impl Noktah {
                             self.allow_force_quit_until = None;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             if !cfg!(test) {
+                                crate::infrastructure::os::cleanup_tray();
                                 std::process::exit(0);
                             }
                         }

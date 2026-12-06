@@ -50,11 +50,31 @@ pub fn load<T: DeserializeOwned + Default>(name: &str) -> T {
 
 /// Menulis payload string JSON yang sudah diserialisasi secara atomik ke direktori tertentu via `.tmp`.
 pub fn save_raw_in(dir: &Path, name: &str, raw: &str) -> Result<(), String> {
+    use std::io::Write;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = dir.join(name);
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, raw).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    {
+        let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        if let Err(e) = f.write_all(raw.as_bytes()).and_then(|()| f.sync_all()) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+    }
+    for attempt in 0..3 {
+        match std::fs::rename(&tmp, &path) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < 2 => {
+                let _ = e;
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e.to_string());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Menulis payload string JSON yang sudah diserialisasi secara atomik via `.tmp`.

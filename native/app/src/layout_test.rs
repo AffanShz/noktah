@@ -2850,7 +2850,12 @@ mod tests {
         app.ai_busy = true;
         app.begin_shutdown(None);
         assert_eq!(app.active_shutdown_attempt, Some(1));
-        ai_tx.send(AiEvent::Delta("jangan masuk".into())).unwrap();
+        ai_tx
+            .send(AiEvent::Delta {
+                epoch: 0,
+                text: "jangan masuk".into(),
+            })
+            .unwrap();
 
         let _ = ctx.run(Default::default(), |ctx| {
             app.update_frame(ctx);
@@ -2859,7 +2864,10 @@ mod tests {
             app.chat[0].content.is_empty(),
             "update_frame tidak boleh mengonsumsi AI delta selama shutdown pending"
         );
-        assert!(matches!(app.ai.rx.try_recv(), Ok(AiEvent::Delta(_))));
+        assert!(matches!(
+            app.ai.rx.try_recv(),
+            Ok(AiEvent::Delta { .. })
+        ));
 
         // 2. Jika persist_gen berubah di balik attempt 1, ShutdownReady(1) harus memicu attempt 2
         app.save_chat();

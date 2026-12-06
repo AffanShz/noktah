@@ -205,6 +205,7 @@ pub fn capture_raw(x: i32, y: i32, w: i32, h: i32) -> Option<(usize, usize, Vec<
 
         let lama = SelectObject(mem, dib);
         SetStretchBltMode(mem, HALFTONE);
+        let _ = windows::Win32::Graphics::Gdi::SetBrushOrgEx(mem, 0, 0, None);
         let ok = StretchBlt(mem, 0, 0, dw, dh, layar, x, y, w, h, SRCCOPY).as_bool();
 
         let mut rgba = Vec::with_capacity((dw * dh * 4) as usize);

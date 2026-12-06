@@ -273,7 +273,7 @@ impl Noktah {
 
         // Buka-tutup kolom lirik dengan animasi pegas yang smooth:
         let gap_max = style::S3;
-        let can_show_lyrics = (area.width() - 192.0 - gap_max).max(0.0) >= 100.0;
+        let can_show_lyrics = self.can_show_lyrics_panel(area.width());
         self.lyrics_anim.target = if self.settings.lyrics_enabled && can_show_lyrics { 1.0 } else { 0.0 };
 
         let t_lyr = if self.reduce_motion {

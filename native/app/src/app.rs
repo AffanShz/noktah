@@ -400,12 +400,23 @@ impl Noktah {
         let new_path = baru.calendar_ics_path.trim().to_string();
 
         self.settings = baru;
+        self.settings_epoch = self.settings_epoch.wrapping_add(1);
         self.ask_epoch = self.ask_epoch.wrapping_add(1);
         self.custom_accent_input = self.settings.custom_accent_hex.clone().unwrap_or_default();
+        let active_pages = self.active_nav_pages();
+        if !active_pages.contains(&self.current_page) {
+            self.current_page = active_pages
+                .first()
+                .copied()
+                .unwrap_or(NotchPage::Music);
+        }
         let _ = crate::infrastructure::os::set_autostart(self.settings.start_with_windows);
         crate::infrastructure::os::set_always_on_top(self.settings.always_on_top);
         self.reduce_motion = !crate::infrastructure::os::animations_enabled()
             && !self.settings.force_animation;
+        if self.settings.lyrics_enabled && self.media.active {
+            self.refresh_lyrics_enrichment();
+        }
 
         if !new_enabled {
             self.calendar_events.clear();
@@ -522,7 +533,9 @@ impl Noktah {
             glass_gen: 0,
             glass_dirty: false,
             custom_accent_input,
-            lyric_manual_at: Instant::now() - std::time::Duration::from_secs(10),
+            lyric_manual_at: Instant::now()
+                .checked_sub(std::time::Duration::from_secs(10))
+                .unwrap_or_else(Instant::now),
             album_accent: None,
             scrubber_expand: Spring::with(0.0, 280.0, 22.0),
             lyrics_anim: Spring::from_spec(
@@ -531,13 +544,17 @@ impl Noktah {
             ),
             pill: Spring::from_spec(pill_w, MORPH_PILL),
             last_active_lyric: None,
-            lyric_line_active_at: Instant::now() - std::time::Duration::from_secs(10),
+            lyric_line_active_at: Instant::now()
+                .checked_sub(std::time::Duration::from_secs(10))
+                .unwrap_or_else(Instant::now),
             lyric_scroll_pos: 0.0,
             lyric_target_scroll: 0.0,
             lyric_anim_pos: Spring::from_spec(0.0, MORPH_LYRIC_LINE),
             mini_prev_lyric: None,
             mini_curr_lyric: None,
-            mini_lyric_at: Instant::now() - std::time::Duration::from_secs(10),
+            mini_lyric_at: Instant::now()
+                .checked_sub(std::time::Duration::from_secs(10))
+                .unwrap_or_else(Instant::now),
             bands: crate::infrastructure::audio::spawn(ctx.clone()),
             levels: [0.0; 4],
             banner: None,
@@ -568,7 +585,9 @@ impl Noktah {
             calendar_events: Vec::new(),
             calendar_error: None,
             calendar_path,
-            last_calendar_check: Instant::now() - std::time::Duration::from_secs(60),
+            last_calendar_check: Instant::now()
+                .checked_sub(std::time::Duration::from_secs(60))
+                .unwrap_or_else(Instant::now),
             calendar_worker: crate::infrastructure::calendar_worker::spawn(ctx.clone()),
             calendar_debounce_at: None,
             file_shelf: Vec::new(),
@@ -664,19 +683,25 @@ impl Noktah {
             glass_gen: 0,
             glass_dirty: false,
             custom_accent_input: String::new(),
-            lyric_manual_at: Instant::now() - std::time::Duration::from_secs(10),
+            lyric_manual_at: Instant::now()
+                .checked_sub(std::time::Duration::from_secs(10))
+                .unwrap_or_else(Instant::now),
             album_accent: None,
             scrubber_expand: Spring::with(0.0, 280.0, 22.0),
             lyrics_anim: Spring::from_spec(1.0, MORPH_LYRICS),
             pill: Spring::from_spec(pill_w, MORPH_PILL),
             last_active_lyric: None,
-            lyric_line_active_at: Instant::now() - std::time::Duration::from_secs(10),
+            lyric_line_active_at: Instant::now()
+                .checked_sub(std::time::Duration::from_secs(10))
+                .unwrap_or_else(Instant::now),
             lyric_scroll_pos: 0.0,
             lyric_target_scroll: 0.0,
             lyric_anim_pos: Spring::from_spec(0.0, MORPH_LYRIC_LINE),
             mini_prev_lyric: None,
             mini_curr_lyric: None,
-            mini_lyric_at: Instant::now() - std::time::Duration::from_secs(10),
+            mini_lyric_at: Instant::now()
+                .checked_sub(std::time::Duration::from_secs(10))
+                .unwrap_or_else(Instant::now),
             bands: crate::infrastructure::audio::AudioHandle::dummy(),
             levels: [0.0; 4],
             banner: None,
@@ -707,7 +732,9 @@ impl Noktah {
             calendar_events: Vec::new(),
             calendar_error: None,
             calendar_path: String::new(),
-            last_calendar_check: Instant::now() - std::time::Duration::from_secs(60),
+            last_calendar_check: Instant::now()
+                .checked_sub(std::time::Duration::from_secs(60))
+                .unwrap_or_else(Instant::now),
             calendar_worker: crate::infrastructure::calendar_worker::CalendarHandle::dummy(),
             calendar_debounce_at: None,
             file_shelf: Vec::new(),
@@ -724,6 +751,10 @@ impl Noktah {
             app.current_page = p;
         }
         app
+    }
+
+    pub(crate) fn can_show_lyrics_panel(&self, content_w: f32) -> bool {
+        (content_w - 192.0 - crate::presentation::style::S3).max(0.0) >= 100.0
     }
 
     pub fn tr(&self, key: &str) -> &'static str {
