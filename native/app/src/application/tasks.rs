@@ -49,7 +49,9 @@ impl<S: Store> TaskList<S> {
             return false;
         }
 
-        let mut task = Todo::new(format!("t_{now_ms:x}"), text, now_ms);
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut task = Todo::new(format!("t_{now_ms:x}_{seq}"), text, now_ms);
         let hint = due_hint.trim();
         if !hint.is_empty() {
             task.due_at = reminders::time_to_due_at(hint, now_ms);
@@ -115,9 +117,8 @@ impl<S: Store> TaskList<S> {
     pub fn next_due(&self, now_ms: i64) -> Option<&Todo> {
         self.items
             .iter()
-            .filter(|t| !t.done)
+            .filter(|t| !t.done && t.due_at.is_some_and(|d| d >= now_ms))
             .min_by_key(|t| t.due_at.unwrap_or(i64::MAX))
-            .filter(|t| t.due_at.is_some_and(|d| d >= now_ms) || t.due_at.is_none())
     }
 
     /// Pindahkan daftar dari penyimpanan lain (mis. setelah impor setelan).

@@ -44,7 +44,7 @@ fn main() {
   </compatibility>
 </assembly>
 "#,
-        env!("CARGO_PKG_VERSION")
+        env!("CARGO_PKG_VERSION").split('-').next().unwrap_or("0.0.0")
     );
     res.set_manifest(&manifest);
 

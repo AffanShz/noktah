@@ -120,13 +120,15 @@ impl CustomTile {
 
     /// Kapan tile kedaluwarsa dalam milidetik epoch (jika memiliki TTL).
     pub fn expires_at_ms(&self) -> Option<i64> {
-        self.ttl_secs
-            .map(|ttl| self.updated_at_ms.saturating_add((ttl as i64).saturating_mul(1000)))
+        self.ttl_secs.map(|ttl| {
+            let ttl_i64 = i64::try_from(ttl.min(86_400)).unwrap_or(86_400);
+            self.updated_at_ms.saturating_add(ttl_i64.saturating_mul(1000))
+        })
     }
 
     /// Apakah tile telah melewati batas TTL pada waktu `now_ms`.
     pub fn is_expired(&self, now_ms: i64) -> bool {
-        self.expires_at_ms().map_or(false, |exp| now_ms >= exp)
+        self.expires_at_ms().is_some_and(|exp| now_ms >= exp)
     }
 }
 
@@ -148,7 +150,9 @@ impl TileStore {
         self.prune_expired(now_ms);
         let tile = tile.normalized(now_ms);
 
-        if tile.value.is_empty() && tile.subtitle.is_none() && tile.progress.is_none() {
+        if tile.is_expired(now_ms)
+            || (tile.value.is_empty() && tile.subtitle.is_none() && tile.progress.is_none())
+        {
             return false;
         }
 
@@ -198,7 +202,7 @@ impl TileStore {
             .filter_map(|t| {
                 t.expires_at_ms().map(|exp| {
                     if exp > now_ms {
-                        (exp - now_ms) as u64
+                        exp.abs_diff(now_ms)
                     } else {
                         0
                     }

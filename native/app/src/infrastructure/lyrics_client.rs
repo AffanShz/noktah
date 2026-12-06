@@ -221,12 +221,23 @@ impl LyricsHandle {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AiConfigSnapshot {
     pub base_url: String,
     pub model: String,
     pub api_key: String,
     pub keyless: bool,
+}
+
+impl std::fmt::Debug for AiConfigSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AiConfigSnapshot")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key", &if self.api_key.is_empty() { "" } else { "[REDACTED]" })
+            .field("keyless", &self.keyless)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -403,6 +414,9 @@ fn ai_enrich_batch(
         }
 
         if need_tr_chunk {
+            if cancelled() {
+                return updated;
+            }
             let lang_name = match target_lang {
                 noktah_core::Lang::Id => "natural Indonesian",
                 noktah_core::Lang::En => "natural English",
@@ -533,15 +547,15 @@ fn google_romaji_batch(
 
     let mut chunks: Vec<Vec<usize>> = Vec::new();
     let mut cur_chunk: Vec<usize> = Vec::new();
-    let mut cur_bytes = 0usize;
+    let mut cur_enc_len = 0usize;
     for idx in targets {
-        let line_bytes = lines[idx].text.len();
-        if !cur_chunk.is_empty() && (cur_chunk.len() >= 10 || cur_bytes + line_bytes > 500) {
+        let enc_len = urlencode(&lines[idx].text).len();
+        if !cur_chunk.is_empty() && (cur_chunk.len() >= 10 || cur_enc_len + enc_len > 1400) {
             chunks.push(std::mem::take(&mut cur_chunk));
-            cur_bytes = 0;
+            cur_enc_len = 0;
         }
         cur_chunk.push(idx);
-        cur_bytes += line_bytes;
+        cur_enc_len += enc_len;
     }
     if !cur_chunk.is_empty() {
         chunks.push(cur_chunk);
@@ -1167,7 +1181,7 @@ fn fetch_kugou(
         format!("{} - {}", clean_title, req.artist)
     };
     let url = format!(
-        "http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword={}&page=1&pagesize=5",
+        "https://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword={}&page=1&pagesize=5",
         urlencode(&query)
     );
     let json: serde_json::Value = get_json(agent, &url, cancelled)?;
@@ -1207,7 +1221,8 @@ fn fetch_kugou(
     let song_hash = hashes.get(best_idx)?;
 
     let search_lyr_url = format!(
-        "http://lyrics.kugou.com/search?ver=1&man=yes&client=pc&hash={song_hash}"
+        "https://lyrics.kugou.com/search?ver=1&man=yes&client=pc&hash={}",
+        urlencode(song_hash)
     );
     let lyr_json: serde_json::Value = get_json(agent, &search_lyr_url, cancelled)?;
     let candidate = lyr_json.get("candidates")?.as_array()?.first()?;
@@ -1215,7 +1230,8 @@ fn fetch_kugou(
     let cand_key = candidate.get("accesskey")?.as_str()?;
 
     let download_url = format!(
-        "http://lyrics.kugou.com/download?ver=1&client=pc&id={cand_id}&accesskey={cand_key}&fmt=lrc&charset=utf8"
+        "https://lyrics.kugou.com/download?ver=1&client=pc&id={cand_id}&accesskey={}&fmt=lrc&charset=utf8",
+        urlencode(cand_key)
     );
     let down_json: serde_json::Value = get_json(agent, &download_url, cancelled)?;
     let b64_content = down_json.get("content")?.as_str()?;
@@ -1240,15 +1256,25 @@ fn decode_base64(input: &str) -> Option<String> {
     let mut bytes = Vec::new();
     let mut buf: u32 = 0;
     let mut bits: u32 = 0;
+    let mut seen_pad = false;
 
     for &b in input.as_bytes() {
+        if matches!(b, b'\r' | b'\n' | b' ') {
+            continue;
+        }
+        if b == b'=' {
+            seen_pad = true;
+            continue;
+        }
+        if seen_pad {
+            return None;
+        }
         let val = match b {
             b'A'..=b'Z' => (b - b'A') as u32,
             b'a'..=b'z' => (b - b'a' + 26) as u32,
             b'0'..=b'9' => (b - b'0' + 52) as u32,
             b'+' => 62,
             b'/' => 63,
-            b'=' | b'\r' | b'\n' | b' ' => continue,
             _ => return None,
         };
         buf = (buf << 6) | val;

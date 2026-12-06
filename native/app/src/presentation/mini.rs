@@ -221,7 +221,7 @@ pub(crate) fn format_agent_status_label(
 ) -> String {
     match status {
         noktah_core::model::AgentStatus::AwaitingApproval(_) => {
-            "Izin [Alt+Y / Alt+N]".to_string()
+            "Izin [Alt+Y / Alt+D]".to_string()
         }
         noktah_core::model::AgentStatus::ToolRunning { tool, .. } => {
             let clean = clean_tool_name(tool);
@@ -254,7 +254,7 @@ fn draw_minimal_pill(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
             noktah_core::model::AgentStatus::AwaitingApproval(_)
         ) && ctx.pending_approval_count > 1
         {
-            format!("Izin (1/{}) [Alt+Y/N]", ctx.pending_approval_count)
+            format!("Izin (1/{}) [Alt+Y/D]", ctx.pending_approval_count)
         } else {
             format_agent_status_label(&ctx.agent.status, &ctx.clock)
         };
@@ -283,7 +283,7 @@ fn draw_minimal_pill(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
         badge,
         ctx.mascot,
         &ctx.agent.status,
-        true,
+        ctx.agent.active,
         ctx.t,
     );
 
@@ -297,8 +297,10 @@ fn draw_minimal_pill(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
     for i in 0..n_bars {
         let bx = eq_left + i as f32 * (bar_w + spacing) + bar_w / 2.0;
         let energy = ctx.levels[i];
-        let h = if ctx.media.playing {
+        let h = if ctx.media.playing && !ctx.reduce_motion {
             (4.0 + energy * 10.0).clamp(4.0, 14.0)
+        } else if ctx.reduce_motion {
+            4.0
         } else {
             let phase = ctx.t * 2.5 + i as f32 * 0.8;
             4.0 + phase.sin().abs() * 4.0
@@ -453,8 +455,10 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
                 let fase = [0.0, 1.1, 2.2, 3.3];
                 let kecepatan = [3.2, 4.0, 2.8, 3.6];
                 for j in 0..4 {
-                    let tinggi = if hidup {
+                    let tinggi = if hidup && !ctx.reduce_motion {
                         4.0 + 18.0 * ctx.levels[j].clamp(0.0, 1.0)
+                    } else if ctx.reduce_motion {
+                        4.0
                     } else {
                         4.0 + 14.0 * (0.5 + 0.5 * (ctx.t * kecepatan[j] + fase[j]).sin())
                     };
@@ -549,39 +553,43 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
             y_bounds,
         );
 
-        let pemisah = " — ";
-        let g = painter.layout_no_wrap(pemisah.into(), FontId::proportional(11.0 * scale), theme.faint);
-        let px = x + judul_w.min(
-            painter
-                .layout_no_wrap(ctx.media.title.clone(), title_font, theme.ink)
-                .size()
-                .x,
-        );
-        let sep_w = g.size().x;
         let col_end = (x + 175.0).min(rect.right() - PAD);
-        let sep_clip = Rect::from_min_max(
-            egui::pos2(px, y_bounds.0),
-            egui::pos2(col_end.max(px), y_bounds.1),
-        );
-        painter.with_clip_rect(sep_clip).galley(
-            egui::pos2(px, cy - g.size().y / 2.0),
-            g,
-            theme.faint,
-        );
+        if !ctx.media.artist.trim().is_empty() {
+            let pemisah = " — ";
+            let g = painter.layout_no_wrap(pemisah.into(), FontId::proportional(11.0 * scale), theme.faint);
+            let px = x + judul_w.min(
+                painter
+                    .layout_no_wrap(ctx.media.title.clone(), title_font, theme.ink)
+                    .size()
+                    .x,
+            );
+            let sep_w = g.size().x;
+            let sep_clip = Rect::from_min_max(
+                egui::pos2(px, y_bounds.0),
+                egui::pos2(col_end.max(px), y_bounds.1),
+            );
+            painter.with_clip_rect(sep_clip).galley(
+                egui::pos2(px, cy - g.size().y / 2.0),
+                g,
+                theme.faint,
+            );
 
-        let artist_x = (px + sep_w + 2.0).max(px + 14.0);
-        let artist_w = (col_end - artist_x).max(16.0).min(48.0);
-        clipped_text(
-            painter,
-            &ctx.media.artist,
-            FontId::proportional(11.5 * scale),
-            theme.accent,
-            artist_x,
-            cy,
-            artist_w,
-            ctx.t,
-            y_bounds,
-        );
+            let artist_x = (px + sep_w + 2.0).max(px + 14.0);
+            let artist_w = (col_end - artist_x).clamp(0.0, 48.0);
+            if artist_w > 4.0 {
+                clipped_text(
+                    painter,
+                    &ctx.media.artist,
+                    FontId::proportional(11.5 * scale),
+                    theme.accent,
+                    artist_x,
+                    cy,
+                    artist_w,
+                    ctx.t,
+                    y_bounds,
+                );
+            }
+        }
         x += 175.0;
     }
 
@@ -762,8 +770,10 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
         let fase = [0.0, 1.1, 2.2, 3.3];
         let kecepatan = [3.2, 4.0, 2.8, 3.6];
         for i in 0..4 {
-            let tinggi = if hidup {
+            let tinggi = if hidup && !ctx.reduce_motion {
                 4.0 + 18.0 * ctx.levels[i].clamp(0.0, 1.0)
+            } else if ctx.reduce_motion {
+                4.0
             } else {
                 4.0 + 14.0 * (0.5 + 0.5 * (ctx.t * kecepatan[i] + fase[i]).sin())
             };
@@ -1089,6 +1099,23 @@ fn agent_aura(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
     }
 }
 
+/// Mengembalikan rect tombol `(Play/Pause, Next)` pada pill saat `mini_controls` aktif & lirik tampil.
+pub fn mini_control_rects(
+    rect: Rect,
+    settings: &noktah_core::Settings,
+    show_media: bool,
+    has_lyrics: bool,
+) -> Option<(Rect, Rect)> {
+    if !show_media || !settings.mini_lyrics || !has_lyrics || !settings.mini_controls {
+        return None;
+    }
+    let cy = rect.center().y;
+    let cx = rect.right() - PAD - 64.0;
+    let play = Rect::from_center_size(egui::pos2(cx + 12.0, cy), egui::vec2(24.0, 24.0));
+    let next = Rect::from_center_size(egui::pos2(cx + 42.0, cy), egui::vec2(24.0, 24.0));
+    Some((play, next))
+}
+
 // ============================================================
 // Geometri dan warna: fungsi murni yang bisa ditest
 // ============================================================
@@ -1155,7 +1182,7 @@ mod tests {
             suggestions: Vec::new(),
             session_title: None,
         });
-        assert_eq!(format_agent_status_label(&status_appr, clock), "Izin [Alt+Y / Alt+N]");
+        assert_eq!(format_agent_status_label(&status_appr, clock), "Izin [Alt+Y / Alt+D]");
 
         let status_idle = noktah_core::model::AgentStatus::Idle;
         assert_eq!(format_agent_status_label(&status_idle, clock), "10:30");

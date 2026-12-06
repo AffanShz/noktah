@@ -36,20 +36,24 @@ mod tests {
     }
 
     /// Kebutuhan vertikal minimum tiap halaman, mengikuti angka kompak baru.
-    fn page_needs() -> [(&'static str, f32); 5] {
+    fn page_needs() -> [(&'static str, f32); 7] {
         let art = 44.0; // `.art` sampul halaman Musik
         let scrubber = 12.0;
         let transport = 36.0; // `.ib.play` tombol terbesar
         let ring = 76.0; // `.ring` dan cincin Focus
         let input = 32.0; // `.field`
         let tile = 64.0; // kartu sistem (tiga tile sejajar)
+        let system_footer = 18.0 + style::S1;
+        let agent_header_and_card = 24.0 + 48.0;
 
         [
+            ("Home", 68.0),
             ("Music", art + style::S1 + scrubber + style::S1 + transport),
             ("Tasks", input + style::S1 + 30.0),
             ("Focus", ring),
-            ("System", tile),
+            ("System", tile + system_footer),
             ("Ask", input),
+            ("Agent", agent_header_and_card),
         ]
     }
 

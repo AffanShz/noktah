@@ -226,19 +226,39 @@ pub fn check_github() -> UpdateStatus {
 
 /// Mengekstrak hash SHA-256 `(noktah-native.exe, noktah-hook.exe)` dari berkas `BACA-DULU.txt`.
 pub fn parse_baca_dulu_hashes(text: &str) -> (Option<String>, Option<String>) {
-    let mut found = Vec::new();
+    let mut exe_hash: Option<String> = None;
+    let mut hook_hash: Option<String> = None;
+    let mut ordered: Vec<String> = Vec::new();
+    let mut current_target: Option<&'static str> = None;
+
     for line in text.lines() {
-        if !line.to_ascii_lowercase().contains("sha256") {
+        let low = line.to_ascii_lowercase();
+        if low.contains("noktah-native.exe") {
+            current_target = Some("exe");
+        } else if low.contains("noktah-hook.exe") {
+            current_target = Some("hook");
+        }
+        if !low.contains("sha256") {
             continue;
         }
         for tok in line.split(|c: char| c.is_whitespace() || c == ':') {
             if tok.len() == 64 && tok.bytes().all(|b| b.is_ascii_hexdigit()) {
-                found.push(tok.to_ascii_lowercase());
+                let h = tok.to_ascii_lowercase();
+                ordered.push(h.clone());
+                match current_target {
+                    Some("exe") if exe_hash.is_none() => exe_hash = Some(h),
+                    Some("hook") if hook_hash.is_none() => hook_hash = Some(h),
+                    _ => {}
+                }
                 break;
             }
         }
     }
-    (found.first().cloned(), found.get(1).cloned())
+    if exe_hash.is_none() && hook_hash.is_none() {
+        (ordered.first().cloned(), ordered.get(1).cloned())
+    } else {
+        (exe_hash.or_else(|| ordered.first().cloned()), hook_hash.or_else(|| ordered.get(1).cloned()))
+    }
 }
 
 pub(crate) fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<(), UpdateError> {
@@ -324,26 +344,55 @@ pub(crate) fn stage_extracted_files(
     }
 }
 
-/// Mengunduh arsip rilis, mengekstrak, dan memverifikasi SHA-256 di folder staging.
-pub fn download_and_stage(version: &str, zip_url: &str) -> UpdateStatus {
-    const ALLOWED_PREFIX: &str = "https://github.com/AffanShz/noktah/releases/download/";
-    if !zip_url.starts_with(ALLOWED_PREFIX) {
-        return UpdateStatus::Error(UpdateError::UntrustedDownloadUrl);
+fn sanitize_stage_version(version: &str) -> Option<String> {
+    let trimmed = version.trim();
+    if trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\') {
+        return None;
     }
-
-    let safe_ver: String = version
+    let safe_ver: String = trimmed
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
         .collect();
-    let safe_ver = if safe_ver.is_empty() {
-        "latest".to_string()
+    if safe_ver.is_empty() || safe_ver == "." || safe_ver == ".." || safe_ver.contains("..") {
+        None
     } else {
-        safe_ver
-    };
+        Some(safe_ver)
+    }
+}
 
-    let stage_dir = crate::infrastructure::store::data_dir()
-        .join("updates")
-        .join(&safe_ver);
+fn is_valid_release_zip_url(zip_url: &str) -> bool {
+    const ALLOWED_PREFIX: &str = "https://github.com/AffanShz/noktah/releases/download/";
+    zip_url.starts_with(ALLOWED_PREFIX)
+        && !zip_url.contains("..")
+        && !zip_url.contains('\\')
+        && !zip_url.contains('?')
+        && !zip_url.contains('#')
+        && !zip_url.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn system_bin_path(rel: &str, fallback: &str) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR")) {
+        let p = PathBuf::from(root).join(rel);
+        if p.is_file() {
+            return p;
+        }
+    }
+    PathBuf::from(fallback)
+}
+
+/// Mengunduh arsip rilis, mengekstrak, dan memverifikasi SHA-256 di folder staging.
+pub fn download_and_stage(version: &str, zip_url: &str) -> UpdateStatus {
+    if !is_valid_release_zip_url(zip_url) {
+        return UpdateStatus::Error(UpdateError::UntrustedDownloadUrl);
+    }
+
+    let safe_ver = sanitize_stage_version(version).unwrap_or_else(|| "latest".to_string());
+    let updates_dir = crate::infrastructure::store::data_dir().join("updates");
+    let stage_dir = updates_dir.join(&safe_ver);
+    if stage_dir.parent() != Some(updates_dir.as_path()) {
+        return UpdateStatus::Error(UpdateError::UntrustedDownloadUrl);
+    }
     let extracted_dir = stage_dir.join("extracted");
     let _ = std::fs::remove_dir_all(&stage_dir);
     if let Err(e) = std::fs::create_dir_all(&extracted_dir) {
@@ -371,26 +420,47 @@ pub fn download_and_stage(version: &str, zip_url: &str) -> UpdateStatus {
         }
     };
 
-    let mut bytes = Vec::new();
-    let mut reader = resp.into_reader().take((MAX_RELEASE_BYTES + 1) as u64);
-    if let Err(e) = reader.read_to_end(&mut bytes) {
-        let _ = std::fs::remove_dir_all(&stage_dir);
-        return UpdateStatus::Error(UpdateError::ArchiveReadFailed(e.to_string()));
-    }
-    if bytes.len() > MAX_RELEASE_BYTES {
-        let _ = std::fs::remove_dir_all(&stage_dir);
-        return UpdateStatus::Error(UpdateError::ArchiveTooLarge {
-            max_mb: MAX_RELEASE_BYTES / (1024 * 1024),
-        });
-    }
-
     let zip_path = stage_dir.join("update.zip");
-    if let Err(e) = std::fs::write(&zip_path, &bytes) {
-        let _ = std::fs::remove_dir_all(&stage_dir);
-        return UpdateStatus::Error(UpdateError::ArchiveWriteFailed(e.to_string()));
+    {
+        let mut reader = resp.into_reader().take((MAX_RELEASE_BYTES + 1) as u64);
+        let mut out = match std::fs::File::create(&zip_path) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                return UpdateStatus::Error(UpdateError::ArchiveWriteFailed(e.to_string()));
+            }
+        };
+        let mut buf = [0u8; 64 * 1024];
+        let mut total = 0usize;
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total += n;
+                    if total > MAX_RELEASE_BYTES {
+                        drop(out);
+                        let _ = std::fs::remove_dir_all(&stage_dir);
+                        return UpdateStatus::Error(UpdateError::ArchiveTooLarge {
+                            max_mb: MAX_RELEASE_BYTES / (1024 * 1024),
+                        });
+                    }
+                    if let Err(e) = std::io::Write::write_all(&mut out, &buf[..n]) {
+                        drop(out);
+                        let _ = std::fs::remove_dir_all(&stage_dir);
+                        return UpdateStatus::Error(UpdateError::ArchiveWriteFailed(e.to_string()));
+                    }
+                }
+                Err(e) => {
+                    drop(out);
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    return UpdateStatus::Error(UpdateError::ArchiveReadFailed(e.to_string()));
+                }
+            }
+        }
     }
 
-    let mut cmd = std::process::Command::new("tar");
+    let tar_bin = system_bin_path(r"System32\tar.exe", "tar");
+    let mut cmd = std::process::Command::new(tar_bin);
     cmd.arg("-xf")
         .arg(&zip_path)
         .arg("-C")
@@ -427,7 +497,11 @@ pub enum StagedRestartOutcome {
 }
 
 fn spawn_apply_script(script_path: &Path) -> Result<(), UpdateError> {
-    let mut cmd = std::process::Command::new("powershell.exe");
+    let ps_bin = system_bin_path(
+        r"System32\WindowsPowerShell\v1.0\powershell.exe",
+        "powershell.exe",
+    );
+    let mut cmd = std::process::Command::new(ps_bin);
     cmd.args([
         "-NoProfile",
         "-WindowStyle",
@@ -482,8 +556,9 @@ where
             .ok_or_else(|| UpdateError::HookUpdateFailed("missing target directory".into()))?;
         let hook_dst = dir.join("noktah-hook.exe");
         format!(
-            "if (Test-Path '{}') {{\n    Copy-Item -LiteralPath '{}' -Destination '{}' -Force\n}}\n",
-            ps_quote(&hook_dst),
+            "for ($i = 0; $i -lt 10; $i++) {{\n\
+             \x20   try {{ Copy-Item -LiteralPath '{}' -Destination '{}' -Force; break }} catch {{ Start-Sleep -Milliseconds 300 }}\n\
+             }}\n",
             ps_quote(hook_src),
             ps_quote(&hook_dst),
         )
@@ -492,8 +567,11 @@ where
     };
 
     let script_content = format!(
-        "Wait-Process -Id {pid} -Timeout 10 -ErrorAction SilentlyContinue\n\
-         Copy-Item -LiteralPath '{src}' -Destination '{dst}' -Force\n\
+        "\u{FEFF}$ErrorActionPreference = 'Stop'\n\
+         Wait-Process -Id {pid} -Timeout 10 -ErrorAction SilentlyContinue\n\
+         for ($i = 0; $i -lt 10; $i++) {{\n\
+         \x20   try {{ Copy-Item -LiteralPath '{src}' -Destination '{dst}' -Force; break }} catch {{ if ($i -eq 9) {{ throw }}; Start-Sleep -Milliseconds 300 }}\n\
+         }}\n\
          {hook_block}\
          Start-Process -FilePath '{dst}'\n",
         src = ps_quote(staged_exe),
@@ -502,7 +580,7 @@ where
 
     std::fs::create_dir_all(updates_dir).map_err(|e| UpdateError::InstallError(e.to_string()))?;
     let script_path = updates_dir.join("apply-update.ps1");
-    std::fs::write(&script_path, script_content)
+    std::fs::write(&script_path, script_content.as_bytes())
         .map_err(|e| UpdateError::InstallError(e.to_string()))?;
 
     crate::infrastructure::logger::info("updater", "Applying staged update and restarting");
@@ -520,7 +598,10 @@ where
         return Ok(StagedRestartOutcome::Cancelled);
     }
 
-    spawn_ps(&script_path)?;
+    if let Err(e) = spawn_ps(&script_path) {
+        let _ = std::fs::remove_file(&script_path);
+        return Err(e);
+    }
     Ok(StagedRestartOutcome::Started)
 }
 
@@ -554,24 +635,42 @@ pub fn apply_staged_and_restart(
     Ok(())
 }
 
-/// Bandingkan semver sederhana x.y.z
+/// Bandingkan semver x.y.z dengan dukungan pre-release (`2.2.0-rc.1 < 2.2.0`).
 pub fn is_newer_version(remote: &str, current: &str) -> bool {
-    let parse_parts = |s: &str| -> Vec<u32> {
-        s.split(|c: char| c == '.' || c == '-')
+    fn split_ver(s: &str) -> (Vec<u32>, Option<&str>) {
+        let s = s.trim().trim_start_matches('v');
+        let (core, pre) = match s.split_once('-') {
+            Some((c, p)) => (c, Some(p)),
+            None => (s, None),
+        };
+        let parts = core
+            .split('.')
             .filter_map(|p| p.parse::<u32>().ok())
-            .collect()
-    };
-    let r_parts = parse_parts(remote);
-    let c_parts = parse_parts(current);
+            .collect();
+        (parts, pre)
+    }
+    let (r_parts, r_pre) = split_ver(remote);
+    let (c_parts, c_pre) = split_ver(current);
 
-    for (r, c) in r_parts.iter().zip(c_parts.iter()) {
+    let max_len = r_parts.len().max(c_parts.len());
+    for i in 0..max_len {
+        let r = r_parts.get(i).copied().unwrap_or(0);
+        let c = c_parts.get(i).copied().unwrap_or(0);
         if r > c {
             return true;
         } else if r < c {
             return false;
         }
     }
-    r_parts.len() > c_parts.len()
+    if r_parts.len() != c_parts.len() {
+        return r_parts.len() > c_parts.len();
+    }
+    match (r_pre, c_pre) {
+        (None, Some(_)) => true,
+        (Some(_), None) => false,
+        (Some(rp), Some(cp)) => rp > cp,
+        (None, None) => false,
+    }
 }
 
 #[cfg(test)]
@@ -592,6 +691,23 @@ mod tests {
     fn test_is_newer_version_extra_components() {
         assert!(is_newer_version("1.1.0.1", "1.1.0"));
         assert!(!is_newer_version("1.1.0", "1.1.0.1"));
+        assert!(!is_newer_version("2.2.0-rc.1", "2.2.0"));
+        assert!(is_newer_version("2.2.0", "2.2.0-rc.1"));
+    }
+
+    #[test]
+    fn test_stage_version_dan_url_tolak_traversal() {
+        assert!(sanitize_stage_version("..").is_none());
+        assert!(sanitize_stage_version(".").is_none());
+        assert!(sanitize_stage_version("v2.2.1/../../x").is_none());
+        assert_eq!(sanitize_stage_version("v2.2.1").as_deref(), Some("v2.2.1"));
+
+        assert!(!is_valid_release_zip_url(
+            "https://github.com/AffanShz/noktah/releases/download/../../evil/a.zip"
+        ));
+        assert!(is_valid_release_zip_url(
+            "https://github.com/AffanShz/noktah/releases/download/v2.2.1/noktah-v2.2.1-win64.zip"
+        ));
     }
 
     #[test]

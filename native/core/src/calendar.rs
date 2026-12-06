@@ -26,9 +26,12 @@ impl CalendarEvent {
     pub fn is_ongoing(&self, now_sec: i64) -> bool {
         if let Some(end) = self.end_timestamp {
             now_sec >= self.start_timestamp && now_sec < end
+        } else if self.all_day {
+            now_sec >= self.start_timestamp
+                && now_sec < self.start_timestamp.saturating_add(86_400)
         } else {
             // Jika tidak ada end, asumsikan durasi 30 menit
-            now_sec >= self.start_timestamp && now_sec < self.start_timestamp + 1800
+            now_sec >= self.start_timestamp && now_sec < self.start_timestamp.saturating_add(1800)
         }
     }
 
@@ -43,7 +46,7 @@ impl CalendarEvent {
             return "Sedang berlangsung".into();
         }
 
-        let selisih = self.start_timestamp - now_sec;
+        let selisih = self.start_timestamp.saturating_sub(now_sec);
         if selisih < 0 {
             return "Selesai".into();
         }
@@ -101,10 +104,16 @@ pub fn parse_ics_datetime(val: &str) -> Option<(i64, bool)> {
     }
 
     // Format tanggal-waktu: YYYYMMDDTHHMMSS atau YYYYMMDDTHHMMSSZ
+    let is_utc = clean.ends_with('Z');
     let s = clean.trim_end_matches('Z');
     if s.len() == 15 && s.contains('T') {
         let parts: Vec<&str> = s.split('T').collect();
-        if parts.len() == 2 && parts[0].len() == 8 && parts[1].len() == 6 {
+        if parts.len() == 2
+            && parts[0].len() == 8
+            && parts[1].len() == 6
+            && parts[0].bytes().all(|b| b.is_ascii_digit())
+            && parts[1].bytes().all(|b| b.is_ascii_digit())
+        {
             let y: i32 = parts[0][0..4].parse().ok()?;
             let m: u32 = parts[0][4..6].parse().ok()?;
             let d: u32 = parts[0][6..8].parse().ok()?;
@@ -115,21 +124,43 @@ pub fn parse_ics_datetime(val: &str) -> Option<(i64, bool)> {
 
             let nd = chrono::NaiveDate::from_ymd_opt(y, m, d)?;
             let ndt = nd.and_hms_opt(h, min, sec)?;
-            let dt = chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(ndt, chrono::Utc);
-            return Some((dt.timestamp(), false));
+            if is_utc {
+                let dt =
+                    chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(ndt, chrono::Utc);
+                return Some((dt.timestamp(), false));
+            } else {
+                use chrono::TimeZone;
+                let dt = chrono::Local.from_local_datetime(&ndt).earliest()?;
+                return Some((dt.timestamp(), false));
+            }
         }
     }
 
     None
 }
 
-/// Menghapus escape character standar .ics (\n, \N, \,, \;)
+/// Menghapus escape character standar .ics (\n, \N, \,, \;, \\) dalam satu pass.
 fn unescape_ics_text(s: &str) -> String {
-    s.replace("\\n", "\n")
-        .replace("\\N", "\n")
-        .replace("\\,", ",")
-        .replace("\\;", ";")
-        .replace("\\\\", "\\")
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') | Some('N') => out.push('\n'),
+                Some(',') => out.push(','),
+                Some(';') => out.push(';'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Parse isi berkas kalender .ics menjadi daftar `CalendarEvent`.
@@ -138,6 +169,7 @@ pub fn parse_ics(content: &str) -> Vec<CalendarEvent> {
     let mut events = Vec::new();
 
     let mut in_event = false;
+    let mut valarm_depth = 0usize;
     let mut uid = String::new();
     let mut summary = String::new();
     let mut description: Option<String> = None;
@@ -151,6 +183,7 @@ pub fn parse_ics(content: &str) -> Vec<CalendarEvent> {
         let line_trimmed = line.trim();
         if line_trimmed.eq_ignore_ascii_case("BEGIN:VEVENT") {
             in_event = true;
+            valarm_depth = 0;
             uid.clear();
             summary.clear();
             description = None;
@@ -163,30 +196,45 @@ pub fn parse_ics(content: &str) -> Vec<CalendarEvent> {
         }
 
         if line_trimmed.eq_ignore_ascii_case("END:VEVENT") {
-            if in_event && !status_cancelled && start_ts.is_some() {
-                events.push(CalendarEvent {
-                    uid: if uid.is_empty() {
-                        format!("evt-{}", events.len())
-                    } else {
-                        uid.clone()
-                    },
-                    summary: if summary.is_empty() {
-                        "Acara Tanpa Judul".into()
-                    } else {
-                        summary.clone()
-                    },
-                    description: description.clone(),
-                    location: location.clone(),
-                    start_timestamp: start_ts.unwrap(),
-                    end_timestamp: end_ts,
-                    all_day,
-                });
+            if in_event && !status_cancelled {
+                if let Some(sts) = start_ts {
+                    events.push(CalendarEvent {
+                        uid: if uid.is_empty() {
+                            format!("evt-{}", events.len())
+                        } else {
+                            uid.clone()
+                        },
+                        summary: if summary.is_empty() {
+                            "Acara Tanpa Judul".into()
+                        } else {
+                            summary.clone()
+                        },
+                        description: description.clone(),
+                        location: location.clone(),
+                        start_timestamp: sts,
+                        end_timestamp: end_ts,
+                        all_day,
+                    });
+                }
             }
             in_event = false;
+            valarm_depth = 0;
             continue;
         }
 
         if !in_event {
+            continue;
+        }
+
+        if line_trimmed.eq_ignore_ascii_case("BEGIN:VALARM") {
+            valarm_depth += 1;
+            continue;
+        }
+        if line_trimmed.eq_ignore_ascii_case("END:VALARM") {
+            valarm_depth = valarm_depth.saturating_sub(1);
+            continue;
+        }
+        if valarm_depth > 0 {
             continue;
         }
 
@@ -238,7 +286,8 @@ pub fn upcoming_events<'a>(
         .iter()
         .filter(|e| {
             // Tampilkan jika sedang berlangsung atau dimulai dalam 48 jam ke depan
-            e.is_ongoing(now_sec) || (e.is_future(now_sec) && e.start_timestamp - now_sec <= 172800)
+            e.is_ongoing(now_sec)
+                || (e.is_future(now_sec) && e.start_timestamp.saturating_sub(now_sec) <= 172800)
         })
         .take(limit)
         .collect()
@@ -316,5 +365,18 @@ END:VCALENDAR"#;
             unfolded[0],
             "SUMMARY:Ini adalah judul yang sangat panjang sekali dan terlipat"
         );
+    }
+
+    #[test]
+    fn test_ics_edge_cases_utf8_valarm_unescape_allday() {
+        assert!(parse_ics_datetime("123🔥aT000000").is_none());
+        assert_eq!(unescape_ics_text(r"C:\\new\nline"), "C:\\new\nline");
+
+        let ics = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:u1\nSUMMARY:Rapat Asli\nDESCRIPTION:Agenda\nBEGIN:VALARM\nSUMMARY:Reminder\nDESCRIPTION:Alarm Desc\nEND:VALARM\nDTSTART;VALUE=DATE:20261120\nEND:VEVENT\nEND:VCALENDAR";
+        let events = parse_ics(ics);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].summary, "Rapat Asli");
+        assert_eq!(events[0].description.as_deref(), Some("Agenda"));
+        assert!(events[0].is_ongoing(events[0].start_timestamp + 43_200));
     }
 }

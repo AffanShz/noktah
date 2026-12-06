@@ -81,9 +81,12 @@ impl SysSampler {
 
             self.uptime_secs = GetTickCount64() / 1000;
 
-            let mut info = SYSTEM_INFO::default();
-            GetSystemInfo(&mut info);
-            self.cores = info.dwNumberOfProcessors.max(1) as usize;
+            static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            self.cores = *CORES.get_or_init(|| {
+                let mut info = SYSTEM_INFO::default();
+                GetSystemInfo(&mut info);
+                info.dwNumberOfProcessors.max(1) as usize
+            });
         }
     }
 

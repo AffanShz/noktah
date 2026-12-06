@@ -31,23 +31,35 @@ pub fn spawn(ctx: egui::Context) -> WeatherHandle {
         .stack_size(256 * 1024)
         .spawn(move || {
             let mut terakhir: Option<std::time::Instant> = None;
+            let mut next_retry_after = Duration::from_secs(600);
             let mut kota = String::new();
 
             loop {
-                // Permintaan baru, atau penyegaran berkala.
-                if let Ok(baru) = rx_req.try_recv() {
-                    if baru != kota {
-                        kota = baru;
-                        terakhir = None;
+                // Coalesce permintaan kota beruntun agar hanya yang terbaru yang diproses.
+                loop {
+                    match rx_req.try_recv() {
+                        Ok(baru) => {
+                            if baru != kota {
+                                kota = baru;
+                                terakhir = None;
+                            }
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
                     }
                 }
 
-                let perlu = terakhir.map_or(true, |t| t.elapsed() > Duration::from_secs(600));
+                let perlu = terakhir.map_or(true, |t| t.elapsed() > next_retry_after);
                 if perlu && !kota.trim().is_empty() {
                     terakhir = Some(std::time::Instant::now());
                     if let Some(cuaca) = fetch(&kota) {
-                        let _ = tx_out.send(cuaca);
+                        next_retry_after = Duration::from_secs(600);
+                        if tx_out.send(cuaca).is_err() {
+                            return;
+                        }
                         ctx.request_repaint();
+                    } else {
+                        next_retry_after = Duration::from_secs(30);
                     }
                 }
 
@@ -95,7 +107,9 @@ fn fetch(kota: &str) -> Option<WeatherNow> {
         data["hourly"]["temperature_2m"].as_array(),
         data["hourly"]["weather_code"].as_array(),
     ) {
-        let now_hour = chrono::Local::now().format("%Y-%m-%dT%H:00").to_string();
+        let utc_offset = data["utc_offset_seconds"].as_i64().unwrap_or(0);
+        let target_now = chrono::Utc::now() + chrono::Duration::seconds(utc_offset);
+        let now_hour = target_now.format("%Y-%m-%dT%H:00").to_string();
         let start = times
             .iter()
             .position(|t| t.as_str().map(|s| s == now_hour).unwrap_or(false))

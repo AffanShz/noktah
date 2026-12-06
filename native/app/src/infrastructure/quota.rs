@@ -238,6 +238,7 @@ fn akun_aktif(dir: &std::path::Path) -> Result<Vec<String>, &'static str> {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|_| "home.quota.err.db")?;
+    let _ = conn.busy_timeout(Duration::from_millis(2000));
 
     let mut stmt = conn
         .prepare(
@@ -333,11 +334,17 @@ fn pilih_terendah(kumpulan: Vec<Window>) -> Option<Window> {
         .unwrap_or(0);
     let reset_ubah = |w: &Window| w.reset_ms == reset_tertua;
 
-    kumpulan
+    let filtered = kumpulan
         .iter()
         .filter(|w| !(w.sisa <= 0.001 && reset_ubah(w)))
         .min_by(|a, b| a.sisa.total_cmp(&b.sisa))
-        .cloned()
+        .cloned();
+    filtered.or_else(|| {
+        kumpulan
+            .iter()
+            .min_by(|a, b| a.sisa.total_cmp(&b.sisa))
+            .cloned()
+    })
 }
 
 fn akun_dari_respons(resp: &UsageResponse) -> SatuAkun {
@@ -381,7 +388,16 @@ fn fetch_connection(
     token: &str,
     id: &str,
 ) -> Result<UsageResponse, &'static str> {
-    let url = format!("{base}/api/usage/{id}");
+    let encoded_id: String = id
+        .bytes()
+        .flat_map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                vec![b as char]
+            }
+            _ => format!("%{b:02X}").chars().collect(),
+        })
+        .collect();
+    let url = format!("{base}/api/usage/{encoded_id}");
     agent
         .get(&url)
         .set("x-9r-cli-token", token)
@@ -469,6 +485,13 @@ fn parse_local_quota_json(raw: &str, fallback_at_ms: i64) -> Option<QuotaSnapsho
 
 fn read_local_quota_file() -> Option<QuotaSnapshot> {
     for path in local_quota_paths() {
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if let Ok(mtime) = meta.modified() {
+                if mtime.elapsed().unwrap_or(Duration::MAX) > Duration::from_secs(600) {
+                    continue;
+                }
+            }
+        }
         let Ok(raw) = std::fs::read_to_string(&path) else {
             continue;
         };
@@ -639,8 +662,12 @@ pub fn spawn(ctx: eframe::egui::Context) -> QuotaHandle {
             let mut terakhir_ok: Option<QuotaSnapshot> = None;
 
             loop {
-                if rx_req.try_recv().is_ok() {
-                    dipaksa = true;
+                loop {
+                    match rx_req.try_recv() {
+                        Ok(()) => dipaksa = true,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                    }
                 }
 
                 let perlu = dipaksa
@@ -651,25 +678,22 @@ pub fn spawn(ctx: eframe::egui::Context) -> QuotaHandle {
                     terakhir = Some(std::time::Instant::now());
                     let snap = fetch_partial();
 
-                    if snap.is_empty() {
-                        // Gagal. Kalau ada angka sebelumnya, kirim angka itu
-                        // **beserta** pesan gagalnya: UI akan menandainya
-                        // sebagai angka lama, bukan membuangnya. Membuang angka
-                        // yang sudah benar karena satu percobaan gagal membuat
-                        // cincin berkedip kosong padahal kuotanya tidak berubah.
+                    let send_res = if snap.is_empty() {
                         let lama = terakhir_ok.clone().map(|prev| QuotaSnapshot {
                             session: prev.session,
                             weekly: prev.weekly,
                             akun_ok: prev.akun_ok,
                             akun_total: snap.akun_total.max(prev.akun_total),
-                            // sebab dari percobaan ini yang menandai "basi"
                             error_key: snap.error_key,
                             at_ms: prev.at_ms,
                         });
-                        let _ = tx_out.send(lama.unwrap_or(snap));
+                        tx_out.send(lama.unwrap_or(snap))
                     } else {
                         terakhir_ok = Some(snap.clone());
-                        let _ = tx_out.send(snap);
+                        tx_out.send(snap)
+                    };
+                    if send_res.is_err() {
+                        return;
                     }
                     ctx.request_repaint();
                 }

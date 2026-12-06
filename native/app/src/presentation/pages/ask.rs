@@ -109,7 +109,7 @@ impl Noktah {
                         egui::pos2(rect.left() + 10.0, rect.top() + 4.0),
                         egui::pos2(rect.right() - save_w - 6.0, rect.bottom() - 4.0),
                     );
-                    ui.put(
+                    let edit_resp = ui.put(
                         inner,
                         egui::TextEdit::singleline(&mut self.api_key_input)
                             .password(true)
@@ -118,6 +118,8 @@ impl Noktah {
                             .frame(false)
                             .vertical_align(egui::Align::Center),
                     );
+                    let enter_save = edit_resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
                     let btn_rect = Rect::from_min_size(
                         egui::pos2(rect.right() - save_w - 3.0, rect.top() + 3.0),
@@ -136,10 +138,11 @@ impl Noktah {
                         egui::FontId::proportional(style::T_CAPTION),
                         theme.on_accent,
                     );
-                    if btn_resp.clicked() && !self.api_key_input.trim().is_empty() {
+                    if (btn_resp.clicked() || enter_save) && !self.api_key_input.trim().is_empty() {
                         let key = self.api_key_input.trim().to_string();
                         self.set_api_key(key);
                         self.api_key_input.clear();
+                        self.refresh_lyrics_enrichment();
                     }
                 },
             );
@@ -246,12 +249,12 @@ impl Noktah {
                     let bub_w = (galley.size().x + 24.0).min(max_w);
                     let bub_h = galley.size().y + 14.0;
 
-                    ui.horizontal(|ui| {
+                    let row_resp = ui.horizontal(|ui| {
                         if dari_saya {
                             let gap = (area.width() - bub_w).max(0.0);
                             ui.add_space(gap);
                         }
-                        let (r, resp) = ui.allocate_exact_size(
+                        let (r, _resp) = ui.allocate_exact_size(
                             egui::vec2(bub_w, bub_h),
                             Sense::hover(),
                         );
@@ -266,12 +269,18 @@ impl Noktah {
                             if dari_saya { theme.on_accent } else { theme.ink },
                         );
 
-                        if !dari_saya && !m.content.is_empty() && resp.hovered() {
+                        if !dari_saya
+                            && !m.content.is_empty()
+                            && ui.rect_contains_pointer(
+                                Rect::from_min_size(r.min, egui::vec2(area.width(), bub_h)),
+                            )
+                        {
                             if widgets::chip_button(ui, "Copy", false, &theme) {
                                 salin = Some(m.content.clone());
                             }
                         }
                     });
+                    let _ = row_resp;
                 }
 
                 if let Some(teks) = salin {

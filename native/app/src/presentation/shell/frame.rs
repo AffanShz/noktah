@@ -207,7 +207,7 @@ impl Noktah {
         // bangun di pergantian menit.
         if self.media.active
             && self.media.playing
-            && (self.settings.mini_lyrics || self.settings.pill_show_lyrics)
+            && self.settings.mini_lyrics
             && !self.lyrics.is_empty()
         {
             return Duration::from_millis(16);
@@ -217,6 +217,9 @@ impl Noktah {
         // berikutnya jatuh tempo.
         let ke_menit = 60 - chrono::Local::now().second() as u64;
         let mut tunggu = Duration::from_secs(ke_menit.max(1));
+        if self.pomodoro.running {
+            tunggu = tunggu.min(Duration::from_millis(500));
+        }
 
         if let Some(next) = reminders::next_due(&self.todos, now_ms) {
             if next.in_ms > 0 {
@@ -270,6 +273,13 @@ impl eframe::App for Noktah {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.update_frame(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.queue_pending_saves();
+        let _ = crate::infrastructure::bg_io::flush_pending(Duration::from_millis(1200));
+        let _ = crate::infrastructure::logger::flush_pending(Duration::from_millis(800));
+        crate::infrastructure::os::cleanup_tray();
     }
 }
 
@@ -326,8 +336,8 @@ impl Noktah {
         let quit_requested = match &self.quit_flag {
             Some(flag) => flag.swap(false, Ordering::AcqRel),
             None => crate::infrastructure::os::take_quit_requested(),
-        };
-        if quit_requested {
+        } || ctx.input(|i| i.viewport().close_requested());
+        if quit_requested && !self.shutdown_pending {
             self.begin_shutdown(None);
         }
         if self.shutdown_pending {
@@ -347,24 +357,36 @@ impl Noktah {
             }
         }
 
-        // Periksa status daya / baterai setiap 4 detik
-        if self.last_power_check.elapsed() >= Duration::from_secs(4) {
+        // Periksa status daya / baterai dan pergantian hari setiap 4 detik
+        if self.frames <= 1 || self.last_power_check.elapsed() >= Duration::from_secs(4) {
             self.last_power_check = now;
             let (charging, pct) = crate::infrastructure::os::power_status();
             self.is_charging = charging;
             self.battery_pct = pct;
+            self.check_daily_reset();
         }
 
-        // Jalankan ticking Pomodoro setiap 1 detik jika aktif
-        if self.last_pomodoro_tick.elapsed() >= Duration::from_secs(1) {
-            self.last_pomodoro_tick = now;
-            if self.pomodoro.tick() {
-                let msg = match self.pomodoro.mode {
-                    PomodoroMode::Focus => self.tr("focus.done_work"),
-                    _ => self.tr("focus.done_break"),
-                };
-                self.banner = Some((msg.to_string(), Instant::now()));
-                self.save_pomodoro();
+        // Jalankan ticking Pomodoro berdasarkan detik yang benar-benar berlalu (tahan tidur idle 60s)
+        let pomo_elapsed = self.last_pomodoro_tick.elapsed();
+        if pomo_elapsed >= Duration::from_secs(1) {
+            let secs = pomo_elapsed.as_secs();
+            self.last_pomodoro_tick += Duration::from_secs(secs);
+            if self.pomodoro.running {
+                let mut completed = false;
+                for _ in 0..secs.min(3600) {
+                    if self.pomodoro.tick() {
+                        completed = true;
+                        break;
+                    }
+                }
+                if completed {
+                    let msg = match self.pomodoro.mode {
+                        PomodoroMode::Focus => self.tr("focus.done_work"),
+                        _ => self.tr("focus.done_break"),
+                    };
+                    self.banner = Some((msg.to_string(), Instant::now()));
+                    self.save_pomodoro();
+                }
             }
         }
 
@@ -411,7 +433,16 @@ impl Noktah {
         let previous_outer = layout::outer_shell_rect(previous_base, self.dock_open.pos);
         let (cx, cy) = self.hover.get();
         let cursor = egui::pos2(cx, cy);
-        let inside = previous_outer.contains(cursor);
+        let is_fs =
+            self.settings.fullscreen_autohide && self.hover.fullscreen.load(Ordering::Relaxed);
+        let peek_intent = (-2.0..=10.0).contains(&cy)
+            && cx >= previous_base.left() - 24.0
+            && cx <= previous_base.right() + 24.0;
+        let fs_suppressed = is_fs
+            && self.open.target == 0.0
+            && !peek_intent
+            && self.pending_permissions.is_empty();
+        let inside = !fs_suppressed && previous_outer.contains(cursor);
 
         // Satu zona dock mencakup pita tetap di panel dasar dan seluruh menu
         // yang telah tumbuh di bawahnya. Ini membuat perjalanan kursor dari
@@ -443,7 +474,7 @@ impl Noktah {
             if !inside {
                 self.hover_since = None;
             }
-            if inside != self.hovered {
+            if !inside && self.hovered {
                 berubah = true;
             }
         }
@@ -557,7 +588,13 @@ impl Noktah {
         let dock_hover =
             self.dock_hover_since.is_some() || self.dock_linger.elapsed() < layout::DOCK_LINGER;
         self.dock_open.target = if panel_open && dock_hover { 1.0 } else { 0.0 };
-        self.lyrics_anim.target = if self.settings.lyrics_enabled { 1.0 } else { 0.0 };
+        self.lyrics_anim.target = if self.settings.lyrics_enabled
+            && self.can_show_lyrics_panel(open_w)
+        {
+            1.0
+        } else {
+            0.0
+        };
 
         // Pegas posisi baris lirik HANYA dimajukan `draw_page_music` — sengaja
         // hanya di satu tempat, supaya tidak mungkin maju dua kali dalam satu
@@ -573,6 +610,7 @@ impl Noktah {
             self.scrubber_expand.snap();
             self.dock_open.snap();
             self.lyrics_anim.snap();
+            self.mascot.squish.snap();
         } else {
             self.open.step(anim_dt);
             self.open_h.step(anim_dt);
@@ -597,9 +635,6 @@ impl Noktah {
 
         // Fullscreen Auto-Hide: geser notch ke luar layar jika aplikasi layar penuh aktif
         // kecuali kursor menyentuh <= 10 px tepi atas layar (peek intent) atau ada izin tertunda
-        let is_fs = self.settings.fullscreen_autohide && self.hover.fullscreen.load(Ordering::Relaxed);
-        let peek_intent = cy <= 10.0;
-        let fs_suppressed = is_fs && self.open.target == 0.0 && !peek_intent && self.pending_permissions.is_empty();
         if fs_suppressed {
             current_base = current_base.translate(egui::vec2(0.0, -70.0));
         }
@@ -663,6 +698,8 @@ impl Noktah {
             || !self.minimal_mix.settled()
             || !self.scrubber_expand.settled()
             || !self.dock_open.settled()
+            || !self.lyrics_anim.settled()
+            || !self.mascot.squish.settled()
             || music_lirik_bergerak
             // Sneak peek menahan pill melebar; setelah lewat, pill menyusut
             // lagi — itu masih gerak, jadi jangan tidur sebelum selesai.
@@ -763,7 +800,6 @@ impl Noktah {
         }
 
         self.check_reminders(now_ms);
-        self.check_daily_reset();
         self.flush_saves(now);
         if self.banner.as_ref().map(|(_, at)| at.elapsed().as_secs_f32() >= 4.0).unwrap_or(false) {
             self.banner = None;
@@ -1065,5 +1101,73 @@ mod tests {
         assert!(app.pending_permissions.is_empty());
         assert_eq!(app.open.target, 0.0);
         assert_eq!(app.open_h.target, 0.0);
+    }
+
+    #[test]
+    fn close_panel_suppress_hover_tidak_membuka_ulang_saat_kursor_masih_di_dalam() {
+        let ctx = egui::Context::default();
+        let hover = Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover.clone(), &ctx);
+        app.settings.glass_effect = GlassEffect::Off;
+        app.settings.calendar_enabled = false;
+        app.settings.audio_hud_enabled = false;
+
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 400.0));
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(screen);
+
+        // Buka panel dan taruh kursor di dalam area notch terbuka.
+        app.hovered = true;
+        app.open.target = 1.0;
+        app.open.pos = 1.0;
+        app.open_h.target = 1.0;
+        app.open_h.pos = 1.0;
+        if let Ok(mut pos) = hover.pos.lock() {
+            *pos = (400.0, 50.0);
+        }
+
+        // Panggil close_panel (seperti Escape) sementara kursor masih di dalam notch.
+        app.close_panel();
+        assert!(app.suppress_hover);
+        assert!(!app.hovered);
+        assert_eq!(app.open.target, 0.0);
+
+        let _ = ctx.run(raw, |ctx| {
+            app.update_frame(ctx);
+        });
+
+        assert!(
+            !app.hovered && app.open.target == 0.0,
+            "panel tidak boleh langsung membuka ulang selama kursor belum keluar dari notch"
+        );
+    }
+
+    #[test]
+    fn pomodoro_idle_multi_detik_dan_next_wake_aktif() {
+        let ctx = egui::Context::default();
+        let hover = Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        app.settings.glass_effect = GlassEffect::Off;
+        app.settings.calendar_enabled = false;
+        app.settings.audio_hud_enabled = false;
+
+        app.pomodoro.running = true;
+        app.pomodoro.remaining_secs = 120;
+        app.last_pomodoro_tick = Instant::now()
+            .checked_sub(Duration::from_secs(5))
+            .unwrap_or_else(Instant::now);
+
+        assert!(
+            app.next_wake(0) <= Duration::from_millis(500),
+            "next_wake harus bangun <= 500ms saat Pomodoro berjalan"
+        );
+
+        let _ = ctx.run(Default::default(), |ctx| {
+            app.update_frame(ctx);
+        });
+        assert!(
+            app.pomodoro.remaining_secs <= 115,
+            "tick multi-detik harus memajukan timer sebesar detik yang berlalu, bukan hanya 1 detik"
+        );
     }
 }

@@ -138,19 +138,20 @@ pub fn short_date(d: chrono::DateTime<Local>) -> String {
 /// `14:05` untuk waktu hari ini, `Besok 14:05` untuk besok.
 pub fn due_label(due_ms: i64, now_ms: i64) -> String {
     use chrono::TimeZone;
-    let Some(dt) = Local.timestamp_millis_opt(due_ms).single() else {
+    let Some(dt) = Local.timestamp_millis_opt(due_ms).earliest() else {
         return String::new();
     };
     let jam = clock_text(dt.hour(), dt.minute());
 
-    let selisih_hari = (due_ms - now_ms).div_euclid(86_400_000);
-    if selisih_hari == 0 {
-        jam
-    } else if selisih_hari == 1 {
-        format!("Besok {jam}")
-    } else {
-        format!("{} {}", short_date(dt), jam)
+    if let Some(now_dt) = Local.timestamp_millis_opt(now_ms).earliest() {
+        let selisih_hari = (dt.date_naive() - now_dt.date_naive()).num_days();
+        if selisih_hari == 0 {
+            return jam;
+        } else if selisih_hari == 1 {
+            return format!("Besok {jam}");
+        }
     }
+    format!("{} {}", short_date(dt), jam)
 }
 
 #[cfg(test)]
