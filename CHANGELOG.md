@@ -3,6 +3,14 @@
 Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/),
 versi mengikuti [SemVer](https://semver.org/lang/id/).
 
+## [2.2.1] - 2026-12-06
+
+### Diperbaiki
+- **Keamanan, IPC, WASAPI, & Self-Updater (`markdown`, `ipc`, `hook`, `audio`, `updater`, `secret`, `os`)** — menghilangkan eksekusi `cmd /C start` pada tautan Markdown dan Settings, menunggu `GetOverlappedResult` setelah `CancelIoEx` agar bebas UAF stack, mengganti `stop_event` IPC ke `Arc<StopEvent>` dengan loop baca/tulis penuh + `PIPE_REJECT_REMOTE_CLIENTS` + batas klien serentak, memvalidasi format/alignment/CoTaskMemFree & hot-swap perangkat di WASAPI loopback, mencegah path traversal `..` & memakai path absolut System32 + UTF-8 BOM di self-updater, membatasi pembacaan clipboard dengan `GlobalSize`, menambahkan `CRYPTPROTECT_UI_FORBIDDEN` + zeroize pada DPAPI, serta meredaksi `api_key` pada `fmt::Debug`.
+- **Logika Inti `noktah-core` (`calendar`, `translit`, `format`, `reminders`, `lrc`, `lyrics`, `model`, `settings`, `tile`, `theme_preset`)** — menambahkan guard UTF-8 dan isolasi `BEGIN:VALARM` serta durasi all-day 24 jam di parser `.ics`, mendukung Compatibility Jamo & liaison Hangul `ㅎ`/coda ganda pada transliterasi, memperbaiki selisih hari kalender lokal pada `due_label`, menggunakan pencocokan batas kata pada pembersihan judul lirik, membatasi `weekly_total` Pomodoro ke jendela 7 hari, meng-clamp `hover_delay_ms` di `Settings::sanitize`, dan menolak tile kedaluwarsa di `TileStore::upsert`.
+- **Shell, Frame Loop, Win32, & Background Workers (`frame`, `sync`, `app`, `platform`, `os`, `ai`, `music`, `quota`, `weather`, `calendar_worker`, `tasks`)** — memperbaiki `suppress_hover` agar panel tidak langsung terbuka ulang pasca `Escape`/approval, menjaga tick Pomodoro akurat saat idle, menyinkronkan `lyrics_anim` & `animating`/`next_wake`, menambahkan flush `on_exit`, memverifikasi PID pada `FindWindowW`, mencegah kebocoran GDI `HRGN`, memperbaiki loop `GetMessageW > 0` & `cleanup_tray`, menambahkan `epoch` + timeout baca/tulis pada stream AI, menghentikan repaint sia-sia saat SMTC idle/jeda, memperbaiki fallback kuota 0%, dan menyelaraskan timezone prakiraan cuaca per-jam.
+- **Interaksi UI, Komponen, Clippy, & Dokumentasi (`music`, `seek`, `agent`, `ask`, `tasks`, `focus`, `home`, `system`, `mini`, `widgets`, `icons`, `spring`, `mascot`, `page_fit_test`, `README.md`)** — memperbaiki *drag-to-seek* scrubber Musik dan `seek_at` saat klik lirik, membuat tombol `Copy` Ask & `mini_controls` pill benar-benar interaktif, mengganti pintasan Deny Agent ke `Alt+D` + pemotongan UTF-8 aman, membuka seluruh daftar tugas di `ScrollArea`, mereset timer Pomodoro `00:00` saat klik `Start`, memperbaiki render `widgets::toggle` & `spark_tile`, membersihkan seluruh error `cargo clippy --workspace --all-targets`, melengkapi `page_fit_test.rs`, serta menyelaraskan `README.md` (#35).
+
 ## [2.2.0] - 2026-12-05
 
 ### Ditambahkan

@@ -281,7 +281,7 @@ pub(crate) fn spawn_with_data_dir(
                     let ctx_path = ctx_os.clone();
                     let _ = std::thread::Builder::new()
                         .name("noktah-path-op".into())
-                        .stack_size(128 * 1024)
+                        .stack_size(512 * 1024)
                         .spawn(move || {
                             let mut path_retry = WriterRetryState::default();
                             if let Some(ev) = process_cmd_with_dir(

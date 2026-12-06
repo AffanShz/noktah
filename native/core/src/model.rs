@@ -145,9 +145,9 @@ impl PomodoroMode {
 
     pub fn duration_secs_custom(&self, focus_m: u32, break_m: u32) -> u32 {
         match self {
-            PomodoroMode::Focus => focus_m.max(1) * 60,
-            PomodoroMode::ShortBreak => break_m.max(1) * 60,
-            PomodoroMode::LongBreak => (break_m * 3).max(15) * 60,
+            PomodoroMode::Focus => focus_m.max(1).saturating_mul(60),
+            PomodoroMode::ShortBreak => break_m.max(1).saturating_mul(60),
+            PomodoroMode::LongBreak => break_m.saturating_mul(3).max(15).saturating_mul(60),
         }
     }
 
@@ -201,6 +201,9 @@ impl PomodoroState {
     }
 
     pub fn toggle_run(&mut self) {
+        if !self.running && self.remaining_secs == 0 {
+            return;
+        }
         self.running = !self.running;
     }
 
@@ -231,6 +234,9 @@ impl PomodoroState {
     /// Reset counter sesi harian saat tanggal kalender berganti sambil
     /// mengarsipkan total sesi hari sebelumnya ke riwayat 7 hari.
     pub fn check_daily_reset(&mut self, today: &str) -> bool {
+        if today.trim().is_empty() {
+            return false;
+        }
         if !self.last_date.is_empty() && self.last_date != today {
             if let Some(entry) = self.history.iter_mut().find(|(d, _)| d == &self.last_date) {
                 entry.1 = self.sessions_today;
@@ -254,7 +260,22 @@ impl PomodoroState {
 
     /// Total sesi fokus selesai dalam jendela 7 hari terakhir (termasuk hari ini).
     pub fn weekly_total(&self) -> u32 {
-        let past: u32 = self.history.iter().rev().take(6).map(|(_, n)| *n).sum();
+        let today = chrono::NaiveDate::parse_from_str(&self.last_date, "%Y-%m-%d").ok();
+        let past: u32 = self
+            .history
+            .iter()
+            .rev()
+            .take(6)
+            .filter(|(d, _)| {
+                let Some(t) = today else { return true };
+                chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d")
+                    .map(|dt| {
+                        let diff = (t - dt).num_days();
+                        (1..=6).contains(&diff)
+                    })
+                    .unwrap_or(false)
+            })
+            .fold(0u32, |acc, (_, n)| acc.saturating_add(*n));
         self.sessions_today.saturating_add(past)
     }
 }
@@ -407,6 +428,7 @@ pub struct AgentState {
 /// Payload mentah yang diterima dari stdin hook Claude Code.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct AgentHookPayload {
+    #[serde(default)]
     pub hook_event_name: String,
     #[serde(default)]
     pub session_id: Option<String>,
@@ -507,15 +529,20 @@ impl AgentHookPayload {
             tile.pin_mini = pin;
         }
 
-        if tile.value.is_empty() {
-            if let Some(msg) = self
+        if tile.value.trim().is_empty() {
+            let msg = self
                 .last_assistant_message
                 .as_deref()
-                .or(self.prompt.as_deref())
-            {
-                if !msg.trim().is_empty() {
-                    tile.value = msg.trim().to_string();
-                }
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    self.prompt
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
+            if let Some(m) = msg {
+                tile.value = m.to_string();
             }
         }
 

@@ -82,6 +82,11 @@ fn setup_panic_logger() {
         let logs_dir = infrastructure::store::data_dir().join("logs");
         let _ = std::fs::create_dir_all(&logs_dir);
         let crash_file = logs_dir.join("crash.log");
+        if std::fs::metadata(&crash_file).map(|m| m.len()).unwrap_or(0) > 1024 * 1024 {
+            let old_crash = logs_dir.join("crash.old.log");
+            let _ = std::fs::remove_file(&old_crash);
+            let _ = std::fs::rename(&crash_file, &old_crash);
+        }
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)

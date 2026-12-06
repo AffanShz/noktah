@@ -1332,11 +1332,7 @@ impl Noktah {
 
             widgets::row_desc(
                 ui,
-                if is_id {
-                    "Antigravity (hooks.json)"
-                } else {
-                    "Antigravity (hooks.json)"
-                },
+                "Antigravity (hooks.json)",
                 if is_id {
                     "Hubungkan agy IDE/CLI ke maskot & refresh agy-quota.json"
                 } else {
@@ -1543,12 +1539,6 @@ impl Noktah {
                             &theme,
                         ) {
                             ui.ctx().open_url(egui::OpenUrl::new_tab(&url_clone));
-                            #[cfg(windows)]
-                            {
-                                let _ = std::process::Command::new("cmd")
-                                    .args(["/C", "start", "", &url_clone])
-                                    .spawn();
-                            }
                         }
                     });
                 }
@@ -1674,6 +1664,8 @@ impl Noktah {
                         self.scratchpad = noktah_core::model::Scratchpad::default();
                         self.notes_save_at = None;
                         self.chat.clear();
+                        self.ai_busy = false;
+                        self.ask_epoch = self.ask_epoch.wrapping_add(1);
                         self.pomodoro = noktah_core::model::PomodoroState::default();
                         self.api_key.clear();
                         self.api_key_input.clear();
@@ -1704,7 +1696,7 @@ impl Noktah {
                             && !self.settings.force_animation;
                         self.touch_settings();
                         self.banner = Some((
-                            i18n::t(lang, "settings.reset_done").into(),
+                            i18n::t(self.settings.language, "settings.reset_done").into(),
                             std::time::Instant::now(),
                         ));
                     }

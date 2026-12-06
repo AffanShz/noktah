@@ -29,6 +29,13 @@ pub struct AudioHandle {
     pub device_rx: Receiver<String>,
     /// true = HUD pergantian perangkat audio aktif.
     pub device_hud_enabled: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for AudioHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 impl AudioHandle {
@@ -41,6 +48,7 @@ impl AudioHandle {
             active: Arc::new(AtomicBool::new(false)),
             device_rx,
             device_hud_enabled: Arc::new(AtomicBool::new(false)),
+            stop: Arc::new(AtomicBool::new(true)),
         }
     }
 
@@ -60,8 +68,11 @@ pub fn spawn(ctx: egui::Context) -> AudioHandle {
     let (dev_tx, dev_rx) = channel::<String>();
     let active = Arc::new(AtomicBool::new(false));
     let device_hud_enabled = Arc::new(AtomicBool::new(true));
+    let stop = Arc::new(AtomicBool::new(false));
     let flag = active.clone();
+    let stop_audio = stop.clone();
     let dev_flag = device_hud_enabled.clone();
+    let stop_dev = stop.clone();
     let dev_ctx = ctx.clone();
 
     let _ = std::thread::Builder::new()
@@ -69,10 +80,10 @@ pub fn spawn(ctx: egui::Context) -> AudioHandle {
         .stack_size(256 * 1024)
         .spawn(move || {
             #[cfg(windows)]
-            run(ctx, tx, flag);
+            run(ctx, tx, flag, stop_audio);
 
             #[cfg(not(windows))]
-            let _ = (ctx, tx, flag);
+            let _ = (ctx, tx, flag, stop_audio);
         });
 
     let _ = std::thread::Builder::new()
@@ -80,10 +91,10 @@ pub fn spawn(ctx: egui::Context) -> AudioHandle {
         .stack_size(256 * 1024)
         .spawn(move || {
             #[cfg(windows)]
-            run_device_monitor(dev_ctx, dev_tx, dev_flag);
+            run_device_monitor(dev_ctx, dev_tx, dev_flag, stop_dev);
 
             #[cfg(not(windows))]
-            let _ = (dev_ctx, dev_tx, dev_flag);
+            let _ = (dev_ctx, dev_tx, dev_flag, stop_dev);
         });
 
     AudioHandle {
@@ -91,6 +102,7 @@ pub fn spawn(ctx: egui::Context) -> AudioHandle {
         active,
         device_rx: dev_rx,
         device_hud_enabled,
+        stop,
     }
 }
 
@@ -115,167 +127,296 @@ impl OnePole {
 }
 
 #[cfg(windows)]
-fn run(ctx: egui::Context, tx: std::sync::mpsc::Sender<Bands>, active: Arc<AtomicBool>) {
+struct CoTaskFormat(*mut windows::Win32::Media::Audio::WAVEFORMATEX);
+
+#[cfg(windows)]
+impl Drop for CoTaskFormat {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows::Win32::System::Com::CoTaskMemFree(Some(
+                    self.0 as *const core::ffi::c_void,
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+enum SampleFmt {
+    Float32,
+    Pcm32,
+    Pcm24,
+    Pcm16,
+    Pcm8,
+    Unsupported,
+}
+
+#[cfg(windows)]
+unsafe fn detect_sample_fmt(format_ptr: *const windows::Win32::Media::Audio::WAVEFORMATEX) -> SampleFmt {
+    const WAVE_FORMAT_PCM: u16 = 1;
+    const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+    const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+
+    let fmt = std::ptr::read_unaligned(format_ptr);
+    let bits = fmt.wBitsPerSample;
+    let tag = fmt.wFormatTag;
+
+    let is_float = if tag == WAVE_FORMAT_IEEE_FLOAT {
+        true
+    } else if tag == WAVE_FORMAT_EXTENSIBLE && fmt.cbSize >= 22 {
+        // Offset SubFormat.Data1 pada WAVEFORMATEXTENSIBLE: sizeof(WAVEFORMATEX)=18 + Samples(2) + dwChannelMask(4) = 24
+        let subformat_data1 = std::ptr::read_unaligned((format_ptr as *const u8).add(24) as *const u32);
+        subformat_data1 == 3
+    } else {
+        false
+    };
+
+    let is_pcm = if tag == WAVE_FORMAT_PCM {
+        true
+    } else if tag == WAVE_FORMAT_EXTENSIBLE && fmt.cbSize >= 22 {
+        let subformat_data1 = std::ptr::read_unaligned((format_ptr as *const u8).add(24) as *const u32);
+        subformat_data1 == 1
+    } else {
+        false
+    };
+
+    if is_float && bits == 32 {
+        SampleFmt::Float32
+    } else if is_pcm {
+        match bits {
+            32 => SampleFmt::Pcm32,
+            24 => SampleFmt::Pcm24,
+            16 => SampleFmt::Pcm16,
+            8 => SampleFmt::Pcm8,
+            _ => SampleFmt::Unsupported,
+        }
+    } else {
+        SampleFmt::Unsupported
+    }
+}
+
+#[cfg(windows)]
+fn run(
+    ctx: egui::Context,
+    tx: std::sync::mpsc::Sender<Bands>,
+    active: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+) {
     use windows::Win32::Media::Audio::{
         eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
-        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX,
+        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
     };
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
     };
 
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
 
-        let Ok(enumerator) =
-            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
-        else {
-            return;
-        };
-        let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
-            return;
-        };
-        let Ok(client) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) else {
-            return;
-        };
-        let Ok(format_ptr) = client.GetMixFormat() else {
-            return;
-        };
-
-        let format: WAVEFORMATEX = *format_ptr;
-        let sample_rate = format.nSamplesPerSec as f32;
-        let channels = format.nChannels.max(1) as usize;
-        let bits = format.wBitsPerSample as usize;
-
-        // 200 ms buffer, tanpa periodicity (mode loopback mengabaikannya).
-        if client
-            .Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_LOOPBACK,
-                2_000_000,
-                0,
-                format_ptr,
-                None,
-            )
-            .is_err()
-        {
-            return;
-        }
-
-        let Ok(capture) = client.GetService::<IAudioCaptureClient>() else {
-            return;
-        };
-        if client.Start().is_err() {
-            return;
-        }
-
-        let mut low = OnePole::new(150.0, sample_rate);
-        let mut mid_low = OnePole::new(500.0, sample_rate);
-        let mut mid_high = OnePole::new(2000.0, sample_rate);
-
-        let mut halus = [0.0f32; 4];
-
-        loop {
-            // Tidak ada yang menampilkan equalizer: tidur panjang. Buffer
-            // loopback menumpuk, jadi saat bangun isinya dibuang dulu —
-            // lebih baik sepi sekejap daripada meledak dengan data lama.
+        while !stop.load(Ordering::Relaxed) {
+            // Tunggu sampai equalizer benar-benar aktif sebelum membuka endpoint audio.
             if !active.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(1000));
-                let _ = capture.GetNextPacketSize();
+                std::thread::sleep(Duration::from_millis(250));
                 continue;
             }
 
-            std::thread::sleep(Duration::from_millis(28));
-
-            let mut jumlah_paket = match capture.GetNextPacketSize() {
-                Ok(n) => n,
-                Err(_) => break,
+            let Ok(enumerator) =
+                CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            else {
+                std::thread::sleep(Duration::from_millis(1000));
+                continue;
             };
+            let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
+                std::thread::sleep(Duration::from_millis(1000));
+                continue;
+            };
+            let Ok(client) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) else {
+                std::thread::sleep(Duration::from_millis(1000));
+                continue;
+            };
+            let Ok(format_ptr) = client.GetMixFormat() else {
+                std::thread::sleep(Duration::from_millis(1000));
+                continue;
+            };
+            let _format_guard = CoTaskFormat(format_ptr);
 
-            let mut energi = [0.0f32; 4];
-            let mut sampel = 0u32;
+            let format = std::ptr::read_unaligned(format_ptr);
+            let sample_rate = if format.nSamplesPerSec > 0 {
+                format.nSamplesPerSec as f32
+            } else {
+                48_000.0
+            };
+            let channels = format.nChannels.max(1) as usize;
+            let bytes_per_sample = (format.wBitsPerSample as usize / 8).max(1);
+            let sample_fmt = detect_sample_fmt(format_ptr);
 
-            while jumlah_paket > 0 {
-                let mut data: *mut u8 = std::ptr::null_mut();
-                let mut frames = 0u32;
-                let mut flags = 0u32;
-                let mut pos = 0u64;
-                let mut qpc = 0u64;
+            if client
+                .Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK,
+                    2_000_000,
+                    0,
+                    format_ptr,
+                    None,
+                )
+                .is_err()
+            {
+                std::thread::sleep(Duration::from_millis(1000));
+                continue;
+            }
 
-                if capture
-                    .GetBuffer(
-                        &mut data,
-                        &mut frames,
-                        &mut flags,
-                        Some(&mut pos as *mut u64),
-                        Some(&mut qpc as *mut u64),
-                    )
-                    .is_err()
-                {
-                    break;
-                }
+            let Ok(capture) = client.GetService::<IAudioCaptureClient>() else {
+                std::thread::sleep(Duration::from_millis(1000));
+                continue;
+            };
+            if client.Start().is_err() {
+                std::thread::sleep(Duration::from_millis(1000));
+                continue;
+            }
 
-                // AUDCLNT_BUFFERFLAGS_SILENT = 0x2
-                if flags & 0x2 == 0 && !data.is_null() && frames > 0 {
-                    let total = frames as usize * channels;
+            let mut low = OnePole::new(150.0, sample_rate);
+            let mut mid_low = OnePole::new(500.0, sample_rate);
+            let mut mid_high = OnePole::new(2000.0, sample_rate);
 
-                    for i in 0..frames as usize {
-                        let mut mono = 0.0f32;
-                        for c in 0..channels {
-                            let idx = i * channels + c;
-                            if idx >= total {
-                                break;
-                            }
-                            mono += if bits == 32 {
-                                let p = data as *const f32;
-                                *p.add(idx)
-                            } else {
-                                let p = data as *const i16;
-                                *p.add(idx) as f32 / 32768.0
-                            };
-                        }
-                        mono /= channels as f32;
+            let mut halus = [0.0f32; 4];
+            let mut started = true;
 
-                        let b0 = low.step(mono);
-                        let b1_full = mid_low.step(mono);
-                        let b2_full = mid_high.step(mono);
-
-                        let bands = [b0, b1_full - b0, b2_full - b1_full, mono - b2_full];
-                        for k in 0..4 {
-                            energi[k] += bands[k] * bands[k];
-                        }
-                        sampel += 1;
+            while !stop.load(Ordering::Relaxed) {
+                if !active.load(Ordering::Relaxed) {
+                    if started {
+                        let _ = client.Stop();
+                        let _ = client.Reset();
+                        started = false;
                     }
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+                if !started {
+                    if client.Start().is_err() {
+                        break;
+                    }
+                    started = true;
                 }
 
-                let _ = capture.ReleaseBuffer(frames);
-                jumlah_paket = match capture.GetNextPacketSize() {
+                std::thread::sleep(Duration::from_millis(28));
+
+                let mut jumlah_paket = match capture.GetNextPacketSize() {
                     Ok(n) => n,
                     Err(_) => break,
                 };
+
+                let mut energi = [0.0f32; 4];
+                let mut sampel = 0u32;
+
+                while jumlah_paket > 0 {
+                    let mut data: *mut u8 = std::ptr::null_mut();
+                    let mut frames = 0u32;
+                    let mut flags = 0u32;
+                    let mut pos = 0u64;
+                    let mut qpc = 0u64;
+
+                    if capture
+                        .GetBuffer(
+                            &mut data,
+                            &mut frames,
+                            &mut flags,
+                            Some(&mut pos as *mut u64),
+                            Some(&mut qpc as *mut u64),
+                        )
+                        .is_err()
+                    {
+                        break;
+                    }
+
+                    // AUDCLNT_BUFFERFLAGS_SILENT = 0x2
+                    if flags & 0x2 == 0 && !data.is_null() && frames > 0 {
+                        let total = frames as usize * channels;
+
+                        for i in 0..frames as usize {
+                            let mut mono = 0.0f32;
+                            for c in 0..channels {
+                                let idx = i * channels + c;
+                                if idx >= total {
+                                    break;
+                                }
+                                let p = data.add(idx * bytes_per_sample);
+                                let s = match sample_fmt {
+                                    SampleFmt::Float32 => {
+                                        let v = std::ptr::read_unaligned(p as *const f32);
+                                        if v.is_finite() { v } else { 0.0 }
+                                    }
+                                    SampleFmt::Pcm32 => {
+                                        std::ptr::read_unaligned(p as *const i32) as f32 / 2_147_483_648.0
+                                    }
+                                    SampleFmt::Pcm24 => {
+                                        let b0 = *p as i32;
+                                        let b1 = *p.add(1) as i32;
+                                        let b2 = *p.add(2) as i8 as i32;
+                                        ((b2 << 16) | (b1 << 8) | b0) as f32 / 8_388_608.0
+                                    }
+                                    SampleFmt::Pcm16 => {
+                                        std::ptr::read_unaligned(p as *const i16) as f32 / 32_768.0
+                                    }
+                                    SampleFmt::Pcm8 => (*p as f32 - 128.0) / 128.0,
+                                    SampleFmt::Unsupported => 0.0,
+                                };
+                                mono += s;
+                            }
+                            mono /= channels as f32;
+
+                            let b0 = low.step(mono);
+                            let b1_full = mid_low.step(mono);
+                            let b2_full = mid_high.step(mono);
+
+                            let bands = [b0, b1_full - b0, b2_full - b1_full, mono - b2_full];
+                            for k in 0..4 {
+                                energi[k] += bands[k] * bands[k];
+                            }
+                            sampel += 1;
+                        }
+                    }
+
+                    let _ = capture.ReleaseBuffer(frames);
+                    jumlah_paket = match capture.GetNextPacketSize() {
+                        Ok(n) => n,
+                        Err(_) => break,
+                    };
+                }
+
+                let n = sampel.max(1) as f32;
+                for k in 0..4 {
+                    let rms = (energi[k] / n).sqrt();
+                    let nilai = (rms * 9.0).clamp(0.0, 1.0);
+                    let lama = halus[k];
+                    halus[k] = if nilai > lama {
+                        lama + (nilai - lama) * 0.65
+                    } else {
+                        lama + (nilai - lama) * 0.18
+                    };
+                }
+
+                if tx.send(halus).is_err() {
+                    let _ = client.Stop();
+                    if com_ok {
+                        CoUninitialize();
+                    }
+                    return;
+                }
+                ctx.request_repaint();
             }
 
-            let n = sampel.max(1) as f32;
-            for k in 0..4 {
-                // RMS, lalu diskalakan agar terlihat; akar kuadrat membuat
-                // perbedaan keras-pelan lebih terasa.
-                let rms = (energi[k] / n).sqrt();
-                let nilai = (rms * 9.0).clamp(0.0, 1.0);
-
-                // Naik cepat, turun pelan — seperti meteran audio sungguhan.
-                let lama = halus[k];
-                halus[k] = if nilai > lama {
-                    lama + (nilai - lama) * 0.65
-                } else {
-                    lama + (nilai - lama) * 0.18
-                };
+            let _ = client.Stop();
+            if !stop.load(Ordering::Relaxed) {
+                // Kemungkinan endpoint audio berganti (headset dicolok/dicabut) — re-init endpoint baru.
+                std::thread::sleep(Duration::from_millis(500));
             }
-
-            let _ = tx.send(halus);
-            ctx.request_repaint();
         }
 
-        let _ = client.Stop();
+        if com_ok {
+            CoUninitialize();
+        }
     }
 }
 
@@ -298,19 +439,20 @@ fn run_device_monitor(
     ctx: egui::Context,
     tx: std::sync::mpsc::Sender<String>,
     enabled: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
 ) {
     use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator};
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
     };
 
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         let mut enumerator =
             CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL).ok();
         let mut last_id: Option<String> = None;
 
-        loop {
+        while !stop.load(Ordering::Relaxed) {
             if !enabled.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(1000));
                 continue;
@@ -337,6 +479,10 @@ fn run_device_monitor(
             }
 
             std::thread::sleep(Duration::from_secs(3));
+        }
+
+        if com_ok {
+            CoUninitialize();
         }
     }
 }

@@ -205,6 +205,7 @@ pub fn capture_raw(x: i32, y: i32, w: i32, h: i32) -> Option<(usize, usize, Vec<
 
         let lama = SelectObject(mem, dib);
         SetStretchBltMode(mem, HALFTONE);
+        let _ = windows::Win32::Graphics::Gdi::SetBrushOrgEx(mem, 0, 0, None);
         let ok = StretchBlt(mem, 0, 0, dw, dh, layar, x, y, w, h, SRCCOPY).as_bool();
 
         let mut rgba = Vec::with_capacity((dw * dh * 4) as usize);
@@ -391,12 +392,12 @@ mod tests {
 
         inpaint_pill_strip(&mut data, w, h);
 
-        let target_idx = (0 * w + 4) * 4;
+        let target_idx = 4 * 4;
         assert_eq!(data[target_idx], 100);
         assert_eq!(data[target_idx + 1], 150);
         assert_eq!(data[target_idx + 2], 200);
 
-        let outer_idx = (0 * w + 0) * 4;
+        let outer_idx = 0;
         assert_eq!(data[outer_idx], 0);
     }
 
@@ -405,7 +406,7 @@ mod tests {
         let w = 4;
         let h = 4;
         let mut data = vec![0u8; w * h * 4];
-        let center = (1 * w + 1) * 4;
+        let center = (w + 1) * 4;
         data[center] = 255;
         data[center + 1] = 255;
         data[center + 2] = 255;
@@ -415,7 +416,7 @@ mod tests {
 
         assert!(data[center] < 255);
         assert!(data[center] > 0);
-        let adj = (1 * w + 2) * 4;
+        let adj = (w + 2) * 4;
         assert!(data[adj] > 0);
     }
 

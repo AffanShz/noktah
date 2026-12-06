@@ -251,16 +251,21 @@ fn run(ctx: egui::Context, tx: Sender<Update>, rx: Receiver<Cmd>) {
     let mut gagal = 0u32;
     let mut transient_empty = 0u32;
 
+    let mut last_state: Option<MediaState> = None;
+
     loop {
         std::thread::sleep(Duration::from_millis(500));
 
         // Perintah dari UI dikerjakan lebih dulu supaya terasa responsif.
-        while let Ok(cmd) = rx.try_recv() {
-            // Perintah dan pembacaan memakai manager yang sama supaya objek
-            // WinRT di bawahnya konsisten. Manager dibuat ulang otomatis saat
-            // gagal 20x (lihat bawah).
-            unsafe { apply_cmd(&manager, &last_source, cmd) };
-            ctx.request_repaint();
+        loop {
+            match rx.try_recv() {
+                Ok(cmd) => {
+                    unsafe { apply_cmd(&manager, &last_source, cmd) };
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+            }
         }
 
         let (state_opt, has_any_sessions) = unsafe { read_best_state(manager.as_ref(), &last_source) };
@@ -275,46 +280,65 @@ fn run(ctx: egui::Context, tx: Sender<Update>, rx: Receiver<Cmd>) {
         }
 
         let Some(state) = state_opt else {
-            // Jika masih ada sesi SMTC tetapi pembacaan WinRT sesaat gagal/kosong,
-            // beri masa tenggang singkat (3 tick ≈ 1.5s) agar lirik lagu aktif tidak
-            // langsung terhapus dan memicu pencarian ulang.
             if has_any_sessions && !last_track.is_empty() && transient_empty < 3 {
                 transient_empty += 1;
                 continue;
             }
             transient_empty = 0;
-            let kosong = MediaState::default();
-            let _ = tx.send(Update {
-                state: kosong,
-                art: None,
-                track_id: String::new(),
-            });
-            last_track.clear();
-            last_source.clear();
-            ctx.request_repaint();
+            if !last_track.is_empty() || last_state.is_some() {
+                let kosong = MediaState::default();
+                if tx
+                    .send(Update {
+                        state: kosong,
+                        art: None,
+                        track_id: String::new(),
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                last_track.clear();
+                last_source.clear();
+                last_art_for.clear();
+                last_state = None;
+                ctx.request_repaint();
+            }
             continue;
         };
         transient_empty = 0;
 
         let track_id = format!("{}|{}", state.title, state.artist);
         let art = if state.active && track_id != last_art_for {
-            last_art_for = track_id.clone();
-            unsafe { read_art(manager.as_ref(), &state.source) }.and_then(|bytes| decode_art_bytes(&bytes))
+            let decoded = unsafe { read_art(manager.as_ref(), &state.source) }
+                .and_then(|bytes| decode_art_bytes(&bytes));
+            if decoded.is_some() {
+                last_art_for = track_id.clone();
+            }
+            decoded
         } else {
             None
         };
 
+        let changed = last_state.as_ref() != Some(&state) || art.is_some();
+        let is_playing = state.playing;
         last_source = state.source.clone();
         last_track = track_id.clone();
-
-        let _ = tx.send(Update {
-            state,
-            art,
-            track_id,
-        });
-
-        // Selalu minta repaint: posisi lagu bergerak terus.
-        ctx.request_repaint();
+        if changed {
+            last_state = Some(state.clone());
+            if tx
+                .send(Update {
+                    state,
+                    art,
+                    track_id,
+                })
+                .is_err()
+            {
+                return;
+            }
+            ctx.request_repaint();
+        } else if is_playing {
+            ctx.request_repaint();
+        }
     }
 }
 
@@ -419,12 +443,14 @@ unsafe fn read_session_state(session: &SmtcSession) -> Option<MediaState> {
             let updated = t.LastUpdatedTime().map(|d| d.UniversalTime).unwrap_or(0);
 
             let elapsed = if playing && updated > 0 {
-                (unix_now_ticks() - updated).max(0)
+                unix_now_ticks().saturating_sub(updated).max(0)
             } else {
                 0
             };
 
-            ((pos + elapsed) / 10_000, end / 10_000)
+            let raw_pos = pos.saturating_add(elapsed);
+            let clamped_pos = if end > 0 { raw_pos.clamp(0, end) } else { raw_pos.max(0) };
+            (clamped_pos / 10_000, end.max(0) / 10_000)
         })
         .unwrap_or((0, 0));
 
@@ -515,15 +541,19 @@ unsafe fn read_art(
     let thumb = props.Thumbnail().ok()?;
 
     let stream = thumb.OpenReadAsync().ok()?.get().ok()?;
-    let size = stream.Size().ok()? as u32;
-    if size == 0 || size > 8 * 1024 * 1024 {
+    let size_u64 = stream.Size().ok()?;
+    if size_u64 == 0 || size_u64 > 8 * 1024 * 1024 {
+        return None;
+    }
+    let size = size_u64 as u32;
+
+    let reader = DataReader::CreateDataReader(&stream).ok()?;
+    let loaded = reader.LoadAsync(size).ok()?.get().ok()?;
+    if loaded == 0 {
         return None;
     }
 
-    let reader = DataReader::CreateDataReader(&stream).ok()?;
-    reader.LoadAsync(size).ok()?.get().ok()?;
-
-    let mut buffer = vec![0u8; size as usize];
+    let mut buffer = vec![0u8; loaded as usize];
     reader.ReadBytes(&mut buffer).ok()?;
     Some(buffer)
 }

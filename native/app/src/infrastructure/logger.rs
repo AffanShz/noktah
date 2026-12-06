@@ -182,7 +182,10 @@ pub fn error_sync(scope: &str, msg: &str) {
     if cfg!(test) {
         return;
     }
-    write_entry_in(&logs_dir(), "ERROR", scope, msg);
+    if let Ok(guard) = LOG_LOCK.try_lock() {
+        drop(guard);
+        write_entry_in(&logs_dir(), "ERROR", scope, msg);
+    }
 }
 
 pub fn tail_lines(max_lines: usize) -> String {
