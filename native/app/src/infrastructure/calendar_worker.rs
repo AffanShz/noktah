@@ -76,8 +76,18 @@ pub fn spawn_with_default_dir(
 }
 
 pub(crate) fn load_ics(req: &CalendarReq) -> CalendarUpdate {
+    const MAX_ICS_BYTES: u64 = 5 * 1024 * 1024;
     let trimmed = req.path.trim().to_string();
     if !trimmed.is_empty() {
+        if let Ok(meta) = std::fs::metadata(&trimmed) {
+            if meta.len() > MAX_ICS_BYTES {
+                return CalendarUpdate {
+                    path_key: trimmed,
+                    events: Vec::new(),
+                    error: Some("Calendar file exceeds 5 MB limit".into()),
+                };
+            }
+        }
         match std::fs::read_to_string(&trimmed) {
             Ok(content) => CalendarUpdate {
                 path_key: trimmed,
