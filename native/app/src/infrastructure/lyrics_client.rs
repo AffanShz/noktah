@@ -221,12 +221,23 @@ impl LyricsHandle {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AiConfigSnapshot {
     pub base_url: String,
     pub model: String,
     pub api_key: String,
     pub keyless: bool,
+}
+
+impl std::fmt::Debug for AiConfigSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AiConfigSnapshot")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key", &if self.api_key.is_empty() { "" } else { "[REDACTED]" })
+            .field("keyless", &self.keyless)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug)]

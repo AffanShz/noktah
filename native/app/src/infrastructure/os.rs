@@ -1031,7 +1031,7 @@ pub(crate) fn evaluate_clipboard_read(
 unsafe fn read_open_clipboard_unicode() -> Option<String> {
     use windows::Win32::Foundation::{HANDLE, HGLOBAL};
     use windows::Win32::System::DataExchange::GetClipboardData;
-    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
     const CF_UNICODETEXT_FMT: u32 = 13;
     const MAX_CHARS: usize = 1_000_000;
@@ -1041,12 +1041,17 @@ unsafe fn read_open_clipboard_unicode() -> Option<String> {
         return None;
     }
     let hglobal = HGLOBAL(handle.0);
+    let size_bytes = GlobalSize(hglobal);
+    let max_u16 = (size_bytes / 2).min(MAX_CHARS);
+    if max_u16 == 0 {
+        return None;
+    }
     let ptr = GlobalLock(hglobal) as *const u16;
     if ptr.is_null() {
         return None;
     }
     let mut len = 0usize;
-    while len < MAX_CHARS && *ptr.add(len) != 0 {
+    while len < max_u16 && *ptr.add(len) != 0 {
         len += 1;
     }
     let slice = std::slice::from_raw_parts(ptr, len);
@@ -1109,6 +1114,17 @@ pub fn read_clipboard_text() -> Option<String> {
 pub fn read_clipboard_text() -> Option<String> {
     None
 }
+
+/// Membuka File Explorer yang menyorot berkas/folder tertentu.
+#[cfg(windows)]
+pub fn open_in_explorer(path: &std::path::Path) {
+    let _ = std::process::Command::new("explorer.exe")
+        .arg(format!("/select,{}", path.display()))
+        .spawn();
+}
+
+#[cfg(not(windows))]
+pub fn open_in_explorer(_path: &std::path::Path) {}
 
 #[cfg(test)]
 mod clipboard_tests {

@@ -1295,9 +1295,7 @@ pub fn render_drop_shelf(
                             )
                             .clicked()
                         {
-                            let _ = std::process::Command::new("explorer.exe")
-                                .arg(format!("/select,{}", f.path.display()))
-                                .spawn();
+                            crate::infrastructure::os::open_in_explorer(&f.path);
                         }
                     });
                 });

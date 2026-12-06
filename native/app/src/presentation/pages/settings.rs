@@ -1543,12 +1543,6 @@ impl Noktah {
                             &theme,
                         ) {
                             ui.ctx().open_url(egui::OpenUrl::new_tab(&url_clone));
-                            #[cfg(windows)]
-                            {
-                                let _ = std::process::Command::new("cmd")
-                                    .args(["/C", "start", "", &url_clone])
-                                    .spawn();
-                            }
                         }
                     });
                 }
