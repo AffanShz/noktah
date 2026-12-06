@@ -195,12 +195,9 @@ impl Noktah {
 
         if ada {
             if let Some(art) = &self.art {
-                ui.painter().image(
-                    art.id(),
-                    art_rect,
-                    Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                    Color32::WHITE,
-                );
+                egui::Image::new(art)
+                    .rounding(Rounding::same(ART_R))
+                    .paint_at(ui, art_rect);
             } else {
                 ui.painter()
                     .rect_filled(art_rect, Rounding::same(ART_R), Color32::from_white_alpha(31));
@@ -357,7 +354,6 @@ impl Noktah {
         if ui
             .interact(klik, egui::Id::new("home_buka_musik"), Sense::click())
             .clicked()
-            && ada
         {
             self.current_page = NotchPage::Music;
         }

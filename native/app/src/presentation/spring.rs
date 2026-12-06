@@ -168,7 +168,8 @@ impl Spring {
     /// seperseribu piksel" — simulasinya butuh 925 ms, dua kali lipat dari
     /// yang dirancang. Ambang relatif membuat keduanya selesai serentak.
     pub fn settled(&self) -> bool {
-        let ambang_pos = (self.target.abs() * 0.0015).clamp(0.0008, 0.4);
-        (self.pos - self.target).abs() < ambang_pos && self.vel.abs() < ambang_pos * 10.0
+        let ambang_pos = (self.target.abs() * 0.0015).clamp(0.0008, 0.05);
+        (self.pos - self.target).abs() < ambang_pos
+            && self.vel.abs() < (ambang_pos * 10.0).max(0.05)
     }
 }

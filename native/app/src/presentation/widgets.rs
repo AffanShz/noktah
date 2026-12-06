@@ -17,10 +17,9 @@ use eframe::egui::{self, Color32, Rect, Rounding, Stroke};
 /// mengecilkannya mengikuti skala tipografi hanya membuatnya sulit diklik.
 pub fn toggle(ui: &mut egui::Ui, value: &mut bool, theme: &Theme) -> bool {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(36.0, 20.0), egui::Sense::click());
-
-    if resp.clicked() {
+    let clicked = resp.clicked();
+    if clicked {
         *value = !*value;
-        return true;
     }
 
     let nyala = *value;
@@ -48,7 +47,7 @@ pub fn toggle(ui: &mut egui::Ui, value: &mut bool, theme: &Theme) -> bool {
         },
     );
 
-    false
+    clicked
 }
 
 /// Judul bagian di dalam panel setelan.
@@ -998,15 +997,19 @@ pub fn spark_tile(
             })
             .collect();
 
-        // Area: poligon tertutup ke dasar, dengan alpha rendah.
-        let mut area = titik.clone();
-        area.push(egui::pos2(plot.right(), plot.bottom()));
-        area.push(egui::pos2(plot.left(), plot.bottom()));
-        dalam.add(egui::Shape::convex_polygon(
-            area,
-            Color32::from_rgba_unmultiplied(warna.r(), warna.g(), warna.b(), 46),
-            Stroke::NONE,
-        ));
+        // Area: quad strip per segmen agar aman untuk kurva konkaf.
+        let fill_col = Color32::from_rgba_unmultiplied(warna.r(), warna.g(), warna.b(), 46);
+        let mut mesh = egui::Mesh::default();
+        for w in titik.windows(2) {
+            let base = mesh.vertices.len() as u32;
+            mesh.colored_vertex(w[0], fill_col);
+            mesh.colored_vertex(w[1], fill_col);
+            mesh.colored_vertex(egui::pos2(w[1].x, plot.bottom()), fill_col);
+            mesh.colored_vertex(egui::pos2(w[0].x, plot.bottom()), fill_col);
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base, base + 2, base + 3);
+        }
+        dalam.add(egui::Shape::mesh(mesh));
 
         dalam.add(egui::Shape::line(titik, Stroke::new(1.8_f32, warna)));
     }

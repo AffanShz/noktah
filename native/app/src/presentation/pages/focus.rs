@@ -142,6 +142,12 @@ impl Noktah {
                                 let label =
                                     if self.pomodoro.running { "Pause" } else { "Start" };
                                 if widgets::pill_button(ui, label, true, &theme) {
+                                    if !self.pomodoro.running && self.pomodoro.remaining_secs == 0 {
+                                        self.pomodoro.reset_with(
+                                            self.settings.focus_minutes,
+                                            self.settings.break_minutes,
+                                        );
+                                    }
                                     self.pomodoro.toggle_run();
                                     self.save_pomodoro();
                                 }

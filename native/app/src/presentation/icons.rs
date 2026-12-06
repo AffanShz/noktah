@@ -425,17 +425,8 @@ pub fn draw(painter: &Painter, icon: Icon, rect: Rect, color: Color32, width: f3
         }
 
         Icon::Bolt => {
-            pen.fill_poly(
-                &[
-                    (13.0, 2.5),
-                    (6.5, 13.0),
-                    (11.5, 13.0),
-                    (10.5, 21.5),
-                    (18.0, 10.5),
-                    (13.0, 10.5),
-                ],
-                color,
-            );
+            pen.fill_poly(&[(13.0, 2.5), (6.5, 13.0), (13.0, 10.5)], color);
+            pen.fill_poly(&[(11.5, 13.0), (10.5, 21.5), (18.0, 10.5)], color);
         }
 
         Icon::Reset => {

@@ -12,10 +12,10 @@ impl Noktah {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let anim_t = self.anim.elapsed().as_secs_f32();
 
-        // 1. Tangani hotkey keyboard (Alt+Y untuk Allow, Alt+N untuk Deny)
+        // 1. Tangani hotkey keyboard (Alt+Y untuk Allow, Alt+D untuk Deny — hindari bentrok Alt+N global)
         let is_alt = ui.input(|i| i.modifiers.alt);
         let key_y = ui.input(|i| i.key_pressed(egui::Key::Y));
-        let key_n = ui.input(|i| i.key_pressed(egui::Key::N));
+        let key_d = ui.input(|i| i.key_pressed(egui::Key::D));
 
         if is_alt && key_y {
             self.resolve_front_permission(
@@ -27,11 +27,11 @@ impl Noktah {
                 Some("Approved by user via Alt+Y"),
                 now_ms,
             );
-        } else if is_alt && key_n {
+        } else if is_alt && key_d {
             self.resolve_front_permission(
                 PermissionDecision {
                     behavior: "deny".into(),
-                    message: Some("Rejected via Noktah Alt+N".into()),
+                    message: Some("Rejected via Noktah Alt+D".into()),
                     updated_input: None,
                 },
                 None,
@@ -75,8 +75,9 @@ impl Noktah {
                 );
 
                 if !self.agent.session_title.is_empty() {
-                    let title = if self.agent.session_title.len() > 30 {
-                        format!("• {}…", &self.agent.session_title[..27])
+                    let title = if self.agent.session_title.chars().count() > 30 {
+                        let cut: String = self.agent.session_title.chars().take(27).collect();
+                        format!("• {}…", cut)
                     } else {
                         format!("• {}", self.agent.session_title)
                     };
@@ -103,7 +104,6 @@ impl Noktah {
 
             // Row Status Atas: Maskot Noki (kiri) + Status Card / Tombol Aksi (kanan)
             let mut allow_clicked = false;
-            let mut always_clicked = false;
             let mut deny_clicked = false;
 
             ui.horizontal(|ui| {
@@ -176,20 +176,8 @@ impl Noktah {
                                     allow_clicked = true;
                                 }
 
-                                let btn_always = egui::Button::new(
-                                    egui::RichText::new("Always")
-                                        .font(FontId::proportional(10.0))
-                                        .color(theme.dim),
-                                )
-                                .fill(Color32::from_white_alpha(20))
-                                .rounding(Rounding::same(5.0));
-
-                                if ui.add(btn_always).clicked() {
-                                    always_clicked = true;
-                                }
-
                                 let btn_deny = egui::Button::new(
-                                    egui::RichText::new("Deny (Alt+N)")
+                                    egui::RichText::new("Deny (Alt+D)")
                                         .font(FontId::proportional(10.0))
                                         .color(Color32::from_rgb(248, 113, 113)),
                                 )
@@ -215,8 +203,9 @@ impl Noktah {
                             );
                         }
                         AgentStatus::PromptSubmitted { prompt, .. } => {
-                            let preview = if prompt.len() > 36 {
-                                format!("> {}…", &prompt[..33])
+                            let preview = if prompt.chars().count() > 36 {
+                                let cut: String = prompt.chars().take(33).collect();
+                                format!("> {}…", cut)
                             } else {
                                 format!("> {}", prompt)
                             };
@@ -289,16 +278,6 @@ impl Noktah {
                         updated_input: None,
                     },
                     Some("Allowed by user"),
-                    now_ms,
-                );
-            } else if always_clicked {
-                self.resolve_front_permission(
-                    PermissionDecision {
-                        behavior: "allow".into(),
-                        message: None,
-                        updated_input: None,
-                    },
-                    Some("Always allowed by user"),
                     now_ms,
                 );
             } else if deny_clicked {

@@ -268,8 +268,9 @@ pub fn render_markdown(ui: &mut egui::Ui, markdown: &str, theme: &Theme) {
         }
 
         // 5. Ordered list (1. item, 2. item, dsb.)
-        let is_ordered_list = line.chars().next().map_or(false, |c| c.is_ascii_digit())
-            && line.find(". ").is_some();
+        let is_ordered_list = line
+            .split_once(". ")
+            .is_some_and(|(num, _)| !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()));
 
         if is_ordered_list {
             if let Some(dot_idx) = line.find(". ") {

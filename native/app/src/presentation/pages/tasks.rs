@@ -203,11 +203,10 @@ impl Noktah {
                 let mut to_toggle: Option<String> = None;
                 let mut to_delete: Option<String> = None;
 
-                let visible: Vec<&Todo> = self.todos.iter().take(8).collect();
-                for (idx, todo) in visible.iter().enumerate() {
-                    let (row_rect, row_resp) =
+                for (idx, todo) in self.todos.iter().enumerate() {
+                    let (row_rect, _row_resp) =
                         ui.allocate_exact_size(egui::vec2(area.width(), row_h), Sense::hover());
-                    let hover = row_resp.hovered();
+                    let hover = ui.rect_contains_pointer(row_rect);
 
                     // `.tlist li{border-bottom:.5px solid var(--sep)}`
                     ui.painter().line_segment(
@@ -251,10 +250,21 @@ impl Noktah {
                         );
                     }
 
-                    // Sisa lebar setelah checkbox dan tombol hapus.
+                    // Sisa lebar setelah checkbox, jam tenggat (bila ada), dan tombol hapus.
+                    let due_text = todo.due_at.map(|due| format::due_label(due, now_ms));
+                    let due_w = due_text
+                        .as_deref()
+                        .map(|s| {
+                            ui.painter()
+                                .layout_no_wrap(s.to_string(), style::caption(), theme.accent)
+                                .size()
+                                .x
+                                + style::S2
+                        })
+                        .unwrap_or(0.0);
                     let text_left = box_rect.right() + style::S3;
                     let text_right = row_rect.right() - delete_d - style::S1;
-                    let text_w = (text_right - text_left).max(20.0);
+                    let text_w = (text_right - due_w - text_left).max(20.0);
 
                     let text_col = if todo.done { theme.faint } else { theme.ink };
                     let label = widgets::ellipsis(ui, &todo.text, text_w);
@@ -281,11 +291,11 @@ impl Noktah {
                     }
 
                     // Jam tenggat, rata kanan di kolomnya sendiri.
-                    if let Some(due) = todo.due_at {
+                    if let Some(due_str) = due_text {
                         ui.painter().text(
                             egui::pos2(text_right, row_rect.center().y),
                             egui::Align2::RIGHT_CENTER,
-                            format::due_label(due, now_ms),
+                            due_str,
                             style::caption(),
                             theme.accent,
                         );
@@ -331,15 +341,6 @@ impl Noktah {
                 if let Some(id) = to_delete {
                     self.todos.retain(|t| t.id != id);
                     self.save_todos();
-                }
-
-                // Katakan apa yang disembunyikan, jangan diam-diam dipotong.
-                if self.todos.len() > 8 {
-                    ui.add_space(style::S2);
-                    ui.label(style::cap(
-                        format!("+{} more", self.todos.len() - 8),
-                        theme.faint,
-                    ));
                 }
 
                 if done_count > 0 && open_count == 0 {
