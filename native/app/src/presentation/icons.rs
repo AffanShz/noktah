@@ -479,7 +479,7 @@ pub fn draw(painter: &Painter, icon: Icon, rect: Rect, color: Color32, width: f3
 
         Icon::Cloud => {
             let mut pts = arc(8.0, 14.0, 3.5, 1.57, 4.71, 10);
-            pts.extend(arc(12.5, 10.5, 4.5, 3.14, 6.28, 12));
+            pts.extend(arc(12.5, 10.5, 4.5, std::f32::consts::PI, std::f32::consts::TAU, 12));
             pts.extend(arc(17.0, 14.0, 3.5, 4.71, 7.85, 10));
             pts.push((8.0, 17.5));
             pen.line(&pts);
@@ -496,7 +496,7 @@ pub fn draw(painter: &Painter, icon: Icon, rect: Rect, color: Color32, width: f3
                 ]);
             }
             let mut pts = arc(9.0, 16.0, 3.0, 1.57, 4.71, 8);
-            pts.extend(arc(13.0, 13.5, 3.8, 3.14, 6.28, 10));
+            pts.extend(arc(13.0, 13.5, 3.8, std::f32::consts::PI, std::f32::consts::TAU, 10));
             pts.extend(arc(17.0, 16.0, 3.0, 4.71, 7.85, 8));
             pts.push((9.0, 19.0));
             pen.line(&pts);
@@ -504,7 +504,7 @@ pub fn draw(painter: &Painter, icon: Icon, rect: Rect, color: Color32, width: f3
 
         Icon::Rain => {
             let mut pts = arc(7.0, 11.0, 3.2, 1.57, 4.71, 8);
-            pts.extend(arc(11.5, 8.0, 4.2, 3.14, 6.28, 10));
+            pts.extend(arc(11.5, 8.0, 4.2, std::f32::consts::PI, std::f32::consts::TAU, 10));
             pts.extend(arc(16.0, 11.0, 3.2, 4.71, 7.85, 8));
             pts.push((7.0, 14.2));
             pen.line(&pts);
@@ -515,7 +515,7 @@ pub fn draw(painter: &Painter, icon: Icon, rect: Rect, color: Color32, width: f3
 
         Icon::Snow => {
             let mut pts = arc(7.0, 11.0, 3.2, 1.57, 4.71, 8);
-            pts.extend(arc(11.5, 8.0, 4.2, 3.14, 6.28, 10));
+            pts.extend(arc(11.5, 8.0, 4.2, std::f32::consts::PI, std::f32::consts::TAU, 10));
             pts.extend(arc(16.0, 11.0, 3.2, 4.71, 7.85, 8));
             pts.push((7.0, 14.2));
             pen.line(&pts);
@@ -529,7 +529,7 @@ pub fn draw(painter: &Painter, icon: Icon, rect: Rect, color: Color32, width: f3
 
         Icon::Storm => {
             let mut pts = arc(7.0, 10.0, 3.2, 1.57, 4.71, 8);
-            pts.extend(arc(11.5, 7.0, 4.2, 3.14, 6.28, 10));
+            pts.extend(arc(11.5, 7.0, 4.2, std::f32::consts::PI, std::f32::consts::TAU, 10));
             pts.extend(arc(16.0, 10.0, 3.2, 4.71, 7.85, 8));
             pts.push((7.0, 13.2));
             pen.line(&pts);
@@ -538,7 +538,7 @@ pub fn draw(painter: &Painter, icon: Icon, rect: Rect, color: Color32, width: f3
 
         Icon::Fog => {
             let mut pts = arc(7.0, 10.0, 3.2, 1.57, 4.71, 8);
-            pts.extend(arc(11.5, 7.0, 4.2, 3.14, 6.28, 10));
+            pts.extend(arc(11.5, 7.0, 4.2, std::f32::consts::PI, std::f32::consts::TAU, 10));
             pts.extend(arc(16.0, 10.0, 3.2, 4.71, 7.85, 8));
             pts.push((7.0, 13.2));
             pen.line(&pts);

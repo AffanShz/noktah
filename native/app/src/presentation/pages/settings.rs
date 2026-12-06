@@ -1332,11 +1332,7 @@ impl Noktah {
 
             widgets::row_desc(
                 ui,
-                if is_id {
-                    "Antigravity (hooks.json)"
-                } else {
-                    "Antigravity (hooks.json)"
-                },
+                "Antigravity (hooks.json)",
                 if is_id {
                     "Hubungkan agy IDE/CLI ke maskot & refresh agy-quota.json"
                 } else {

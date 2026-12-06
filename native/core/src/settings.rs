@@ -804,6 +804,14 @@ impl Settings {
     }
 }
 
+fn clamp_finite(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1155,13 +1163,5 @@ mod tests {
         assert!(!legacy.lyrics_romaji);
         assert!(!legacy.lyrics_translate);
         assert_eq!(legacy.lyrics_translate_lang, LyricTranslateTarget::App);
-    }
-}
-
-fn clamp_finite(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
-    if value.is_finite() {
-        value.clamp(min, max)
-    } else {
-        fallback
     }
 }

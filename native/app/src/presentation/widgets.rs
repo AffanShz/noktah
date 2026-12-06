@@ -705,13 +705,7 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon, size: f32, aktif: bool, theme:
             .circle_filled(rect.center(), d / 2.0, bg);
     }
 
-    let warna = if aktif {
-        theme.accent
-    } else if hover {
-        theme.ink
-    } else {
-        theme.ink
-    };
+    let warna = if aktif { theme.accent } else { theme.ink };
     let glyph_d = (d * 0.50).round();
     icons::draw(
         ui.painter(),
