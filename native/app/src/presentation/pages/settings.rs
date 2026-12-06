@@ -658,22 +658,44 @@ impl Noktah {
                         self.settings.lyric_font_size =
                             noktah_core::Settings::DEFAULT_LYRIC_FONT_SIZE;
                         self.touch_settings();
+                        self.queue_pending_saves();
                     }
-                    ui.spacing_mut().slider_width = 110.0;
-                    if ui
-                        .add(
-                            egui::Slider::new(
-                                &mut self.settings.lyric_font_size,
-                                noktah_core::Settings::LYRIC_FONT_SIZE_MIN
-                                    ..=noktah_core::Settings::LYRIC_FONT_SIZE_MAX,
-                            )
-                            .step_by(0.5)
-                            .show_value(false)
-                            .trailing_fill(true),
-                        )
-                        .changed()
-                    {
+                    if widgets::chip_button(ui, "+", false, &theme) {
+                        self.settings.lyric_font_size = (self.settings.clamped_lyric_font_size()
+                            + 0.5)
+                            .clamp(
+                                noktah_core::Settings::LYRIC_FONT_SIZE_MIN,
+                                noktah_core::Settings::LYRIC_FONT_SIZE_MAX,
+                            );
                         self.touch_settings();
+                        self.queue_pending_saves();
+                    }
+                    ui.spacing_mut().slider_width = 84.0;
+                    let resp = ui.add(
+                        egui::Slider::new(
+                            &mut self.settings.lyric_font_size,
+                            noktah_core::Settings::LYRIC_FONT_SIZE_MIN
+                                ..=noktah_core::Settings::LYRIC_FONT_SIZE_MAX,
+                        )
+                        .step_by(0.5)
+                        .show_value(false)
+                        .trailing_fill(true),
+                    );
+                    if resp.changed() {
+                        self.touch_settings();
+                    }
+                    if resp.drag_stopped() && self.save_at.is_some() {
+                        self.queue_pending_saves();
+                    }
+                    if widgets::chip_button(ui, "−", false, &theme) {
+                        self.settings.lyric_font_size = (self.settings.clamped_lyric_font_size()
+                            - 0.5)
+                            .clamp(
+                                noktah_core::Settings::LYRIC_FONT_SIZE_MIN,
+                                noktah_core::Settings::LYRIC_FONT_SIZE_MAX,
+                            );
+                        self.touch_settings();
+                        self.queue_pending_saves();
                     }
                 },
             );
@@ -792,22 +814,44 @@ impl Noktah {
                     self.settings.mini_font_scale =
                         noktah_core::Settings::DEFAULT_MINI_FONT_SCALE;
                     self.touch_settings();
+                    self.queue_pending_saves();
                 }
-                ui.spacing_mut().slider_width = 110.0;
-                if ui
-                    .add(
-                        egui::Slider::new(
-                            &mut self.settings.mini_font_scale,
-                            noktah_core::Settings::MINI_FONT_SCALE_MIN
-                                ..=noktah_core::Settings::MINI_FONT_SCALE_MAX,
-                        )
-                        .step_by(0.05)
-                        .show_value(false)
-                        .trailing_fill(true),
-                    )
-                    .changed()
-                {
+                if widgets::chip_button(ui, "+", false, theme) {
+                    let next = ((self.settings.clamped_mini_font_scale() + 0.05) * 100.0).round()
+                        / 100.0;
+                    self.settings.mini_font_scale = next.clamp(
+                        noktah_core::Settings::MINI_FONT_SCALE_MIN,
+                        noktah_core::Settings::MINI_FONT_SCALE_MAX,
+                    );
                     self.touch_settings();
+                    self.queue_pending_saves();
+                }
+                ui.spacing_mut().slider_width = 84.0;
+                let resp = ui.add(
+                    egui::Slider::new(
+                        &mut self.settings.mini_font_scale,
+                        noktah_core::Settings::MINI_FONT_SCALE_MIN
+                            ..=noktah_core::Settings::MINI_FONT_SCALE_MAX,
+                    )
+                    .step_by(0.05)
+                    .show_value(false)
+                    .trailing_fill(true),
+                );
+                if resp.changed() {
+                    self.touch_settings();
+                }
+                if resp.drag_stopped() && self.save_at.is_some() {
+                    self.queue_pending_saves();
+                }
+                if widgets::chip_button(ui, "−", false, theme) {
+                    let next = ((self.settings.clamped_mini_font_scale() - 0.05) * 100.0).round()
+                        / 100.0;
+                    self.settings.mini_font_scale = next.clamp(
+                        noktah_core::Settings::MINI_FONT_SCALE_MIN,
+                        noktah_core::Settings::MINI_FONT_SCALE_MAX,
+                    );
+                    self.touch_settings();
+                    self.queue_pending_saves();
                 }
             },
         );
