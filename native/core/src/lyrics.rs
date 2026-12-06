@@ -42,6 +42,30 @@ const NOISE_KEYWORDS: [&str; 14] = [
     "ft.",
 ];
 
+fn contains_noise_word(lower: &str, keywords: &[&str]) -> bool {
+    let bytes = lower.as_bytes();
+    for &kw in keywords {
+        let kb = kw.as_bytes();
+        if kb.is_empty() || kb.len() > bytes.len() {
+            continue;
+        }
+        let mut start = 0;
+        while let Some(pos) = lower[start..].find(kw) {
+            let abs = start + pos;
+            let end = abs + kb.len();
+            let left_ok = abs == 0
+                || !bytes[abs - 1].is_ascii_alphanumeric();
+            let right_ok = end == bytes.len()
+                || !bytes[end].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
+            start = abs + 1;
+        }
+    }
+    false
+}
+
 /// Membersihkan embel-embel judul SMTC/YouTube untuk pencarian lirik di API.
 ///
 /// Berbeda dengan `normalize` yang membuat string jadi huruf kecil dan tanpa tanda baca,
@@ -53,10 +77,10 @@ pub fn clean_search_title(input: &str) -> String {
         return String::new();
     }
 
-    // 1. Buang suffix pipa: "Judul | Official Music Video"
-    let mut s = if let Some(idx) = trimmed.find('|') {
+    // 1. Buang suffix pipa terakhir: "Artist | Judul | Official Music Video"
+    let mut s = if let Some(idx) = trimmed.rfind('|') {
         let after = trimmed[idx + 1..].to_lowercase();
-        if NOISE_KEYWORDS.iter().any(|k| after.contains(k)) {
+        if contains_noise_word(&after, &NOISE_KEYWORDS) {
             trimmed[..idx].trim()
         } else {
             trimmed
@@ -68,7 +92,7 @@ pub fn clean_search_title(input: &str) -> String {
     // 2. Buang suffix strip: "Judul - Official Video" / "Judul - Lyric Video"
     if let Some(idx) = s.rfind(" - ") {
         let after = s[idx + 3..].to_lowercase();
-        if NOISE_KEYWORDS.iter().any(|k| after.contains(k)) {
+        if contains_noise_word(&after, &NOISE_KEYWORDS) {
             s = s[..idx].trim();
         }
     }
@@ -96,7 +120,7 @@ pub fn clean_search_title(input: &str) -> String {
             }
 
             let lower = inside.to_lowercase();
-            let is_noise = NOISE_KEYWORDS.iter().any(|k| lower.contains(k));
+            let is_noise = contains_noise_word(&lower, &NOISE_KEYWORDS);
             if !is_noise {
                 out.push(c);
                 out.push_str(&inside);
@@ -116,13 +140,13 @@ pub fn clean_search_title(input: &str) -> String {
 pub fn normalize(input: &str) -> String {
     let lower = input.to_lowercase();
 
-    // Buang isi kurung: "(feat. X)", "[Remastered 2011]".
+    // Buang isi kurung: "(feat. X)", "[Remastered 2011]", "【MV】", "（Live）".
     let mut tanpa_kurung = String::with_capacity(lower.len());
     let mut depth = 0usize;
     for c in lower.chars() {
         match c {
-            '(' | '[' => depth += 1,
-            ')' | ']' => depth = depth.saturating_sub(1),
+            '(' | '[' | '【' | '（' => depth += 1,
+            ')' | ']' | '】' | '）' => depth = depth.saturating_sub(1),
             _ if depth == 0 => tanpa_kurung.push(c),
             _ => {}
         }
@@ -133,7 +157,7 @@ pub fn normalize(input: &str) -> String {
     for (i, bagian) in tanpa_kurung.split(" - ").enumerate() {
         if i == 0 {
             bersih.push_str(bagian);
-        } else if !SUFFIX_NOISE.iter().any(|n| bagian.contains(n)) {
+        } else if !contains_noise_word(bagian, &SUFFIX_NOISE) {
             bersih.push(' ');
             bersih.push_str(bagian);
         }
@@ -148,7 +172,7 @@ pub fn normalize(input: &str) -> String {
         .join(" ")
 }
 
-/// Kemiripan dua teks, 0.0–1.0, berbasis irisan kata.
+/// Kemiripan dua teks, 0.0–1.0, berbasis irisan kata (dengan fallback bigram karakter untuk CJK tanpa spasi).
 pub fn similarity(a: &str, b: &str) -> f32 {
     let ka = normalize(a);
     let kb = normalize(b);
@@ -164,11 +188,26 @@ pub fn similarity(a: &str, b: &str) -> f32 {
 
     let irisan = set_a.intersection(&set_b).count() as f32;
     let gabungan = set_a.union(&set_b).count() as f32;
-    if gabungan == 0.0 {
-        0.0
-    } else {
-        irisan / gabungan
+    let word_score = if gabungan == 0.0 { 0.0 } else { irisan / gabungan };
+    if word_score > 0.0 || (set_a.len() > 1 && set_b.len() > 1) {
+        return word_score;
     }
+
+    // Fallback untuk judul CJK tanpa spasi: Jaccard bigram karakter
+    let chars_a: Vec<char> = ka.chars().filter(|c| !c.is_whitespace()).collect();
+    let chars_b: Vec<char> = kb.chars().filter(|c| !c.is_whitespace()).collect();
+    if chars_a.len() >= 2 && chars_b.len() >= 2 {
+        let bg_a: std::collections::HashSet<(char, char)> =
+            chars_a.windows(2).map(|w| (w[0], w[1])).collect();
+        let bg_b: std::collections::HashSet<(char, char)> =
+            chars_b.windows(2).map(|w| (w[0], w[1])).collect();
+        let inter = bg_a.intersection(&bg_b).count() as f32;
+        let uni = bg_a.union(&bg_b).count() as f32;
+        if uni > 0.0 {
+            return inter / uni;
+        }
+    }
+    0.0
 }
 
 /// Skor durasi: 1.0 kalau selisih ≤ 2 detik, turun linear sampai 0 di 10 detik.

@@ -158,12 +158,17 @@ impl ThemePreset {
             "aurora" => "aurora".into(),
             "emerald slate" | "emerald-slate" => "emerald-slate".into(),
             _ => {
-                let slug: String = self
-                    .name
-                    .to_lowercase()
-                    .chars()
-                    .map(|c| if c.is_alphanumeric() { c } else { '-' })
-                    .collect();
+                let mut slug = String::new();
+                let mut prev_dash = false;
+                for c in self.name.to_lowercase().chars() {
+                    if c.is_alphanumeric() {
+                        slug.push(c);
+                        prev_dash = false;
+                    } else if !prev_dash && !slug.is_empty() {
+                        slug.push('-');
+                        prev_dash = true;
+                    }
+                }
                 let trimmed = slug.trim_matches('-');
                 if trimmed.is_empty() {
                     "custom".into()
