@@ -886,6 +886,7 @@ impl Noktah {
         // Secondary viewport (Settings) digambar setelah render shell & panel utama selesai,
         // mencegah glitch putih akibat context Glow switch di awal frame.
         if self.show_settings {
+            let persist_gen_before = self.persist_gen;
             let mut close_settings = false;
             ctx.show_viewport_immediate(
                 egui::ViewportId::from_hash_of("noktah_settings_window"),
@@ -904,8 +905,14 @@ impl Noktah {
                     }
                 },
             );
+            if self.persist_gen != persist_gen_before {
+                ctx.request_repaint();
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
             if close_settings {
                 self.show_settings = false;
+                self.queue_pending_saves();
+                ctx.request_repaint();
             }
         }
 
