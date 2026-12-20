@@ -61,6 +61,26 @@ const ALPHA_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_mill
 #[cfg(windows)]
 static LAST_ALPHA_CHECK_MS: AtomicU32 = AtomicU32::new(0);
 
+/// Menandai bahwa sistem baru bangun dari sleep/hibernate (`WM_POWERBROADCAST`).
+#[cfg(windows)]
+static SYSTEM_RESUMED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+pub(crate) fn mark_system_resumed() {
+    SYSTEM_RESUMED.store(true, Ordering::Release);
+}
+
+/// Mengambil dan mereset penanda bangun dari sleep/hibernate.
+#[cfg(windows)]
+pub fn take_system_resume_flag() -> bool {
+    SYSTEM_RESUMED.swap(false, Ordering::AcqRel)
+}
+
+#[cfg(not(windows))]
+pub fn take_system_resume_flag() -> bool {
+    false
+}
+
 /// Memastikan jendela dikomposit DWM dengan alpha per piksel.
 ///
 /// Di Windows, alpha per piksel dari surface GL **tidak** dikomposit sendiri:

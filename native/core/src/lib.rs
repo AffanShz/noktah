@@ -20,8 +20,10 @@ pub mod translit;
 pub use calendar::CalendarEvent;
 pub use lyric_prefs::{LyricPrefsStore, LyricSource, PinnedLyric, TrackLyricPrefs};
 pub use model::{
-    ChatMessage, MediaState, PomodoroMode, PomodoroState, Scratchpad, Todo, WaterState, WeatherNow,
+    ChatMessage, FocusTaskSummary, MediaState, PomodoroMode, PomodoroPrompt, PomodoroState,
+    Scratchpad, Todo, WaterState, WeatherNow, SLEEP_GAP_THRESHOLD_SECS,
 };
+pub use reminders::{ReminderHistoryEntry, ReminderOutcome, MAX_REMINDER_HISTORY};
 pub use settings::{
     Accent, DefaultPage, Lang, LyricTranslateTarget, MiniPreset, MonitorMode, Provider, Settings,
 };

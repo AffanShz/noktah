@@ -26,6 +26,14 @@ pub(crate) enum BlurCaptureAction {
 }
 
 impl Noktah {
+    /// Menghentikan timer dan meminta konfirmasi pengguna setelah jeda sleep/resume.
+    pub fn handle_pomodoro_sleep_resume(&mut self, gap_secs: u64) {
+        if self.pomodoro.running && gap_secs > 0 {
+            self.pomodoro.enter_sleep_confirm(gap_secs);
+            self.save_pomodoro();
+        }
+    }
+
     /// Menentukan aksi capture/reprocess blur latar belakang notch.
     /// Saat notch benar-benar tertutup (`open.target <= 0.5 && open.pos <= 0.05`),
     /// selalu mengembalikan `None` agar memory trim saat idle tidak langsung memicu
@@ -151,6 +159,7 @@ impl Noktah {
         }
         if !active_reminder_showing
             && !self.reminder_queue.is_empty()
+            && self.pending_dnd_summary.is_empty()
             && !self.is_focus_dnd_active()
         {
             return Duration::from_millis(16);
@@ -240,7 +249,7 @@ impl Noktah {
                     if d < tunggu {
                         tunggu = d;
                     }
-                } else {
+                } else if !self.pending_dnd_summary.contains(&next.task.id) {
                     tunggu = Duration::from_millis(16);
                 }
             }
@@ -298,6 +307,65 @@ impl eframe::App for Noktah {
 }
 
 impl Noktah {
+    pub(crate) fn handle_tasks_shortcuts(&mut self, ctx: &egui::Context, now_ms: i64) {
+        use crate::app::TasksView;
+
+        let (prev, next, snooze, done, toggle_hist) = ctx.input(|i| {
+            if i.modifiers.alt || i.modifiers.ctrl || i.modifiers.command {
+                return (false, false, None, false, false);
+            }
+            let prev = i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::K);
+            let next = i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::J);
+            let snooze = if i.key_pressed(egui::Key::Num1) {
+                Some(5)
+            } else if i.key_pressed(egui::Key::Num2) {
+                Some(10)
+            } else if i.key_pressed(egui::Key::Num3) {
+                Some(30)
+            } else {
+                None
+            };
+            let done = i.key_pressed(egui::Key::D);
+            let toggle_hist = i.key_pressed(egui::Key::H);
+            (prev, next, snooze, done, toggle_hist)
+        });
+
+        if toggle_hist {
+            self.tasks_view = if self.tasks_view == TasksView::History {
+                TasksView::Tasks
+            } else {
+                TasksView::History
+            };
+            return;
+        }
+
+        if self.tasks_view != TasksView::Tasks {
+            return;
+        }
+
+        if (prev || next) && !self.todos.is_empty() {
+            let cur = self
+                .selected_task_id
+                .as_deref()
+                .and_then(|id| self.todos.iter().position(|t| t.id == id));
+            let target = match cur {
+                Some(idx) if prev => idx.saturating_sub(1),
+                Some(idx) => (idx + 1).min(self.todos.len() - 1),
+                None if prev => self.todos.len() - 1,
+                None => 0,
+            };
+            self.selected_task_id = Some(self.todos[target].id.clone());
+        }
+
+        if let Some(id) = self.selected_task_id.clone() {
+            if let Some(minutes) = snooze {
+                self.snooze_reminder(&id, minutes, now_ms);
+            } else if done {
+                self.complete_reminder(&id);
+            }
+        }
+    }
+
     pub(crate) fn update_frame(&mut self, ctx: &egui::Context) {
         if self.frames == 0 {
             let mut visuals = egui::Visuals::dark();
@@ -384,8 +452,19 @@ impl Noktah {
         let pomo_elapsed = self.last_pomodoro_tick.elapsed();
         if pomo_elapsed >= Duration::from_secs(1) {
             let secs = pomo_elapsed.as_secs();
+            let wall_now = chrono::Local::now().timestamp();
+            let wall_elapsed = wall_now
+                .saturating_sub(self.last_pomodoro_wall_sec)
+                .max(0) as u64;
             self.last_pomodoro_tick += Duration::from_secs(secs);
-            if self.pomodoro.running && self.pomodoro.advance(secs) {
+            self.last_pomodoro_wall_sec = wall_now;
+            let resumed = crate::infrastructure::platform::take_system_resume_flag();
+            if self.pomodoro.running
+                && (resumed
+                    || wall_elapsed > secs.saturating_add(noktah_core::SLEEP_GAP_THRESHOLD_SECS))
+            {
+                self.handle_pomodoro_sleep_resume(wall_elapsed.max(secs));
+            } else if self.pomodoro.running && self.pomodoro.advance(secs) {
                 let msg = match self.pomodoro.mode {
                     PomodoroMode::Focus => self.tr("focus.done_work"),
                     _ => self.tr("focus.done_break"),
@@ -555,6 +634,12 @@ impl Noktah {
                     if let Some(target_page) = active_pages.get(idx).copied() {
                         self.current_page = target_page;
                     }
+                } else if self.pending_permissions.is_empty()
+                    && self.current_page == NotchPage::Tasks
+                    && !ctx.wants_keyboard_input()
+                {
+                    let now_ms = chrono::Local::now().timestamp_millis();
+                    self.handle_tasks_shortcuts(ctx, now_ms);
                 }
             }
         }
@@ -1309,5 +1394,115 @@ mod tests {
         );
         assert!(app.pomodoro.running);
         assert!(app.banner.is_none());
+    }
+
+    #[test]
+    fn pomodoro_sleep_resume_confirmation_no_double_count() {
+        use noktah_core::model::{PomodoroPrompt, PomodoroState, Todo};
+
+        let ctx = egui::Context::default();
+        let hover = Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        app.settings.glass_effect = GlassEffect::Off;
+        app.settings.calendar_enabled = false;
+        app.settings.audio_hud_enabled = false;
+
+        // Tautkan tugas lalu hapus dari daftar todos (simulasi task terhapus).
+        let todo = Todo {
+            id: "task-del".into(),
+            text: "Write design doc".into(),
+            done: false,
+            created_at: 0,
+            due_at: None,
+            notified_at: None,
+        };
+        app.todos.push(todo);
+        app.pomodoro.link_task("task-del", "Write design doc");
+        app.todos.clear();
+
+        app.pomodoro.set_mode_with(PomodoroMode::Focus, 25, 5); // 1500s
+        app.pomodoro.toggle_run();
+        assert!(!app.pomodoro.advance(300)); // 1200s remaining
+
+        // Sleep resume tidak boleh memajukan timer atau menghitung sesi.
+        app.handle_pomodoro_sleep_resume(600);
+        assert!(!app.pomodoro.running);
+        assert_eq!(app.pomodoro.remaining_secs, 1200);
+        assert_eq!(app.pomodoro.focus_secs_today, 300);
+        assert_eq!(app.pomodoro.sessions_today, 0);
+        assert_eq!(
+            app.pomodoro.prompt,
+            PomodoroPrompt::ConfirmResume {
+                elapsed_secs: 600,
+                captured_remaining: 1200,
+            }
+        );
+        assert_eq!(
+            app.pomodoro.linked_task_title.as_deref(),
+            Some("Write design doc")
+        );
+
+        // Resume mempertahankan sisa waktu tanpa menghitung gap sleep.
+        app.pomodoro.confirm_sleep_resume();
+        assert!(app.pomodoro.running);
+        assert_eq!(app.pomodoro.remaining_secs, 1200);
+        assert_eq!(app.pomodoro.focus_secs_today, 300);
+        assert_eq!(app.pomodoro.prompt, PomodoroPrompt::None);
+
+        // Deteksi wall-clock gap lewat update_frame juga memicu ConfirmResume tanpa advance.
+        app.last_pomodoro_tick = Instant::now()
+            .checked_sub(Duration::from_secs(2))
+            .unwrap_or_else(Instant::now);
+        app.last_pomodoro_wall_sec = chrono::Local::now()
+            .timestamp()
+            .saturating_sub(noktah_core::SLEEP_GAP_THRESHOLD_SECS as i64 + 120);
+        let _ = ctx.run(Default::default(), |ctx| {
+            app.update_frame(ctx);
+        });
+        assert!(!app.pomodoro.running);
+        assert_eq!(app.pomodoro.remaining_secs, 1200);
+        assert!(matches!(
+            app.pomodoro.prompt,
+            PomodoroPrompt::ConfirmResume { .. }
+        ));
+
+        // Apply elapsed yang menyelesaikan sesi hanya menghitung sekali + snapshotting title.
+        app.handle_pomodoro_sleep_resume(0); // no-op when paused
+        app.pomodoro.prompt = PomodoroPrompt::ConfirmResume {
+            elapsed_secs: 1500,
+            captured_remaining: 1200,
+        };
+        assert!(app.pomodoro.confirm_sleep_apply_elapsed());
+        assert!(!app.pomodoro.running);
+        assert_eq!(app.pomodoro.remaining_secs, 0);
+        assert_eq!(app.pomodoro.sessions_today, 1);
+        assert_eq!(app.pomodoro.focus_secs_today, 1500);
+        assert_eq!(app.pomodoro.task_summaries_today.len(), 1);
+        assert_eq!(
+            app.pomodoro.task_summaries_today[0].task_title,
+            "Write design doc"
+        );
+        assert_eq!(app.pomodoro.task_summaries_today[0].sessions, 1);
+        assert_eq!(
+            app.pomodoro.prompt,
+            PomodoroPrompt::OfferBreak {
+                suggested: PomodoroMode::ShortBreak
+            }
+        );
+
+        // Round-trip restart tidak boleh double-count sesi.
+        let raw = serde_json::to_string(&app.pomodoro).unwrap();
+        let mut reloaded: PomodoroState = serde_json::from_str(&raw).unwrap();
+        assert_eq!(reloaded.sessions_today, 1);
+        assert!(reloaded.current_session_counted);
+        assert_eq!(
+            reloaded.task_summaries_today[0].task_title,
+            "Write design doc"
+        );
+        reloaded.remaining_secs = 1;
+        reloaded.running = true;
+        assert!(reloaded.advance(5));
+        assert_eq!(reloaded.sessions_today, 1);
+        assert_eq!(reloaded.task_summaries_today[0].sessions, 1);
     }
 }

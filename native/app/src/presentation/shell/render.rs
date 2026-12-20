@@ -634,14 +634,14 @@ impl Noktah {
                                 } else {
                                     format!(" (+{})", self.reminder_queue.len())
                                 };
-                                Some((body, suffix, r.shown_at, true))
+                                Some((body, suffix, r.shown_at, Some(r.task_id.clone())))
                             } else {
                                 self.banner
                                     .as_ref()
-                                    .map(|(_, at)| (full_text, String::new(), *at, false))
+                                    .map(|(_, at)| (full_text, String::new(), *at, None))
                             }
                         });
-                        if let Some((body, suffix, at, is_reminder)) = active_toast {
+                        if let Some((body, suffix, at, reminder_task_id)) = active_toast {
                             let elapsed = at.elapsed().as_secs_f32();
                             if elapsed < 4.0 {
                                 let banner_alpha = if elapsed < 0.25 {
@@ -651,55 +651,187 @@ impl Noktah {
                                 } else {
                                     1.0
                                 } * alpha;
-                                let toast_w = 320.0f32.min(outer_rect.width() - 40.0);
                                 let toast_h = 30.0;
-                                let toast_rect = Rect::from_center_size(
-                                    egui::pos2(outer_rect.center().x, outer_rect.bottom() - 24.0),
-                                    egui::vec2(toast_w, toast_h),
-                                );
-                                let clicked_reminder = if is_reminder {
-                                    ui.interact(
-                                        toast_rect,
-                                        ui.make_persistent_id("reminder-toast"),
-                                        egui::Sense::click(),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                                } else {
-                                    false
-                                };
-                                let p = ui.painter();
+                                let p = ui.painter().clone();
                                 let font = egui::FontId::proportional(11.5);
                                 let text_color = Color32::from_white_alpha((255.0 * banner_alpha) as u8);
-                                let max_text_w = (toast_w - 24.0).max(40.0);
-                                let display_text = format_toast_preserving_suffix(
-                                    p,
-                                    &body,
-                                    &suffix,
-                                    &font,
-                                    text_color,
-                                    max_text_w,
-                                );
-                                p.rect_filled(
-                                    toast_rect,
-                                    Rounding::same(toast_h / 2.0),
-                                    Color32::from_rgba_unmultiplied(20, 21, 26, (245.0 * banner_alpha) as u8),
-                                );
-                                p.rect_stroke(
-                                    toast_rect,
-                                    Rounding::same(toast_h / 2.0),
-                                    Stroke::new(1.0, self.theme.accent.gamma_multiply(banner_alpha)),
-                                );
-                                p.text(
-                                    toast_rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    display_text,
-                                    font,
-                                    text_color,
-                                );
-                                if clicked_reminder {
-                                    self.dismiss_active_reminder();
-                                    ui.ctx().request_repaint();
+
+                                if let Some(task_id) = reminder_task_id {
+                                    let toast_w = 456.0f32.min(outer_rect.width() - 24.0);
+                                    let toast_rect = Rect::from_center_size(
+                                        egui::pos2(outer_rect.center().x, outer_rect.bottom() - 24.0),
+                                        egui::vec2(toast_w, toast_h),
+                                    );
+                                    p.rect_filled(
+                                        toast_rect,
+                                        Rounding::same(toast_h / 2.0),
+                                        Color32::from_rgba_unmultiplied(20, 21, 26, (245.0 * banner_alpha) as u8),
+                                    );
+                                    p.rect_stroke(
+                                        toast_rect,
+                                        Rounding::same(toast_h / 2.0),
+                                        Stroke::new(1.0, self.theme.accent.gamma_multiply(banner_alpha)),
+                                    );
+
+                                    let chip_font = egui::FontId::proportional(style::T_MICRO);
+                                    let lbl_5 = self.tr("tasks.snooze_5m");
+                                    let lbl_10 = self.tr("tasks.snooze_10m");
+                                    let lbl_30 = self.tr("tasks.snooze_30m");
+                                    let lbl_done = self.tr("tasks.action_done");
+                                    let chip_defs: [(&str, Option<i64>); 4] = [
+                                        (lbl_5, Some(5)),
+                                        (lbl_10, Some(10)),
+                                        (lbl_30, Some(30)),
+                                        (lbl_done, None),
+                                    ];
+                                    let mut chip_rects: Vec<(Rect, &str, Option<i64>)> = Vec::with_capacity(4);
+                                    let mut right_x = toast_rect.right() - 8.0;
+                                    let chip_h = 20.0;
+                                    for &(label, mins) in chip_defs.iter().rev() {
+                                        let g = p.layout_no_wrap(label.to_owned(), chip_font.clone(), text_color);
+                                        let cw = (g.size().x + 10.0).max(24.0);
+                                        let cr = Rect::from_min_size(
+                                            egui::pos2(right_x - cw, toast_rect.center().y - chip_h * 0.5),
+                                            egui::vec2(cw, chip_h),
+                                        );
+                                        chip_rects.push((cr, label, mins));
+                                        right_x -= cw + 4.0;
+                                    }
+
+                                    let text_rect = Rect::from_min_max(
+                                        toast_rect.min,
+                                        egui::pos2((right_x - 4.0).max(toast_rect.left() + 40.0), toast_rect.max.y),
+                                    );
+                                    let clicked_open = ui
+                                        .interact(
+                                            text_rect,
+                                            ui.make_persistent_id("reminder-toast-text"),
+                                            egui::Sense::click(),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked();
+
+                                    let max_text_w = (text_rect.width() - 16.0).max(40.0);
+                                    let display_text = format_toast_preserving_suffix(
+                                        &p,
+                                        &body,
+                                        &suffix,
+                                        &font,
+                                        text_color,
+                                        max_text_w,
+                                    );
+                                    p.text(
+                                        egui::pos2(text_rect.left() + 12.0, text_rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        display_text,
+                                        font,
+                                        text_color,
+                                    );
+
+                                    enum ToastAction {
+                                        OpenTask,
+                                        Snooze(i64),
+                                        Done,
+                                    }
+                                    let mut action = if clicked_open {
+                                        Some(ToastAction::OpenTask)
+                                    } else {
+                                        None
+                                    };
+
+                                    for (idx, (cr, label, mins)) in chip_rects.into_iter().enumerate() {
+                                        let resp = ui
+                                            .interact(
+                                                cr,
+                                                ui.make_persistent_id(("reminder-toast-chip", idx)),
+                                                egui::Sense::click(),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        let is_done = mins.is_none();
+                                        let bg = if is_done {
+                                            if resp.hovered() {
+                                                self.theme.accent.gamma_multiply(0.85 * banner_alpha)
+                                            } else {
+                                                self.theme.accent_soft.gamma_multiply(banner_alpha)
+                                            }
+                                        } else if resp.hovered() {
+                                            Color32::from_white_alpha((48.0 * banner_alpha) as u8)
+                                        } else {
+                                            Color32::from_white_alpha((24.0 * banner_alpha) as u8)
+                                        };
+                                        let fg = if is_done && resp.hovered() {
+                                            self.theme.on_accent.gamma_multiply(banner_alpha)
+                                        } else if is_done {
+                                            self.theme.accent.gamma_multiply(banner_alpha)
+                                        } else {
+                                            text_color
+                                        };
+                                        p.rect_filled(cr, Rounding::same(style::R_SMALL), bg);
+                                        p.text(
+                                            cr.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            label,
+                                            chip_font.clone(),
+                                            fg,
+                                        );
+                                        if resp.clicked() {
+                                            action = Some(match mins {
+                                                Some(m) => ToastAction::Snooze(m),
+                                                None => ToastAction::Done,
+                                            });
+                                        }
+                                    }
+
+                                    if let Some(act) = action {
+                                        match act {
+                                            ToastAction::OpenTask => {
+                                                self.current_page = crate::app::NotchPage::Tasks;
+                                                self.tasks_view = crate::app::TasksView::Tasks;
+                                                self.selected_task_id = Some(task_id);
+                                                self.dismiss_active_reminder();
+                                            }
+                                            ToastAction::Snooze(minutes) => {
+                                                let now_ms = chrono::Local::now().timestamp_millis();
+                                                self.snooze_reminder(&task_id, minutes, now_ms);
+                                            }
+                                            ToastAction::Done => {
+                                                self.complete_reminder(&task_id);
+                                            }
+                                        }
+                                        ui.ctx().request_repaint();
+                                    }
+                                } else {
+                                    let toast_w = 320.0f32.min(outer_rect.width() - 40.0);
+                                    let toast_rect = Rect::from_center_size(
+                                        egui::pos2(outer_rect.center().x, outer_rect.bottom() - 24.0),
+                                        egui::vec2(toast_w, toast_h),
+                                    );
+                                    let max_text_w = (toast_w - 24.0).max(40.0);
+                                    let display_text = format_toast_preserving_suffix(
+                                        &p,
+                                        &body,
+                                        &suffix,
+                                        &font,
+                                        text_color,
+                                        max_text_w,
+                                    );
+                                    p.rect_filled(
+                                        toast_rect,
+                                        Rounding::same(toast_h / 2.0),
+                                        Color32::from_rgba_unmultiplied(20, 21, 26, (245.0 * banner_alpha) as u8),
+                                    );
+                                    p.rect_stroke(
+                                        toast_rect,
+                                        Rounding::same(toast_h / 2.0),
+                                        Stroke::new(1.0, self.theme.accent.gamma_multiply(banner_alpha)),
+                                    );
+                                    p.text(
+                                        toast_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        display_text,
+                                        font,
+                                        text_color,
+                                    );
                                 }
                             }
                         }

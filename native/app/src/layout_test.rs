@@ -1443,6 +1443,8 @@ mod tests {
                 start_timestamp: now_sec - 10_000,
                 end_timestamp: Some(now_sec - 5_000),
                 all_day: false,
+                recurrence_unsupported: false,
+                recurrence_id: None,
             },
             CalendarEvent {
                 uid: "2".into(),
@@ -1452,6 +1454,8 @@ mod tests {
                 start_timestamp: now_sec - 600,
                 end_timestamp: Some(now_sec + 1200),
                 all_day: false,
+                recurrence_unsupported: false,
+                recurrence_id: None,
             },
             CalendarEvent {
                 uid: "3".into(),
@@ -1461,6 +1465,8 @@ mod tests {
                 start_timestamp: now_sec + 3600,
                 end_timestamp: Some(now_sec + 7200),
                 all_day: false,
+                recurrence_unsupported: false,
+                recurrence_id: None,
             },
         ];
 
@@ -2147,6 +2153,8 @@ mod tests {
                     start_timestamp: 0,
                     end_timestamp: None,
                     all_day: false,
+                    recurrence_unsupported: false,
+                    recurrence_id: None,
                 }],
                 error: None,
             })
@@ -4085,6 +4093,8 @@ mod tests {
             start_timestamp: now_sec - 120,
             end_timestamp: Some(now_sec + 1800),
             all_day: false,
+            recurrence_unsupported: false,
+            recurrence_id: None,
         }];
         let one_hour = vec![CalendarEvent {
             uid: "ev-1h".into(),
@@ -4094,6 +4104,8 @@ mod tests {
             start_timestamp: now_sec + 3630,
             end_timestamp: Some(now_sec + 7200),
             all_day: false,
+            recurrence_unsupported: false,
+            recurrence_id: None,
         }];
         let empty_title = vec![CalendarEvent {
             uid: "ev-empty".into(),
@@ -4103,6 +4115,8 @@ mod tests {
             start_timestamp: now_sec - 60,
             end_timestamp: Some(now_sec + 1800),
             all_day: false,
+            recurrence_unsupported: false,
+            recurrence_id: None,
         }];
 
         // 1 task + ongoing event
