@@ -47,6 +47,18 @@ impl Noktah {
         self.save_json_async("pomodoro.json", &copy);
     }
 
+    pub fn save_lyric_prefs(&mut self) {
+        let copy = self.lyric_prefs.clone();
+        self.save_json_async(crate::application::ports::files::LYRIC_PREFS, &copy);
+        self.lyric_prefs_save_at = None;
+    }
+
+    #[allow(dead_code)]
+    pub fn touch_lyric_prefs(&mut self) {
+        self.persist_gen = self.persist_gen.wrapping_add(1);
+        self.lyric_prefs_save_at = Some(Instant::now());
+    }
+
     pub fn touch_notes(&mut self) {
         self.scratchpad.updated_at = chrono::Local::now().timestamp_millis();
         self.persist_gen = self.persist_gen.wrapping_add(1);
@@ -70,6 +82,11 @@ impl Noktah {
             self.save_json_async("notes.json", &copy);
             self.notes_save_at = None;
         }
+        if self.lyric_prefs_save_at.is_some() {
+            let copy = self.lyric_prefs.clone();
+            self.save_json_async(crate::application::ports::files::LYRIC_PREFS, &copy);
+            self.lyric_prefs_save_at = None;
+        }
     }
 
     pub(crate) fn flush_saves(&mut self, now: Instant) {
@@ -85,6 +102,13 @@ impl Noktah {
                 let copy = self.scratchpad.clone();
                 self.save_json_async("notes.json", &copy);
                 self.notes_save_at = None;
+            }
+        }
+        if let Some(at) = self.lyric_prefs_save_at {
+            if now.duration_since(at) > Duration::from_millis(400) {
+                let copy = self.lyric_prefs.clone();
+                self.save_json_async(crate::application::ports::files::LYRIC_PREFS, &copy);
+                self.lyric_prefs_save_at = None;
             }
         }
     }

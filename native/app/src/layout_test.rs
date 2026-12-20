@@ -685,6 +685,9 @@ mod tests {
         // area.height() di dalam draw_page_music = CONTENT_BOTTOM - top_pad.
         const BODY_H: f32 =
             crate::presentation::layout::CONTENT_BOTTOM - crate::presentation::style::S2;
+        // Tinggi viewport gulir lirik setelah baris header chip tetap (22 px).
+        const SCROLL_H: f32 =
+            BODY_H - crate::presentation::pages::music::LYRIC_HEADER_H;
         // area.width() (OPEN_W - 2*panel gutter) dikurangi kolom kiri 192 dan gap S3.
         const COL_RIGHT_W: f32 = (crate::presentation::layout::OPEN_W - 2.0 * 16.0)
             - 192.0
@@ -849,11 +852,11 @@ mod tests {
             beda_maks(&reg5, &reg6)
         );
         // Invarian produksi: pusat baris yang DITURUNKAN dari `lyric_target_scroll`
-        // produksi (target + BODY_H/2, tanpa clamp karena semua > 62 px) harus
+        // produksi (target + SCROLL_H/2, tanpa clamp karena semua > 51 px) harus
         // sama persis dengan model untuk tiap indeks aktif. Ini yang membuktikan
         // slot produksi benar-benar diukur di 16 px, bukan di ukuran aktif.
         for (slot, i) in [4_usize, 5, 6].into_iter().enumerate() {
-            let prod_center = targets[slot] + BODY_H * 0.5;
+            let prod_center = targets[slot] + SCROLL_H * 0.5;
             assert!(
                 (prod_center - vektor_invarian[i]).abs() < 1.0,
                 "indeks {i}: pusat baris produksi {prod_center} menyimpang dari \
@@ -864,7 +867,7 @@ mod tests {
 
         // --- (2) Target gulir produksi == model murni (slot diukur 16 px) ---
         for (slot, i) in [4_usize, 5, 6].into_iter().enumerate() {
-            let expected = (pusat_model[i] - BODY_H * 0.5).max(0.0);
+            let expected = (pusat_model[i] - SCROLL_H * 0.5).max(0.0);
             assert!(
                 (targets[slot] - expected).abs() < 1.0,
                 "indeks {i}: lyric_target_scroll={} menyimpang {} px dari \
@@ -4153,5 +4156,115 @@ mod tests {
             en_empty.iter().any(|t| t.contains("Untitled Event")),
             "expected 'Untitled Event' in {en_empty:?}"
         );
+    }
+
+    #[test]
+    fn issue_51_music_chips_and_popups_preserve_content_bottom_and_effective_offset() {
+        use crate::app::{Noktah, NotchPage};
+        use egui::{pos2, vec2, Rect};
+        use noktah_core::lrc::LrcLine;
+        use noktah_core::lyric_prefs::{LyricSource, PinnedLyric};
+
+        let ctx = egui::Context::default();
+        let hover = crate::infrastructure::platform::Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        app.current_page = NotchPage::Music;
+        app.settings.lyrics_enabled = true;
+        app.settings.lyric_offset_ms = 500;
+        app.media.active = true;
+        app.media.playing = true;
+        app.media.title = "Song 51".into();
+        app.media.artist = "Artist 51".into();
+        app.media.duration_ms = 120_000;
+        app.media.position_ms = 5_000;
+        app.lyrics = vec![
+            LrcLine::new(0.0, "Line one"),
+            LrcLine::new(4.0, "Line two"),
+            LrcLine::new(8.0, "Line three"),
+        ];
+        app.lyrics_synced = true;
+        app.lyrics_provider = "LRCLIB".into();
+        app.open.pos = 1.0;
+        app.open.target = 1.0;
+        app.open_h.pos = 1.0;
+        app.open_h.target = 1.0;
+        app.lyrics_anim.pos = 1.0;
+        app.lyrics_anim.target = 1.0;
+
+        // Global fallback -> +500ms, override per lagu -> -250ms, reset -> +500ms
+        assert_eq!(app.effective_lyric_offset_ms(), 500);
+        app.set_track_offset_ms(-250);
+        assert_eq!(app.effective_lyric_offset_ms(), -250);
+        app.toggle_pin_lyric(&LrcLine::new(4.0, "Line two"));
+        assert_eq!(
+            app.current_track_prefs().unwrap().pinned,
+            vec![PinnedLyric {
+                time_ms: Some(4_000),
+                text: "Line two".into(),
+                source: "LRCLIB".into(),
+            }]
+        );
+        app.set_track_lyric_source(LyricSource::Kugou);
+        // Pulihkan lirik aktif untuk menguji render header chip & popup tanpa worker jaringan.
+        app.lyrics = vec![
+            LrcLine::new(0.0, "Line one"),
+            LrcLine::new(4.0, "Line two"),
+            LrcLine::new(8.0, "Line three"),
+        ];
+        app.lyrics_synced = true;
+        app.lyrics_provider = "KuGou".into();
+
+        let content_rect = Rect::from_min_size(
+            pos2(0.0, 0.0),
+            vec2(524.0, crate::presentation::layout::CONTENT_BOTTOM),
+        );
+        for (menu_open, pins_open) in [(false, false), (true, false), (false, true)] {
+            app.music_menu_open = menu_open;
+            app.music_pins_open = pins_open;
+            let mut out = egui::FullOutput::default();
+            for _ in 0..2 {
+                out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(content_rect),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::Area::new(egui::Id::new("issue_51_music_area"))
+                            .fixed_pos(content_rect.min)
+                            .show(ctx, |ui| {
+                                let mut page_ui = ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .max_rect(content_rect)
+                                        .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                                );
+                                page_ui.set_clip_rect(content_rect);
+                                app.draw_page_music(&mut page_ui, content_rect);
+                                assert!(
+                                    page_ui.min_rect().bottom()
+                                        <= crate::presentation::layout::CONTENT_BOTTOM + 0.5,
+                                    "music page overflowed CONTENT_BOTTOM with menu={menu_open}, pins={pins_open}: {}",
+                                    page_ui.min_rect().bottom()
+                                );
+                            });
+                    },
+                );
+            }
+            let mut texts = Vec::new();
+            for cs in &out.shapes {
+                collect_text_shapes(&cs.shape, &mut texts);
+            }
+            assert!(
+                texts.iter().any(|(t, _)| t == "-250ms"),
+                "expected offset chip '-250ms' in {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|(t, _)| t == "P 1"),
+                "expected pin badge 'P 1' in {texts:?}"
+            );
+        }
+
+        // Pastikan reset offset kembali ke global
+        app.reset_track_offset_ms();
+        assert_eq!(app.effective_lyric_offset_ms(), 500);
     }
 }

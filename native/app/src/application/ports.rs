@@ -189,6 +189,7 @@ pub mod files {
     pub const TASKS: &str = "tasks.json";
     pub const CHAT: &str = "chat.json";
     pub const POMODORO: &str = "pomodoro.json";
+    pub const LYRIC_PREFS: &str = "lyric_prefs.json";
 }
 
 /// Bentuk data yang disimpan, dikumpulkan supaya adapter penyimpanan tidak

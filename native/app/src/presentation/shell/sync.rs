@@ -16,6 +16,7 @@ use crate::presentation::pages::ask::ask_quick_prompt;
 use crate::presentation::spring::{SNEAK_PEEK, TRANSISI_HOLD, TRANSISI_TIMEOUT};
 use eframe::egui;
 use noktah_core::i18n;
+use noktah_core::lyric_prefs::{self, LyricSource};
 use noktah_core::model::ChatMessage;
 use std::time::{Duration, Instant};
 
@@ -79,17 +80,52 @@ impl Noktah {
                 }
                 self.lyrics_for = track.clone();
                 self.seek_at = None;
-                self.lyrics_status = LyricsStatus::Searching;
-                self.lyrics_provider.clear();
-                self.lyrics.clear();
-                self.lyrics_synced = false;
-                self.lyric_scroll_pos = 0.0;
-                self.lyric_target_scroll = 0.0;
-                self.last_active_lyric = None;
-                self.mini_prev_lyric = None;
-                self.mini_curr_lyric = None;
-                let req = self.build_lyrics_request(track);
-                let _ = self.lyrics_client.tx.send(req);
+                let pref_key = lyric_prefs::track_key(&self.media.title, &self.media.artist);
+                let local_choice = self
+                    .lyric_prefs
+                    .get(&pref_key)
+                    .filter(|p| p.source == LyricSource::LocalLrc)
+                    .map(|p| p.local_lrc_raw.clone());
+                if let Some(local_raw_opt) = local_choice {
+                    // Muat `.lrc` lokal tanpa memanggil penyedia jaringan.
+                    self.lyrics_req_gen = self.lyrics_req_gen.wrapping_add(1);
+                    self.lyrics_client.set_latest_gen(self.lyrics_req_gen);
+                    if let Some(raw) = local_raw_opt {
+                        match lyric_prefs::parse_local_lrc_strict(&raw) {
+                            Ok(lines) => {
+                                self.apply_local_lrc_lines(lines);
+                            }
+                            Err(code) => {
+                                self.lyrics_status = LyricsStatus::NotFound;
+                                self.lyrics_provider.clear();
+                                self.lyrics.clear();
+                                self.lyrics_synced = false;
+                                self.banner = Some((
+                                    i18n::t(self.lang, Self::local_lrc_error_key(code))
+                                        .to_string(),
+                                    Instant::now(),
+                                ));
+                            }
+                        }
+                    } else {
+                        self.lyrics_status = LyricsStatus::NotFound;
+                        self.lyrics_provider.clear();
+                        self.lyrics.clear();
+                        self.lyrics_synced = false;
+                    }
+                } else {
+                    self.lyrics_status = LyricsStatus::Searching;
+                    self.lyrics_provider.clear();
+                    self.lyrics.clear();
+                    self.lyrics_synced = false;
+                    self.lyric_scroll_pos = 0.0;
+                    self.lyric_target_scroll = 0.0;
+                    self.last_active_lyric = None;
+                    self.mini_prev_lyric = None;
+                    self.mini_curr_lyric = None;
+                    let req = self.build_lyrics_request(track);
+                    let _ = self.lyrics_client.tx.send(req);
+                }
             }
 
             if !self.media.active {
@@ -107,6 +143,8 @@ impl Noktah {
                 self.lyrics_provider.clear();
                 self.lyrics_for.clear();
                 self.lyrics_synced = false;
+                self.music_menu_open = false;
+                self.music_pins_open = false;
                 self.lyrics_req_gen = self.lyrics_req_gen.wrapping_add(1);
                 self.lyrics_client.set_latest_gen(self.lyrics_req_gen);
             }
@@ -114,6 +152,15 @@ impl Noktah {
 
         while let Ok(result) = self.lyrics_client.rx.try_recv() {
             if result.track_id == self.lyrics_for && result.request_id == self.lyrics_req_gen {
+                // Jangan timpa lirik `.lrc` lokal yang valid dengan hasil jaringan gagal/kosong.
+                let is_local_active = self
+                    .current_track_prefs()
+                    .is_some_and(|p| p.source == LyricSource::LocalLrc)
+                    && self.lyrics_provider == LyricSource::LocalLrc.provider_name()
+                    && !self.lyrics.is_empty();
+                if is_local_active && result.lines.is_empty() {
+                    continue;
+                }
                 let first_load = self.lyrics.is_empty();
                 self.lyrics_status = if result.lines.is_empty() {
                     crate::infrastructure::logger::warn(
@@ -157,6 +204,11 @@ impl Noktah {
     pub(crate) fn build_lyrics_request(&mut self, track_id: String) -> lyrics_client::Request {
         self.lyrics_req_gen = self.lyrics_req_gen.wrapping_add(1);
         self.lyrics_client.set_latest_gen(self.lyrics_req_gen);
+        let (source, allow_remote_enrich) = self
+            .current_track_prefs()
+            .map(|p| (p.source, p.allow_local_remote_enrich))
+            .unwrap_or((LyricSource::Auto, false));
+        let is_local = source == LyricSource::LocalLrc;
         lyrics_client::Request {
             track_id,
             request_id: self.lyrics_req_gen,
@@ -176,6 +228,10 @@ impl Noktah {
                 api_key: self.api_key.clone(),
                 keyless: self.settings.provider.keyless(),
             }),
+            source,
+            is_local,
+            allow_remote_enrich,
+            local_lines: None,
         }
     }
 
@@ -195,13 +251,45 @@ impl Noktah {
                 }
             }
         }
+        let (is_local_source, allow_local_remote) = self
+            .current_track_prefs()
+            .map(|p| (p.source == LyricSource::LocalLrc, p.allow_local_remote_enrich))
+            .unwrap_or((false, false));
+        if is_local_source && !allow_local_remote {
+            // Jangan kirim request jaringan otomatis untuk sumber `.lrc` lokal.
+            self.lyrics_req_gen = self.lyrics_req_gen.wrapping_add(1);
+            self.lyrics_client.set_latest_gen(self.lyrics_req_gen);
+            return;
+        }
         if self.media.active
             && self.settings.lyrics_enabled
             && !self.lyrics_for.is_empty()
             && (self.settings.lyrics_romaji || self.settings.lyrics_translate)
         {
+            let local_lines = if is_local_source {
+                let parsed = if self.lyrics_provider == LyricSource::LocalLrc.provider_name()
+                    && !self.lyrics.is_empty()
+                {
+                    Some(self.lyrics.clone())
+                } else {
+                    self.current_track_prefs()
+                        .and_then(|p| p.local_lrc_raw.as_deref())
+                        .and_then(|raw| lyric_prefs::parse_local_lrc_strict(raw).ok())
+                };
+                match parsed {
+                    Some(lines) if !lines.is_empty() => Some(lines),
+                    _ => {
+                        self.lyrics_req_gen = self.lyrics_req_gen.wrapping_add(1);
+                        self.lyrics_client.set_latest_gen(self.lyrics_req_gen);
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
             let for_track = self.lyrics_for.clone();
-            let req = self.build_lyrics_request(for_track);
+            let mut req = self.build_lyrics_request(for_track);
+            req.local_lines = local_lines;
             let _ = self.lyrics_client.tx.send(req);
         } else {
             self.lyrics_req_gen = self.lyrics_req_gen.wrapping_add(1);
@@ -707,18 +795,33 @@ impl Noktah {
     }
 
     pub(crate) fn poll_file_drop(&mut self, ctx: &egui::Context) {
-        if !self.settings.file_shelf_enabled {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if dropped.is_empty() {
             return;
         }
-
-        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-        let paths: Vec<std::path::PathBuf> = dropped
-            .into_iter()
-            .filter_map(|df| df.path)
-            .filter(|path| !self.file_shelf.iter().any(|f| f.path == *path))
-            .collect();
-        if !paths.is_empty() {
-            let _ = self.bg_io.tx.send(BgIoCmd::ReadFileDropMeta(paths));
+        let mut shelf_paths: Vec<std::path::PathBuf> = Vec::new();
+        let mut first_lrc: Option<std::path::PathBuf> = None;
+        for df in dropped {
+            let Some(path) = df.path else { continue };
+            let is_lrc = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("lrc"));
+            if is_lrc {
+                if first_lrc.is_none() {
+                    first_lrc = Some(path);
+                }
+            } else if self.settings.file_shelf_enabled
+                && !self.file_shelf.iter().any(|f| f.path == path)
+            {
+                shelf_paths.push(path);
+            }
+        }
+        if let Some(lrc_path) = first_lrc {
+            let _ = self.import_local_lrc_from_path(&lrc_path);
+        }
+        if !shelf_paths.is_empty() {
+            let _ = self.bg_io.tx.send(BgIoCmd::ReadFileDropMeta(shelf_paths));
         }
     }
 
@@ -876,7 +979,8 @@ impl Noktah {
                             if !staged_restart
                                 && (self.persist_gen != self.shutdown_snapshot_gen
                                     || self.save_at.is_some()
-                                    || self.notes_save_at.is_some())
+                                    || self.notes_save_at.is_some()
+                                    || self.lyric_prefs_save_at.is_some())
                             {
                                 self.allow_force_quit_until = None;
                                 self.begin_shutdown(None);
