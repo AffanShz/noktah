@@ -1465,7 +1465,14 @@ mod tests {
         assert_eq!(upcoming.len(), 2);
         assert_eq!(upcoming[0].summary, "Ongoing Event");
         assert_eq!(upcoming[1].summary, "Upcoming Meeting");
-        assert_eq!(upcoming[1].relative_time_label(now_sec), "1 jam lagi");
+        assert_eq!(
+            upcoming[1].relative_time_label(now_sec, noktah_core::Lang::Id),
+            "1 jam lagi"
+        );
+        assert_eq!(
+            upcoming[1].relative_time_label(now_sec, noktah_core::Lang::En),
+            "in 1 hour"
+        );
     }
 
     #[test]
@@ -4015,5 +4022,136 @@ mod tests {
         assert_eq!(reloaded.lyric_font_size, 11.0);
         assert!((reloaded.mini_font_scale - 0.80).abs() < 0.001);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_home_i18n_tasks_and_calendar_labels_id_en() {
+        use crate::app::Noktah;
+        use noktah_core::calendar::CalendarEvent;
+        use noktah_core::{Lang, Todo};
+
+        let render_home_texts = |lang: Lang, task_count: usize, events: Vec<CalendarEvent>| {
+            let ctx = egui::Context::default();
+            let hover = crate::infrastructure::platform::Hover::new(false);
+            let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+            app.settings.language = lang;
+            app.lang = lang;
+            app.settings.calendar_enabled = true;
+            app.media.active = false;
+            app.calendar_events = events;
+            app.todos = (0..task_count)
+                .map(|i| Todo::new(format!("t{i}"), format!("Task {i}"), 1_000 + i as i64))
+                .collect();
+
+            // Gunakan lebar ekstra pada harness test agar string terjemahan penuh
+            // tidak terpotong `ellipsis_sized` oleh metrik font bawaan egui.
+            let panel = egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(
+                    700.0,
+                    crate::presentation::layout::CONTENT_BOTTOM - crate::presentation::style::S2,
+                ),
+            );
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(panel),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::none())
+                        .show(ctx, |ui| {
+                            app.draw_page_home(ui, panel);
+                        });
+                },
+            );
+
+            let mut texts = Vec::new();
+            for cs in &out.shapes {
+                collect_text_shapes(&cs.shape, &mut texts);
+            }
+            texts.into_iter().map(|(t, _)| t).collect::<Vec<_>>()
+        };
+
+        let now_sec = chrono::Local::now().timestamp();
+        let ongoing = vec![CalendarEvent {
+            uid: "ev-ongoing".into(),
+            summary: "Daily Sync".into(),
+            description: None,
+            location: None,
+            start_timestamp: now_sec - 120,
+            end_timestamp: Some(now_sec + 1800),
+            all_day: false,
+        }];
+        let one_hour = vec![CalendarEvent {
+            uid: "ev-1h".into(),
+            summary: "Review".into(),
+            description: None,
+            location: None,
+            start_timestamp: now_sec + 3630,
+            end_timestamp: Some(now_sec + 7200),
+            all_day: false,
+        }];
+        let empty_title = vec![CalendarEvent {
+            uid: "ev-empty".into(),
+            summary: String::new(),
+            description: None,
+            location: None,
+            start_timestamp: now_sec - 60,
+            end_timestamp: Some(now_sec + 1800),
+            all_day: false,
+        }];
+
+        // 1 task + ongoing event
+        let id_1 = render_home_texts(Lang::Id, 1, ongoing.clone());
+        let en_1 = render_home_texts(Lang::En, 1, ongoing);
+        assert!(
+            id_1.iter().any(|t| t.contains("1 tugas")),
+            "expected '1 tugas' in {id_1:?}"
+        );
+        assert!(
+            en_1.iter().any(|t| t.contains("1 task") && !t.contains("1 tasks")),
+            "expected singular '1 task' in {en_1:?}"
+        );
+        assert!(
+            id_1.iter().any(|t| t.contains("Sedang berlangsung")),
+            "expected 'Sedang berlangsung' in {id_1:?}"
+        );
+        assert!(
+            en_1.iter().any(|t| t.contains("Ongoing")),
+            "expected 'Ongoing' in {en_1:?}"
+        );
+
+        // 2 tasks + 1 hour away event
+        let id_2 = render_home_texts(Lang::Id, 2, one_hour.clone());
+        let en_2 = render_home_texts(Lang::En, 2, one_hour);
+        assert!(
+            id_2.iter().any(|t| t.contains("2 tugas")),
+            "expected '2 tugas' in {id_2:?}"
+        );
+        assert!(
+            en_2.iter().any(|t| t.contains("2 tasks")),
+            "expected plural '2 tasks' in {en_2:?}"
+        );
+        assert!(
+            id_2.iter().any(|t| t.contains("1 jam lagi")),
+            "expected '1 jam lagi' in {id_2:?}"
+        );
+        assert!(
+            en_2.iter().any(|t| t.contains("in 1 hour")),
+            "expected 'in 1 hour' in {en_2:?}"
+        );
+
+        // Empty-title fallback follows active language dynamically
+        let id_empty = render_home_texts(Lang::Id, 0, empty_title.clone());
+        let en_empty = render_home_texts(Lang::En, 0, empty_title);
+        assert!(
+            id_empty.iter().any(|t| t.contains("Acara Tanpa Judul")),
+            "expected 'Acara Tanpa Judul' in {id_empty:?}"
+        );
+        assert!(
+            en_empty.iter().any(|t| t.contains("Untitled Event")),
+            "expected 'Untitled Event' in {en_empty:?}"
+        );
     }
 }

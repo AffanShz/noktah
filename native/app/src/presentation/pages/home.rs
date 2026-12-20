@@ -268,17 +268,27 @@ impl Noktah {
                 let upcoming =
                     noktah_core::calendar::upcoming_events(&self.calendar_events, now_sec, 1);
                 if let Some(first) = upcoming.first() {
+                    let title = if first.summary.is_empty() {
+                        self.tr("calendar.untitled")
+                    } else {
+                        &first.summary
+                    };
                     cal_sub = Some(format!(
                         "📅 {} ({})",
-                        first.summary,
-                        first.relative_time_label(now_sec)
+                        title,
+                        first.relative_time_label(now_sec, self.lang)
                     ));
                 }
             }
             let sub_text = cal_sub.unwrap_or_else(|| self.tr("home.open_music").to_string());
             let ketiga = if open_tasks > 0 {
+                let task_word = if open_tasks == 1 {
+                    self.tr("home.task_one")
+                } else {
+                    self.tr("home.task_many")
+                };
                 format!(
-                    "{} {day_pct}% · {open_tasks} tasks",
+                    "{} {day_pct}% · {open_tasks} {task_word}",
                     self.tr("home.day_progress")
                 )
             } else {
