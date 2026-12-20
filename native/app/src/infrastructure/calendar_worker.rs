@@ -10,10 +10,17 @@ use noktah_core::CalendarEvent;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
+/// Rentang jendela ekspansi event berulang terhadap `now_sec`:
+/// 24 jam ke belakang (untuk event yang sedang berlangsung) dan 48 jam ke depan.
+pub const CALENDAR_WINDOW_LOOKBACK_SEC: i64 = 86_400;
+pub const CALENDAR_WINDOW_FORWARD_SEC: i64 = 172_800;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CalendarReq {
     pub path: String,
     pub default_dir: Option<PathBuf>,
+    /// Timestamp acuan (Unix epoch seconds UTC) untuk jendela ekspansi `RRULE`.
+    pub now_sec: i64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -76,7 +83,13 @@ pub fn spawn_with_default_dir(
 }
 
 pub(crate) fn load_ics(req: &CalendarReq) -> CalendarUpdate {
+    load_ics_at(req, req.now_sec)
+}
+
+pub(crate) fn load_ics_at(req: &CalendarReq, now_sec: i64) -> CalendarUpdate {
     const MAX_ICS_BYTES: u64 = 5 * 1024 * 1024;
+    let window_start = now_sec.saturating_sub(CALENDAR_WINDOW_LOOKBACK_SEC);
+    let window_end = now_sec.saturating_add(CALENDAR_WINDOW_FORWARD_SEC);
     let trimmed = req.path.trim().to_string();
     if !trimmed.is_empty() {
         if let Ok(meta) = std::fs::metadata(&trimmed) {
@@ -91,7 +104,12 @@ pub(crate) fn load_ics(req: &CalendarReq) -> CalendarUpdate {
         match std::fs::read_to_string(&trimmed) {
             Ok(content) => CalendarUpdate {
                 path_key: trimmed,
-                events: noktah_core::calendar::parse_ics(&content),
+                events: noktah_core::calendar::parse_ics_in_window(
+                    &content,
+                    &chrono::Local,
+                    window_start,
+                    window_end,
+                ),
                 error: None,
             },
             Err(err) => {
@@ -120,7 +138,14 @@ pub(crate) fn load_ics(req: &CalendarReq) -> CalendarUpdate {
 
         let events = default_path
             .and_then(|path| std::fs::read_to_string(&path).ok())
-            .map(|content| noktah_core::calendar::parse_ics(&content))
+            .map(|content| {
+                noktah_core::calendar::parse_ics_in_window(
+                    &content,
+                    &chrono::Local,
+                    window_start,
+                    window_end,
+                )
+            })
             .unwrap_or_default();
 
         CalendarUpdate {
@@ -157,6 +182,7 @@ mod tests {
         let ok_upd = load_ics(&CalendarReq {
             path: valid_ics.to_string_lossy().into_owned(),
             default_dir: Some(tmp_dir.clone()),
+            now_sec: 1_795_773_600,
         });
         assert!(ok_upd.error.is_none());
         assert_eq!(ok_upd.events.len(), 1);
@@ -166,9 +192,34 @@ mod tests {
         let err_upd = load_ics(&CalendarReq {
             path: missing_ics.to_string_lossy().into_owned(),
             default_dir: Some(tmp_dir.clone()),
+            now_sec: 1_795_773_600,
         });
         assert!(err_upd.error.is_some());
         assert!(err_upd.events.is_empty());
+
+        let rrule_ics = tmp_dir.join("rrule.ics");
+        std::fs::write(
+            &rrule_ics,
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:rw1\r\nSUMMARY:Daily Standup\r\nDTSTART:20261201T090000Z\r\nDTEND:20261201T093000Z\r\nRRULE:FREQ=DAILY\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        )
+        .unwrap();
+        let now_sec = chrono::NaiveDate::from_ymd_opt(2026, 12, 10)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        let rrule_upd = load_ics_at(
+            &CalendarReq {
+                path: rrule_ics.to_string_lossy().into_owned(),
+                default_dir: Some(tmp_dir.clone()),
+                now_sec,
+            },
+            now_sec,
+        );
+        assert!(rrule_upd.error.is_none());
+        // Window [Dec 9 12:00Z, Dec 12 12:00Z] includes Dec 10, Dec 11, Dec 12 at 09:00Z
+        assert_eq!(rrule_upd.events.len(), 3);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
