@@ -99,6 +99,7 @@ pub(crate) fn wipe_in(dir: &std::path::Path) {
         "settings-export.json",
         "theme-preset.json",
         "lyric_prefs.json",
+        "calendar_reminders.json",
         "secret.bin",
     ] {
         let _ = std::fs::remove_file(dir.join(nama));
@@ -134,6 +135,7 @@ mod tests {
             "settings-export.json",
             "theme-preset.json",
             "lyric_prefs.json",
+            "calendar_reminders.json",
             "secret.bin",
         ] {
             std::fs::write(tmp.join(nama), b"{}").unwrap();
@@ -153,6 +155,7 @@ mod tests {
             "settings-export.json",
             "theme-preset.json",
             "lyric_prefs.json",
+            "calendar_reminders.json",
             "secret.bin",
         ] {
             assert!(!tmp.join(nama).exists(), "{nama} harus terhapus");

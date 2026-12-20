@@ -191,6 +191,7 @@ pub mod files {
     pub const CHAT: &str = "chat.json";
     pub const POMODORO: &str = "pomodoro.json";
     pub const LYRIC_PREFS: &str = "lyric_prefs.json";
+    pub const CALENDAR_REMINDERS: &str = "calendar_reminders.json";
 }
 
 /// Bentuk data yang disimpan, dikumpulkan supaya adapter penyimpanan tidak

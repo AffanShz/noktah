@@ -240,6 +240,10 @@ fn default_daily_focus_target() -> u32 {
     4
 }
 
+fn default_calendar_reminder_minutes() -> u32 {
+    5
+}
+
 fn default_mini_font_scale() -> f32 {
     Settings::DEFAULT_MINI_FONT_SCALE
 }
@@ -490,6 +494,9 @@ pub struct Settings {
     /// Lokasi custom berkas kalender .ics (kosong = bawaan %APPDATA%\Noktah\calendar.ics).
     #[serde(default)]
     pub calendar_ics_path: String,
+    /// Menit sebelum rapat dimulai untuk pengingat (0 = nonaktif, 0..=60).
+    #[serde(default = "default_calendar_reminder_minutes")]
+    pub calendar_reminder_minutes: u32,
     /// Mengaktifkan File Drop Shelf (rak penampung berkas sementara).
     #[serde(default = "default_true")]
     pub file_shelf_enabled: bool,
@@ -571,6 +578,7 @@ impl Default for Settings {
             monitor_mode: MonitorMode::Primary,
             calendar_enabled: true,
             calendar_ics_path: String::new(),
+            calendar_reminder_minutes: default_calendar_reminder_minutes(),
             file_shelf_enabled: true,
             audio_hud_enabled: true,
             custom_tiles_enabled: true,
@@ -777,6 +785,7 @@ impl Settings {
         self.focus_minutes = self.focus_minutes.clamp(1, 180);
         self.break_minutes = self.break_minutes.clamp(1, 60);
         self.daily_focus_target = self.daily_focus_target.clamp(1, 20);
+        self.calendar_reminder_minutes = self.calendar_reminder_minutes.min(60);
         self.hover_delay_ms = self.hover_delay_ms.clamp(0, 2000);
         if self.model.trim().is_empty() {
             self.model = self.provider.default_model().into();
@@ -1190,5 +1199,23 @@ mod tests {
         s.daily_focus_target = 99;
         s.sanitize();
         assert_eq!(s.daily_focus_target, 20);
+    }
+
+    #[test]
+    fn calendar_reminder_minutes_default_and_sanitize() {
+        let def = Settings::default();
+        assert_eq!(def.calendar_reminder_minutes, 5);
+
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.calendar_reminder_minutes, 5);
+
+        let mut s = Settings::default();
+        s.calendar_reminder_minutes = 0;
+        s.sanitize();
+        assert_eq!(s.calendar_reminder_minutes, 0);
+
+        s.calendar_reminder_minutes = 99;
+        s.sanitize();
+        assert_eq!(s.calendar_reminder_minutes, 60);
     }
 }

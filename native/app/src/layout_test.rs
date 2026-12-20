@@ -1445,6 +1445,7 @@ mod tests {
                 all_day: false,
                 recurrence_unsupported: false,
                 recurrence_id: None,
+                meeting_url: None,
             },
             CalendarEvent {
                 uid: "2".into(),
@@ -1456,6 +1457,7 @@ mod tests {
                 all_day: false,
                 recurrence_unsupported: false,
                 recurrence_id: None,
+                meeting_url: None,
             },
             CalendarEvent {
                 uid: "3".into(),
@@ -1467,6 +1469,7 @@ mod tests {
                 all_day: false,
                 recurrence_unsupported: false,
                 recurrence_id: None,
+                meeting_url: None,
             },
         ];
 
@@ -2155,6 +2158,7 @@ mod tests {
                     all_day: false,
                     recurrence_unsupported: false,
                     recurrence_id: None,
+                    meeting_url: None,
                 }],
                 error: None,
             })
@@ -4095,6 +4099,7 @@ mod tests {
             all_day: false,
             recurrence_unsupported: false,
             recurrence_id: None,
+            meeting_url: None,
         }];
         let one_hour = vec![CalendarEvent {
             uid: "ev-1h".into(),
@@ -4106,6 +4111,7 @@ mod tests {
             all_day: false,
             recurrence_unsupported: false,
             recurrence_id: None,
+            meeting_url: None,
         }];
         let empty_title = vec![CalendarEvent {
             uid: "ev-empty".into(),
@@ -4117,6 +4123,7 @@ mod tests {
             all_day: false,
             recurrence_unsupported: false,
             recurrence_id: None,
+            meeting_url: None,
         }];
 
         // 1 task + ongoing event
@@ -4280,5 +4287,91 @@ mod tests {
         // Pastikan reset offset kembali ke global
         app.reset_track_offset_ms();
         assert_eq!(app.effective_lyric_offset_ms(), 500);
+    }
+
+    #[test]
+    fn issue_50_home_meeting_url_domain_join_and_rejects_http() {
+        use crate::app::{Noktah, NotchPage};
+        use egui::{pos2, vec2, Rect};
+        use noktah_core::{CalendarEvent, Lang};
+
+        let render = |lang: Lang, meeting_url: Option<&str>| {
+            let ctx = egui::Context::default();
+            let hover = crate::infrastructure::platform::Hover::new(false);
+            let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+            app.lang = lang;
+            app.settings.language = lang;
+            app.settings.calendar_enabled = true;
+            app.current_page = NotchPage::Home;
+            app.media.active = false;
+            let now_sec = chrono::Local::now().timestamp();
+            app.calendar_events = vec![CalendarEvent {
+                uid: "ev-meet".into(),
+                summary: "Standup".into(),
+                description: None,
+                location: None,
+                start_timestamp: now_sec + 300,
+                end_timestamp: Some(now_sec + 1800),
+                all_day: false,
+                recurrence_unsupported: false,
+                recurrence_id: None,
+                meeting_url: meeting_url.map(str::to_string),
+            }];
+            let content_rect = Rect::from_min_size(
+                pos2(0.0, 0.0),
+                vec2(
+                    crate::presentation::layout::OPEN_W - 32.0,
+                    crate::presentation::layout::CONTENT_BOTTOM - crate::presentation::style::S2,
+                ),
+            );
+            let mut out = egui::FullOutput::default();
+            for _ in 0..2 {
+                out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(content_rect),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::Area::new(egui::Id::new("issue_50_home_area"))
+                            .fixed_pos(content_rect.min)
+                            .show(ctx, |ui| {
+                                app.draw_page_home(ui, content_rect);
+                            });
+                    },
+                );
+            }
+            let mut texts = Vec::new();
+            for cs in &out.shapes {
+                collect_text_shapes(&cs.shape, &mut texts);
+            }
+            texts.into_iter().map(|(t, _)| t).collect::<Vec<_>>()
+        };
+
+        let no_url = render(Lang::En, None);
+        assert!(
+            no_url.iter().any(|t| t.contains("Standup")),
+            "expected Standup in {no_url:?}"
+        );
+        assert!(!no_url.iter().any(|t| t == "Join"));
+
+        let https_en = render(Lang::En, Some("https://meet.google.com/abc-defg-hij"));
+        assert!(
+            https_en.iter().any(|t| t.contains("meet.google.com")),
+            "expected domain in {https_en:?}"
+        );
+        assert!(
+            https_en.iter().any(|t| t == "Join"),
+            "expected Join button in {https_en:?}"
+        );
+
+        let https_id = render(Lang::Id, Some("https://meet.google.com/abc-defg-hij"));
+        assert!(
+            https_id.iter().any(|t| t == "Gabung"),
+            "expected Gabung button in {https_id:?}"
+        );
+
+        let http_rejected = render(Lang::En, Some("http://insecure.example.com/room"));
+        assert!(!http_rejected.iter().any(|t| t == "Join"));
+        assert!(!http_rejected.iter().any(|t| t.contains("insecure.example.com")));
     }
 }

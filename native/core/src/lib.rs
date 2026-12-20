@@ -17,7 +17,10 @@ pub mod theme_preset;
 pub mod tile;
 pub mod translit;
 
-pub use calendar::CalendarEvent;
+pub use calendar::{
+    due_calendar_reminders, meeting_url_domain, next_calendar_reminder_wait_ms,
+    validate_https_meeting_url, CalendarEvent, CalendarReminderState,
+};
 pub use lyric_prefs::{LyricPrefsStore, LyricSource, PinnedLyric, TrackLyricPrefs};
 pub use model::{
     ChatMessage, FocusTaskSummary, MediaState, PomodoroMode, PomodoroPrompt, PomodoroState,

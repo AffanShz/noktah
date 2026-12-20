@@ -9,7 +9,7 @@ use crate::i18n;
 use crate::settings::Lang;
 use chrono::{Datelike, Days, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Weekday};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Batas iterasi maksimum untuk ekspansi RRULE agar kebal terhadap aturan patologis/DoS.
 const MAX_RECURRENCE_STEPS: usize = 50_000;
@@ -35,20 +35,34 @@ pub struct CalendarEvent {
     /// pada agenda berulang yang diekspansi) untuk deduplikasi dan identitas occurrence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recurrence_id: Option<i64>,
+    /// URL rapat tervalidasi (`https://` saja) hasil ekstraksi dari `X-GOOGLE-CONFERENCE`,
+    /// `CONFERENCE`, `URL`, `LOCATION`, atau `DESCRIPTION`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meeting_url: Option<String>,
 }
 
 impl CalendarEvent {
+    /// Waktu selesai efektif (memakai durasi default 24 jam untuk all-day dan 30 menit lainnya).
+    pub fn end_or_default(&self) -> i64 {
+        self.end_timestamp.unwrap_or_else(|| {
+            self.start_timestamp
+                .saturating_add(if self.all_day { 86_400 } else { 1_800 })
+        })
+    }
+
+    /// Kunci unik per occurrence rapat; ikut berubah jika rapat dijadwal ulang (`start_timestamp`).
+    pub fn occurrence_key(&self) -> String {
+        format!(
+            "{}@{}@{}",
+            self.uid,
+            self.recurrence_id.unwrap_or(0),
+            self.start_timestamp
+        )
+    }
+
     /// Apakah acara sedang berlangsung pada detik `now_sec`.
     pub fn is_ongoing(&self, now_sec: i64) -> bool {
-        if let Some(end) = self.end_timestamp {
-            now_sec >= self.start_timestamp && now_sec < end
-        } else if self.all_day {
-            now_sec >= self.start_timestamp
-                && now_sec < self.start_timestamp.saturating_add(86_400)
-        } else {
-            // Jika tidak ada end, asumsikan durasi 30 menit
-            now_sec >= self.start_timestamp && now_sec < self.start_timestamp.saturating_add(1800)
-        }
+        now_sec >= self.start_timestamp && now_sec < self.end_or_default()
     }
 
     /// Apakah acara masih di masa depan terhadap detik `now_sec`.
@@ -406,6 +420,184 @@ pub fn parse_ics_datetime(val: &str) -> Option<(i64, bool)> {
     }
 }
 
+/// Memvalidasi dan menormalisasi URL rapat berbasis `https://` saja.
+///
+/// Menolak skema non-HTTPS (`http://`, `file://`, `javascript:`, `data:`, `mailto:`, `tel:`, dll.),
+/// karakter kontrol, whitespace, `"`, `'`, `<`, `>`, `` ` ``, `\`, kredensial tertanam
+/// (`user:pass@host`), host kosong, serta label host tidak valid.
+pub fn validate_https_meeting_url(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, '"' | '\'' | '<' | '>' | '`' | '\\')
+    }) {
+        return None;
+    }
+
+    let scheme = raw.get(..8)?;
+    if !scheme.eq_ignore_ascii_case("https://") {
+        return None;
+    }
+    let rest = &raw[8..];
+    if rest.is_empty() {
+        return None;
+    }
+
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+
+    let host = if let Some((h, port_str)) = authority.split_once(':') {
+        if port_str.is_empty()
+            || !port_str.bytes().all(|b| b.is_ascii_digit())
+            || port_str.parse::<u16>().ok().filter(|&p| p > 0).is_none()
+        {
+            return None;
+        }
+        h
+    } else {
+        authority
+    };
+
+    if !is_valid_host(host) {
+        return None;
+    }
+
+    Some(format!("https://{rest}"))
+}
+
+fn is_valid_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    if host.starts_with('.') || host.ends_with('.') {
+        return false;
+    }
+    let mut has_alnum = false;
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return false;
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+        if label.bytes().any(|b| b.is_ascii_alphanumeric()) {
+            has_alnum = true;
+        }
+    }
+    has_alnum
+}
+
+/// Mengambil domain lowercase (tanpa port dan tanpa awalan `www.`) dari URL rapat `https://` valid.
+pub fn meeting_url_domain(url: &str) -> Option<String> {
+    let normalized = validate_https_meeting_url(url)?;
+    let rest = normalized.strip_prefix("https://")?;
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    let host = authority
+        .split_once(':')
+        .map_or(authority, |(h, _)| h)
+        .to_ascii_lowercase();
+    let domain = host.strip_prefix("www.").unwrap_or(&host);
+    if domain.is_empty() {
+        None
+    } else {
+        Some(domain.to_string())
+    }
+}
+
+fn extract_meeting_url_from_text(text: &str) -> Option<String> {
+    for token in text.split_whitespace() {
+        let candidate = token
+            .trim_start_matches(['(', '<', '[', '"', '\''])
+            .trim_end_matches([')', '>', ',', '.', ';']);
+        if let Some(url) = validate_https_meeting_url(candidate) {
+            return Some(url);
+        }
+    }
+    None
+}
+
+/// Status persistensi pengingat rapat kalender yang sudah dikirim.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CalendarReminderState {
+    #[serde(default)]
+    pub notified: BTreeMap<String, i64>,
+}
+
+impl CalendarReminderState {
+    /// Menghapus entri pengingat yang lebih tua dari `max_age_sec` terhadap `now_sec`.
+    pub fn prune(&mut self, now_sec: i64, max_age_sec: i64) {
+        let cutoff = now_sec.saturating_sub(max_age_sec.max(0));
+        self.notified.retain(|_, &mut ts| ts >= cutoff);
+    }
+}
+
+/// Mengembalikan daftar rapat yang sudah memasuki jendela pengingat dan belum dinotifikasi.
+///
+/// Mengembalikan kosong jika `lead_minutes == 0`. Melewatkan agenda `all_day`, agenda yang sudah
+/// berakhir, dan `occurrence_key()` yang sudah tercatat di `state.notified`.
+pub fn due_calendar_reminders<'a>(
+    events: &'a [CalendarEvent],
+    state: &CalendarReminderState,
+    now_sec: i64,
+    lead_minutes: u32,
+) -> Vec<&'a CalendarEvent> {
+    if lead_minutes == 0 {
+        return Vec::new();
+    }
+    let lead_sec = (lead_minutes as i64).saturating_mul(60);
+    let mut due: Vec<&'a CalendarEvent> = events
+        .iter()
+        .filter(|event| {
+            if event.all_day || now_sec >= event.end_or_default() {
+                return false;
+            }
+            let trigger_at = event.start_timestamp.saturating_sub(lead_sec);
+            now_sec >= trigger_at && !state.notified.contains_key(&event.occurrence_key())
+        })
+        .collect();
+    due.sort_by_key(|e| e.start_timestamp);
+    due
+}
+
+/// Menghitung jeda tunggu (dalam milidetik) menuju pengingat rapat berikutnya yang belum dikirim.
+pub fn next_calendar_reminder_wait_ms(
+    events: &[CalendarEvent],
+    state: &CalendarReminderState,
+    now_sec: i64,
+    lead_minutes: u32,
+) -> Option<u64> {
+    if lead_minutes == 0 {
+        return None;
+    }
+    let lead_sec = (lead_minutes as i64).saturating_mul(60);
+    events
+        .iter()
+        .filter(|event| {
+            !event.all_day
+                && now_sec < event.end_or_default()
+                && !state.notified.contains_key(&event.occurrence_key())
+        })
+        .map(|event| {
+            let trigger_at = event.start_timestamp.saturating_sub(lead_sec);
+            trigger_at.saturating_sub(now_sec).max(0) as u64
+        })
+        .min()
+        .map(|wait_sec| wait_sec.saturating_mul(1_000))
+}
+
 /// Menghapus escape character standar .ics (\n, \N, \,, \;, \\) dalam satu pass.
 fn unescape_ics_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -669,6 +861,7 @@ struct RawVEvent {
     summary: String,
     description: Option<String>,
     location: Option<String>,
+    meeting_url: Option<String>,
     start: Option<ParsedStart>,
     end_ts: Option<i64>,
     end_date: Option<NaiveDate>,
@@ -727,6 +920,7 @@ impl RawVEvent {
             all_day,
             recurrence_unsupported,
             recurrence_id,
+            meeting_url: self.meeting_url.clone(),
         }
     }
 }
@@ -974,6 +1168,9 @@ fn parse_ics_internal<Tz: TimeZone>(
     let mut summary = String::new();
     let mut description: Option<String> = None;
     let mut location: Option<String> = None;
+    let mut x_google_conference_url: Option<String> = None;
+    let mut conference_url: Option<String> = None;
+    let mut url_prop: Option<String> = None;
     let mut start: Option<ParsedStart> = None;
     let mut end_ts: Option<i64> = None;
     let mut end_date: Option<NaiveDate> = None;
@@ -995,6 +1192,9 @@ fn parse_ics_internal<Tz: TimeZone>(
             summary.clear();
             description = None;
             location = None;
+            x_google_conference_url = None;
+            conference_url = None;
+            url_prop = None;
             start = None;
             end_ts = None;
             end_date = None;
@@ -1014,11 +1214,18 @@ fn parse_ics_internal<Tz: TimeZone>(
                 let keep_cancelled_override =
                     status_cancelled && !uid.is_empty() && recurrence_id.is_some();
                 if keep_cancelled_override || (!status_cancelled && start.is_some()) {
+                    let resolved_meeting_url = x_google_conference_url
+                        .take()
+                        .or_else(|| conference_url.take())
+                        .or_else(|| url_prop.take())
+                        .or_else(|| location.as_deref().and_then(extract_meeting_url_from_text))
+                        .or_else(|| description.as_deref().and_then(extract_meeting_url_from_text));
                     raw_events.push(RawVEvent {
                         uid: std::mem::take(&mut uid),
                         summary: std::mem::take(&mut summary),
                         description: description.take(),
                         location: location.take(),
+                        meeting_url: resolved_meeting_url,
                         start: start.take(),
                         end_ts: end_ts.take(),
                         end_date: end_date.take(),
@@ -1072,6 +1279,18 @@ fn parse_ics_internal<Tz: TimeZone>(
             description = Some(unescape_ics_text(val.trim()));
         } else if key_name.eq_ignore_ascii_case("LOCATION") {
             location = Some(unescape_ics_text(val.trim()));
+        } else if key_name.eq_ignore_ascii_case("X-GOOGLE-CONFERENCE") {
+            if x_google_conference_url.is_none() {
+                x_google_conference_url = validate_https_meeting_url(val.trim());
+            }
+        } else if key_name.eq_ignore_ascii_case("CONFERENCE") {
+            if conference_url.is_none() {
+                conference_url = validate_https_meeting_url(val.trim());
+            }
+        } else if key_name.eq_ignore_ascii_case("URL") {
+            if url_prop.is_none() {
+                url_prop = validate_https_meeting_url(val.trim());
+            }
         } else if key_name.eq_ignore_ascii_case("STATUS") {
             if val.trim().eq_ignore_ascii_case("CANCELLED") {
                 status_cancelled = true;
@@ -1409,6 +1628,7 @@ END:VCALENDAR"#;
             all_day: false,
             recurrence_unsupported: false,
             recurrence_id: None,
+            meeting_url: None,
         };
 
         assert_eq!(evt.relative_time_label(100_500, Lang::Id), "Sedang berlangsung");
@@ -1691,6 +1911,7 @@ END:VCALENDAR";
             all_day: true,
             recurrence_unsupported: false,
             recurrence_id: None,
+            meeting_url: None,
         };
         assert!(manual.is_ongoing(100_000 + 86_399));
         assert!(!manual.is_ongoing(100_000 + 86_400));
@@ -2439,5 +2660,261 @@ END:VCALENDAR";
                 ("late-event", "Late"),
             ]
         );
+    }
+
+    fn make_test_event(
+        uid: &str,
+        start_timestamp: i64,
+        end_timestamp: Option<i64>,
+        all_day: bool,
+        recurrence_id: Option<i64>,
+    ) -> CalendarEvent {
+        CalendarEvent {
+            uid: uid.into(),
+            summary: format!("Meeting {uid}"),
+            description: None,
+            location: None,
+            start_timestamp,
+            end_timestamp,
+            all_day,
+            recurrence_unsupported: false,
+            recurrence_id,
+            meeting_url: None,
+        }
+    }
+
+    #[test]
+    fn test_issue_50_meeting_url_priority_and_valarm_ignored() {
+        let ics = "\
+BEGIN:VCALENDAR
+BEGIN:VEVENT
+UID:prio-1
+SUMMARY:All Sources
+X-GOOGLE-CONFERENCE:https://meet.google.com/aaa-bbbb-ccc
+CONFERENCE;VALUE=URI;FEATURE=VIDEO:https://zoom.us/j/111
+URL;VALUE=URI:https://teams.microsoft.com/l/meetup-join/1
+LOCATION:https://webex.com/meet/loc
+DESCRIPTION:https://jitsi.org/desc
+DTSTART:20261220T090000Z
+END:VEVENT
+BEGIN:VEVENT
+UID:prio-2
+SUMMARY:Conference Beats Url
+X-GOOGLE-CONFERENCE:http://insecure.google.com/skip
+CONFERENCE;FEATURE=PHONE:tel:+1234567890
+CONFERENCE;VALUE=URI;FEATURE=VIDEO:https://zoom.us/j/222
+URL:https://teams.microsoft.com/l/meetup-join/2
+LOCATION:https://webex.com/meet/loc2
+DESCRIPTION:https://jitsi.org/desc2
+DTSTART:20261220T100000Z
+END:VEVENT
+BEGIN:VEVENT
+UID:prio-3
+SUMMARY:Url Beats Location
+URL:https://teams.microsoft.com/l/meetup-join/3
+LOCATION:https://webex.com/meet/loc3
+DESCRIPTION:https://jitsi.org/desc3
+DTSTART:20261220T110000Z
+END:VEVENT
+BEGIN:VEVENT
+UID:prio-4
+SUMMARY:Location Beats Description
+LOCATION:Room 4 (https://webex.com/meet/loc4), bring laptop
+DESCRIPTION:Backup https://jitsi.org/desc4
+DTSTART:20261220T120000Z
+END:VEVENT
+BEGIN:VEVENT
+UID:prio-5
+SUMMARY:Description Fallback
+DESCRIPTION:Join via <https://jitsi.org/desc5>; notes follow.
+DTSTART:20261220T130000Z
+END:VEVENT
+BEGIN:VEVENT
+UID:no-link
+SUMMARY:In Person
+LOCATION:Ruang Nusantara
+DESCRIPTION:Offline sync only, skip http://insecure.local/room
+BEGIN:VALARM
+X-GOOGLE-CONFERENCE:https://meet.google.com/alarm-only
+CONFERENCE:https://zoom.us/j/alarm
+URL:https://teams.microsoft.com/alarm
+LOCATION:https://webex.com/alarm
+DESCRIPTION:https://jitsi.org/alarm
+END:VALARM
+DTSTART:20261220T140000Z
+END:VEVENT
+END:VCALENDAR";
+
+        let events = parse_ics_with_tz(ics, &chrono::Utc);
+        let url_of = |uid: &str| {
+            events
+                .iter()
+                .find(|e| e.uid == uid)
+                .unwrap()
+                .meeting_url
+                .as_deref()
+        };
+
+        assert_eq!(url_of("prio-1"), Some("https://meet.google.com/aaa-bbbb-ccc"));
+        assert_eq!(url_of("prio-2"), Some("https://zoom.us/j/222"));
+        assert_eq!(
+            url_of("prio-3"),
+            Some("https://teams.microsoft.com/l/meetup-join/3")
+        );
+        assert_eq!(url_of("prio-4"), Some("https://webex.com/meet/loc4"));
+        assert_eq!(url_of("prio-5"), Some("https://jitsi.org/desc5"));
+        assert_eq!(url_of("no-link"), None);
+    }
+
+    #[test]
+    fn test_issue_50_validate_https_meeting_url_strict() {
+        assert_eq!(
+            validate_https_meeting_url("https://meet.google.com/abc-defg-hij"),
+            Some("https://meet.google.com/abc-defg-hij".into())
+        );
+        assert_eq!(
+            validate_https_meeting_url("HTTPS://Zoom.US/j/12345?pwd=AbC"),
+            Some("https://Zoom.US/j/12345?pwd=AbC".into())
+        );
+        assert_eq!(
+            validate_https_meeting_url("https://meet.example.com:8443/room#top"),
+            Some("https://meet.example.com:8443/room#top".into())
+        );
+
+        for rejected in [
+            "",
+            "http://meet.google.com/abc",
+            "javascript:alert(1)",
+            "file:///C:/Windows/System32/calc.exe",
+            "data:text/html,<script>alert(1)</script>",
+            "mailto:user@example.com",
+            "tel:+62812345678",
+            "https://user:pass@meet.google.com/abc",
+            "https://user@meet.google.com/abc",
+            "https://meet.google.com/a b",
+            "https://meet.google.com/a\tb",
+            "https://meet.google.com/a\nb",
+            " https://meet.google.com/abc",
+            "https://meet.google.com/abc\"x",
+            "https://meet.google.com/abc'x",
+            "https://meet.google.com/abc<x",
+            "https://meet.google.com/abc>x",
+            "https://meet.google.com/abc`x",
+            "https://meet.google.com/abc\\x",
+            "https://",
+            "https:///path",
+            "https://...",
+            "https://.",
+            "https://---",
+            "https://foo..bar/room",
+            "https://-bad.example.com/room",
+            "https://bad-.example.com/room",
+            "https://example.com:/room",
+            "https://example.com:0/room",
+            "https://example.com:65536/room",
+        ] {
+            assert_eq!(
+                validate_https_meeting_url(rejected),
+                None,
+                "expected rejection for {rejected:?}"
+            );
+        }
+
+        // Trailing prose punctuation trimmed when extracting from free text
+        assert_eq!(
+            extract_meeting_url_from_text("See (https://meet.google.com/abc-def)."),
+            Some("https://meet.google.com/abc-def".into())
+        );
+        assert_eq!(
+            extract_meeting_url_from_text("<https://zoom.us/j/999>,;"),
+            Some("https://zoom.us/j/999".into())
+        );
+    }
+
+    #[test]
+    fn test_issue_50_meeting_url_domain() {
+        assert_eq!(
+            meeting_url_domain("https://www.Zoom.US:443/j/123?pwd=xyz#join"),
+            Some("zoom.us".into())
+        );
+        assert_eq!(
+            meeting_url_domain("https://meet.google.com/abc-def-ghi"),
+            Some("meet.google.com".into())
+        );
+        assert_eq!(
+            meeting_url_domain("HTTPS://WWW.Teams.Microsoft.com/l/meetup-join/1"),
+            Some("teams.microsoft.com".into())
+        );
+        assert_eq!(meeting_url_domain("http://www.zoom.us/j/123"), None);
+        assert_eq!(meeting_url_domain("https://user:pass@zoom.us/j/123"), None);
+    }
+
+    #[test]
+    fn test_issue_50_occurrence_key_and_end_or_default() {
+        let ev1 = make_test_event("standup", 1_000, None, false, Some(1_000));
+        let ev2 = make_test_event("standup", 87_400, None, false, Some(87_400));
+        let ev_rescheduled = make_test_event("standup", 2_800, None, false, Some(1_000));
+        let all_day = make_test_event("holiday", 1_000, None, true, None);
+        let explicit = make_test_event("sync", 1_000, Some(4_600), false, None);
+
+        assert_ne!(ev1.occurrence_key(), ev2.occurrence_key());
+        assert_ne!(ev1.occurrence_key(), ev_rescheduled.occurrence_key());
+        assert_eq!(ev1.occurrence_key(), "standup@1000@1000");
+        assert_eq!(ev_rescheduled.occurrence_key(), "standup@1000@2800");
+        assert_eq!(all_day.occurrence_key(), "holiday@0@1000");
+
+        assert_eq!(ev1.end_or_default(), 2_800);
+        assert_eq!(all_day.end_or_default(), 87_400);
+        assert_eq!(explicit.end_or_default(), 4_600);
+    }
+
+    #[test]
+    fn test_issue_50_due_calendar_reminders_wait_and_prune() {
+        let now = 10_000;
+        let soon_b = make_test_event("soon-b", now + 240, Some(now + 2_040), false, None);
+        let soon_a = make_test_event("soon-a", now + 60, Some(now + 1_860), false, None);
+        let all_day = make_test_event("all-day", now, None, true, None);
+        let ended = make_test_event("ended", now - 2_000, Some(now), false, None);
+        let already = make_test_event("already", now + 120, Some(now + 1_920), false, None);
+        let later = make_test_event("later", now + 600, Some(now + 2_400), false, None);
+
+        let events = vec![soon_b.clone(), all_day, ended, already.clone(), soon_a.clone(), later];
+        let mut state = CalendarReminderState::default();
+        state.notified.insert(already.occurrence_key(), now - 60);
+
+        // lead_minutes == 0 disables reminders and wait calculation
+        assert!(due_calendar_reminders(&events, &state, now, 0).is_empty());
+        assert_eq!(next_calendar_reminder_wait_ms(&events, &state, now, 0), None);
+
+        // Both closely spaced meetings are returned sorted by start_timestamp
+        let due = due_calendar_reminders(&events, &state, now, 5);
+        let due_uids: Vec<&str> = due.iter().map(|e| e.uid.as_str()).collect();
+        assert_eq!(due_uids, vec!["soon-a", "soon-b"]);
+        assert_eq!(next_calendar_reminder_wait_ms(&events, &state, now, 5), Some(0));
+
+        // Once both are notified, next wait points to `later` (starts in 600s, lead 300s => wait 300s)
+        state.notified.insert(soon_a.occurrence_key(), now);
+        state.notified.insert(soon_b.occurrence_key(), now);
+        assert!(due_calendar_reminders(&events, &state, now, 5).is_empty());
+        assert_eq!(
+            next_calendar_reminder_wait_ms(&events, &state, now, 5),
+            Some(300_000)
+        );
+
+        // Rescheduled meeting with same uid/recurrence_id re-fires cleanly
+        let rescheduled = [make_test_event("soon-a", now + 180, Some(now + 1_980), false, None)];
+        let rescheduled_due = due_calendar_reminders(&rescheduled, &state, now, 5);
+        assert_eq!(rescheduled_due.len(), 1);
+
+        // Prune removes entries older than max_age_sec (7 days)
+        let seven_days = 7 * 86_400;
+        let old_key = "old@0@1".to_string();
+        let edge_key = "edge@0@2".to_string();
+        state.notified.insert(old_key.clone(), now - seven_days - 1);
+        state.notified.insert(edge_key.clone(), now - seven_days);
+        state.prune(now, seven_days);
+        assert!(!state.notified.contains_key(&old_key));
+        assert!(state.notified.contains_key(&edge_key));
+        assert!(state.notified.contains_key(&soon_a.occurrence_key()));
     }
 }
