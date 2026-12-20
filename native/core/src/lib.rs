@@ -21,6 +21,7 @@ pub use model::{
     ChatMessage, FocusTaskSummary, MediaState, PomodoroMode, PomodoroPrompt, PomodoroState,
     Scratchpad, Todo, WaterState, WeatherNow, SLEEP_GAP_THRESHOLD_SECS,
 };
+pub use reminders::{ReminderHistoryEntry, ReminderOutcome, MAX_REMINDER_HISTORY};
 pub use settings::{
     Accent, DefaultPage, Lang, LyricTranslateTarget, MiniPreset, MonitorMode, Provider, Settings,
 };

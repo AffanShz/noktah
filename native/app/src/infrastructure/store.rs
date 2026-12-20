@@ -91,6 +91,7 @@ pub(crate) fn wipe_in(dir: &std::path::Path) {
     for nama in [
         "settings.json",
         "tasks.json",
+        "reminder_history.json",
         "chat.json",
         "pomodoro.json",
         "notes.json",
@@ -124,6 +125,7 @@ mod tests {
         for nama in [
             "settings.json",
             "tasks.json",
+            "reminder_history.json",
             "chat.json",
             "pomodoro.json",
             "notes.json",
@@ -141,6 +143,7 @@ mod tests {
         for nama in [
             "settings.json",
             "tasks.json",
+            "reminder_history.json",
             "chat.json",
             "pomodoro.json",
             "notes.json",

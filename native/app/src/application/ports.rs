@@ -187,6 +187,7 @@ pub trait Deps {
 pub mod files {
     pub const SETTINGS: &str = "settings.json";
     pub const TASKS: &str = "tasks.json";
+    pub const REMINDER_HISTORY: &str = "reminder_history.json";
     pub const CHAT: &str = "chat.json";
     pub const POMODORO: &str = "pomodoro.json";
 }

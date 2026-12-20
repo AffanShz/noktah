@@ -43,6 +43,15 @@ pub struct ActiveReminder {
     pub shown_at: Instant,
 }
 
+/// Sub-tampilan aktif di dalam halaman Tugas.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TasksView {
+    #[default]
+    Tasks,
+    History,
+    Notes,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SettingsTab {
     General,
@@ -81,7 +90,8 @@ pub struct Noktah {
     pub todo_input: String,
     pub scratchpad: Scratchpad,
     pub(crate) notes_save_at: Option<Instant>,
-    pub(crate) notes_mode: bool,
+    pub(crate) tasks_view: TasksView,
+    pub selected_task_id: Option<String>,
 
     pub media: MediaState,
     /// Waktu sejak sesi media aktif mulai berstatus pause (`!playing`), untuk
@@ -159,6 +169,9 @@ pub struct Noktah {
     pub banner: Option<(String, Instant)>,
     pub reminder_queue: VecDeque<String>,
     pub active_reminder: Option<ActiveReminder>,
+    pub reminder_history: Vec<noktah_core::ReminderHistoryEntry>,
+    pub(crate) dnd_was_active: bool,
+    pub pending_dnd_summary: Vec<String>,
     pub(crate) save_at: Option<Instant>,
     pub(crate) settings_epoch: u64,
     pub(crate) ask_epoch: u64,
@@ -494,6 +507,9 @@ impl Noktah {
         let lang = settings.language;
         let start_open = settings.start_expanded;
         let todos: Vec<Todo> = store::load("tasks.json");
+        let mut reminder_history: Vec<noktah_core::ReminderHistoryEntry> =
+            store::load(crate::application::ports::files::REMINDER_HISTORY);
+        reminder_history.truncate(noktah_core::MAX_REMINDER_HISTORY);
         let scratchpad: Scratchpad = store::load("notes.json");
         let chat: Vec<ChatMessage> = store::load("chat.json");
         let pomodoro: PomodoroState = store::load("pomodoro.json");
@@ -541,7 +557,8 @@ impl Noktah {
             todo_input: String::new(),
             scratchpad,
             notes_save_at: None,
-            notes_mode: false,
+            tasks_view: TasksView::Tasks,
+            selected_task_id: None,
             media: MediaState::default(),
             media_paused_since: None,
             lyrics: Vec::new(),
@@ -609,6 +626,9 @@ impl Noktah {
             banner: None,
             reminder_queue: VecDeque::new(),
             active_reminder: None,
+            reminder_history,
+            dnd_was_active: false,
+            pending_dnd_summary: Vec::new(),
             save_at: None,
             settings_epoch: 0,
             ask_epoch: 0,
@@ -698,7 +718,8 @@ impl Noktah {
             todo_input: String::new(),
             scratchpad: Scratchpad::default(),
             notes_save_at: None,
-            notes_mode: false,
+            tasks_view: TasksView::Tasks,
+            selected_task_id: None,
             media: MediaState::default(),
             media_paused_since: None,
             lyrics: Vec::new(),
@@ -760,6 +781,9 @@ impl Noktah {
             banner: None,
             reminder_queue: VecDeque::new(),
             active_reminder: None,
+            reminder_history: Vec::new(),
+            dnd_was_active: false,
+            pending_dnd_summary: Vec::new(),
             save_at: None,
             settings_epoch: 0,
             ask_epoch: 0,
