@@ -601,6 +601,7 @@ pub fn trim_working_set() {}
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn test_trim_working_set() {
         use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
@@ -613,20 +614,38 @@ mod tests {
     #[test]
     fn binary_test_dikenali_agar_tidak_masuk_registry() {
         use std::path::Path;
-        assert!(looks_like_test_binary(Path::new(
-            r"D:\noktah-develop\noktah\native\target\debug\deps\noktah_native-d2cb7e137558669b.exe"
-        )));
-        assert!(looks_like_test_binary(Path::new(
-            r"C:\x\target\release\deps\noktah_core-ab12cd.exe"
-        )));
+        #[cfg(windows)]
+        {
+            assert!(looks_like_test_binary(Path::new(
+                r"D:\noktah-develop\noktah\native\target\debug\deps\noktah_native-d2cb7e137558669b.exe"
+            )));
+            assert!(looks_like_test_binary(Path::new(
+                r"C:\x\target\release\deps\noktah_core-ab12cd.exe"
+            )));
+            assert!(!looks_like_test_binary(Path::new(
+                r"C:\Users\affan\Downloads\noktah-native.exe"
+            )));
+            assert!(!looks_like_test_binary(Path::new(
+                r"D:\noktah-develop\noktah\native\target\release\noktah-native.exe"
+            )));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(looks_like_test_binary(Path::new(
+                "/home/u/target/debug/deps/noktah_native-d2cb7e137558669b"
+            )));
+            assert!(looks_like_test_binary(Path::new(
+                "/home/u/target/release/deps/noktah_core-ab12cd"
+            )));
+            assert!(!looks_like_test_binary(Path::new(
+                "/opt/noktah/noktah-native"
+            )));
+            assert!(!looks_like_test_binary(Path::new(
+                "/usr/local/bin/noktah-hook"
+            )));
+        }
         assert!(looks_like_test_binary(Path::new(
             "/home/u/target/debug/deps/noktah_hook-00ff.exe"
-        )));
-        assert!(!looks_like_test_binary(Path::new(
-            r"C:\Users\affan\Downloads\noktah-native.exe"
-        )));
-        assert!(!looks_like_test_binary(Path::new(
-            r"D:\noktah-develop\noktah\native\target\release\noktah-native.exe"
         )));
     }
 
