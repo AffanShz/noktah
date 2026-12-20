@@ -20,6 +20,7 @@ pub use calendar::CalendarEvent;
 pub use model::{
     ChatMessage, MediaState, PomodoroMode, PomodoroState, Scratchpad, Todo, WaterState, WeatherNow,
 };
+pub use reminders::{ReminderHistoryEntry, ReminderOutcome, MAX_REMINDER_HISTORY};
 pub use settings::{
     Accent, DefaultPage, Lang, LyricTranslateTarget, MiniPreset, MonitorMode, Provider, Settings,
 };

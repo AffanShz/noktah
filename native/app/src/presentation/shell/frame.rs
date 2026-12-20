@@ -151,6 +151,7 @@ impl Noktah {
         }
         if !active_reminder_showing
             && !self.reminder_queue.is_empty()
+            && self.pending_dnd_summary.is_empty()
             && !self.is_focus_dnd_active()
         {
             return Duration::from_millis(16);
@@ -240,7 +241,7 @@ impl Noktah {
                     if d < tunggu {
                         tunggu = d;
                     }
-                } else {
+                } else if !self.pending_dnd_summary.contains(&next.task.id) {
                     tunggu = Duration::from_millis(16);
                 }
             }
@@ -298,6 +299,65 @@ impl eframe::App for Noktah {
 }
 
 impl Noktah {
+    pub(crate) fn handle_tasks_shortcuts(&mut self, ctx: &egui::Context, now_ms: i64) {
+        use crate::app::TasksView;
+
+        let (prev, next, snooze, done, toggle_hist) = ctx.input(|i| {
+            if i.modifiers.alt || i.modifiers.ctrl || i.modifiers.command {
+                return (false, false, None, false, false);
+            }
+            let prev = i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::K);
+            let next = i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::J);
+            let snooze = if i.key_pressed(egui::Key::Num1) {
+                Some(5)
+            } else if i.key_pressed(egui::Key::Num2) {
+                Some(10)
+            } else if i.key_pressed(egui::Key::Num3) {
+                Some(30)
+            } else {
+                None
+            };
+            let done = i.key_pressed(egui::Key::D);
+            let toggle_hist = i.key_pressed(egui::Key::H);
+            (prev, next, snooze, done, toggle_hist)
+        });
+
+        if toggle_hist {
+            self.tasks_view = if self.tasks_view == TasksView::History {
+                TasksView::Tasks
+            } else {
+                TasksView::History
+            };
+            return;
+        }
+
+        if self.tasks_view != TasksView::Tasks {
+            return;
+        }
+
+        if (prev || next) && !self.todos.is_empty() {
+            let cur = self
+                .selected_task_id
+                .as_deref()
+                .and_then(|id| self.todos.iter().position(|t| t.id == id));
+            let target = match cur {
+                Some(idx) if prev => idx.saturating_sub(1),
+                Some(idx) => (idx + 1).min(self.todos.len() - 1),
+                None if prev => self.todos.len() - 1,
+                None => 0,
+            };
+            self.selected_task_id = Some(self.todos[target].id.clone());
+        }
+
+        if let Some(id) = self.selected_task_id.clone() {
+            if let Some(minutes) = snooze {
+                self.snooze_reminder(&id, minutes, now_ms);
+            } else if done {
+                self.complete_reminder(&id);
+            }
+        }
+    }
+
     pub(crate) fn update_frame(&mut self, ctx: &egui::Context) {
         if self.frames == 0 {
             let mut visuals = egui::Visuals::dark();
@@ -555,6 +615,12 @@ impl Noktah {
                     if let Some(target_page) = active_pages.get(idx).copied() {
                         self.current_page = target_page;
                     }
+                } else if self.pending_permissions.is_empty()
+                    && self.current_page == NotchPage::Tasks
+                    && !ctx.wants_keyboard_input()
+                {
+                    let now_ms = chrono::Local::now().timestamp_millis();
+                    self.handle_tasks_shortcuts(ctx, now_ms);
                 }
             }
         }
