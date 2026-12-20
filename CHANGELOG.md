@@ -3,6 +3,25 @@
 Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/),
 versi mengikuti [SemVer](https://semver.org/lang/id/).
 
+## [2.3.0] - 2026-12-20
+
+### Ditambahkan
+- **Agenda Berulang `RRULE` & Jendela 48 Jam (`calendar`, `calendar_worker`, `sync`)** — mendukung ekspansi `FREQ=DAILY` / `FREQ=WEEKLY` dengan `INTERVAL`, `COUNT` (menghitung `EXDATE` per RFC 5545 §3.8.5.3), `UNTIL`, `BYDAY` non-ordinal + `WKST`, `EXDATE` baris tunggal/jamak/koma, serta override `RECURRENCE-ID` (termasuk `STATUS:CANCELLED`), aman terhadap DST dengan batas iterasi `MAX_RECURRENCE_STEPS = 50_000` dan flag `recurrence_unsupported` untuk pola yang belum didukung (#46, PR #58).
+- **Hitung Mundur Rapat, Pengingat Opsional, & Tombol Gabung HTTPS (`calendar`, `home`, `settings`, `persistence`, `frame`)** — mengekstrak URL rapat dengan prioritas `X-GOOGLE-CONFERENCE` > `CONFERENCE` > `URL` > `LOCATION` > `DESCRIPTION` (mengabaikan `VALARM`), validator ketat HTTPS-only + pratinjau domain, pengingat `calendar_reminder_minutes` (default `5`, `0` = mati) tersimpan di `calendar_reminders.json` dengan penghormatan Fokus DND/reschedule/batal, serta tombol **Gabung/Join** yang hanya membuka browser saat diklik dan terpisah dari hitbox `home_buka_musik` (#50, PR #62).
+- **Riwayat Pengingat Tugas, Aksi Tunda/Selesai, & Ringkasan Pasca-DND (`reminders`, `tasks`, `persistence`, `frame`, `render`)** — menambahkan riwayat lokal terbatas (`reminder_history.json`, maks `50`) dengan tombol hapus riwayat tanpa menghapus tugas, aksi **Tunda** (`5m`/`10m`/`30m`) dan **Selesai** per ID tugas (mereset `notified_at` hanya untuk tugas terpilih), ringkasan pasca-DND tanpa banjir banner saat `>= 2` tugas tertunda, label ID/EN lengkap, dan navigasi keyboard (`Up`/`Down`/`J`/`K`/`1`/`2`/`3`/`D`/`H`) dengan penutupan panel non-destruktif (#47, PR #60).
+- **Offset Lirik Per Lagu, Pemilih Sumber, Impor `.lrc` Lokal, & Pin Baris (`lyric_prefs`, `lyrics_client`, `music`, `settings`, `sync`, `render`)** — menyatukan highlight, mini pill, dan click-to-seek pada `effective_lyric_offset_ms` dengan reset khusus offset & fallback global (`lyric_prefs.json`), isolasi cache per sumber (`Auto`/`LRCLIB`/`KuGou`/`NetEase`/impor `.lrc` lokal), validasi ketat file `.lrc` tanpa merusak lirik sebelumnya, guard privasi *fail-closed* agar file lokal tidak dikirim ke layanan eksternal tanpa izin eksplisit (dengan jalur opt-in `local_lines`), serta pin baris favorit lintas sumber yang tetap menjaga kontrol `#31` & `CONTENT_BOTTOM = 132.0` (#51, PR #61).
+- **Pomodoro Terhubung Tugas, Target Harian, Tawaran Istirahat, & Konfirmasi Pasca-Sleep (`model`, `focus`, `settings`, `platform`, `os`, `frame`)** — migrasi aman `pomodoro.json` (`#[serde(default)]`), tautan opsional ke ID tugas dengan snapshot judul agar riwayat tetap terbaca bila tugas dihapus (timer selesai tidak menandai tugas selesai), target sesi harian (`daily_focus_target`) & rekap durasi fokus murni (pause & break = `0` detik), prompt `OfferBreak` (`LongBreak` tiap sesi ke-4), dan `ConfirmResume` pasca-sleep via `WM_POWERBROADCAST` + fallback selisih jam dinding vs monotonic tanpa hitung ganda (#52, PR #59).
+
+### Diperbaiki
+- **Konversi `TZID` & Acara Sepanjang Hari Lokal (`calendar`, `home`, `i18n`)** — menambahkan `chrono-tz = "0.10"`, mem-parse parameter `TZID`/`VALUE=DATE` secara case-insensitive/berkutip, membedakan trailing `Z` vs floating vs `TZID` (menolak `TZID` tak dikenal tanpa fallback ke zona lokal), menyelaraskan acara sepanjang hari ke `00:00` lokal termasuk hari DST 23/25 jam, serta melokalisasi ID/EN status agenda, satuan waktu, judul kosong, dan jumlah tugas di Beranda (#43, #44, #48, PR #53).
+- **Akurasi Jeda Frame Panjang Pomodoro (`model`, `frame`)** — mengganti loop `secs.min(3600)` menjadi pengurangan terbatas `PomodoroState::advance(elapsed_secs: u64)` dengan stabilitas penuh saat paused (#45, PR #54).
+- **Antrean Pengingat Tugas Bersamaan (`app`, `persistence`, `frame`, `render`)** — memisahkan antrean FIFO `ActiveReminder` + `reminder_queue` dari `banner`, menandai `notified_at` hanya untuk item yang benar-benar tampil, menambahkan DND guard anti-spin `16 ms`, klik-dismiss, dan perlindungan suffix `(+N)` (#42, PR #55).
+- **Kontrol Perkecil, Real-Time, & Persistensi Ukuran Lirik (`settings`, `music`, `render`)** — menambahkan tombol stepper `−`/`+`, pembaruan *real-time*, dan penyimpanan persisten untuk `lyric_font_size` dan `mini_font_scale` (#31, PR #38).
+
+### Perubahan Lain
+- **Pemisahan Tes Win32 & Job CI Linux (`os.rs`, `hook/src/main.rs`, `native-preview.yml`)** — membatasi tes Win32 dengan `#[cfg(windows)]`, memakai fixture path portabel lintas platform, serta menambahkan job CI Linux `test-linux` (`ubuntu-latest`) untuk `noktah-core` dan `noktah-hook` (#49, PR #56).
+- **Pembaruan Dependensi & CI** — bump `ureq` `2.12.1` → `3.5.2` → `3.6.0` (PR #6, #40), `serde` `1.0.229` → `1.0.230` (PR #39), `serde_json` `1.0.154` → `1.0.157` (PR #41), `azure/trusted-signing-action` `0.5.0` → `2.0.0` (PR #30), dan pembatasan helper uji `dismiss_active_calendar_reminder` ke `#[cfg(test)]` agar nol warning MSVC.
+
 ## [2.2.1] - 2026-12-06
 
 ### Diperbaiki
