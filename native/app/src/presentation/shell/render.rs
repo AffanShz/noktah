@@ -296,7 +296,18 @@ impl Noktah {
                     });
 
                 // Toast banner mengambang di bagian bawah viewport Settings
-                if let Some((ref text, at)) = self.banner {
+                let active_toast = self.effective_banner().and_then(|text| {
+                    if let Some(r) = self
+                        .active_reminder
+                        .as_ref()
+                        .filter(|r| r.shown_at.elapsed().as_secs_f32() < 4.0)
+                    {
+                        Some((text, r.shown_at))
+                    } else {
+                        self.banner.as_ref().map(|(_, at)| (text, *at))
+                    }
+                });
+                if let Some((text, at)) = active_toast {
                     let elapsed = at.elapsed().as_secs_f32();
                     if elapsed < 4.0 {
                         ctx.request_repaint();
@@ -317,7 +328,7 @@ impl Noktah {
 
                         let text_color = theme.ink.gamma_multiply(alpha);
                         let mut job = egui::text::LayoutJob::single_section(
-                            text.clone(),
+                            text,
                             egui::TextFormat {
                                 font_id: style::body(),
                                 color: text_color,
@@ -521,6 +532,7 @@ impl Noktah {
                         }
                     }
 
+                    let effective_banner = self.effective_banner();
                     let mini_ctx = mini::MiniCtx {
                         theme: &self.theme.with_opacity_multiplier(mini_alpha),
                         settings: &self.settings,
@@ -555,13 +567,7 @@ impl Noktah {
                         reduce_motion: self.reduce_motion,
                         agent: &self.agent,
                         mascot: &self.mascot,
-                        banner: self.banner.as_ref().and_then(|(msg, at)| {
-                            if at.elapsed().as_secs_f32() < 4.0 {
-                                Some(msg.as_str())
-                            } else {
-                                None
-                            }
-                        }),
+                        banner: effective_banner.as_deref(),
                         pending_approval_count: self.pending_permissions.len(),
                         focus_dnd_rem: if self.is_focus_dnd_active() {
                             Some(self.pomodoro.remaining_secs)
@@ -616,7 +622,26 @@ impl Noktah {
                         self.draw_notch_pages(ui, base_rect, outer_rect);
 
                         // HUD Floating Toast Banner saat panel terbuka
-                        if let Some((ref banner_text, at)) = self.banner {
+                        let active_toast = self.effective_banner().and_then(|full_text| {
+                            if let Some(r) = self
+                                .active_reminder
+                                .as_ref()
+                                .filter(|r| r.shown_at.elapsed().as_secs_f32() < 4.0)
+                            {
+                                let body = format!("{}: {}", self.tr("tasks.reminder_title"), r.text);
+                                let suffix = if self.reminder_queue.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" (+{})", self.reminder_queue.len())
+                                };
+                                Some((body, suffix, r.shown_at, true))
+                            } else {
+                                self.banner
+                                    .as_ref()
+                                    .map(|(_, at)| (full_text, String::new(), *at, false))
+                            }
+                        });
+                        if let Some((body, suffix, at, is_reminder)) = active_toast {
                             let elapsed = at.elapsed().as_secs_f32();
                             if elapsed < 4.0 {
                                 let banner_alpha = if elapsed < 0.25 {
@@ -632,7 +657,29 @@ impl Noktah {
                                     egui::pos2(outer_rect.center().x, outer_rect.bottom() - 24.0),
                                     egui::vec2(toast_w, toast_h),
                                 );
+                                let clicked_reminder = if is_reminder {
+                                    ui.interact(
+                                        toast_rect,
+                                        ui.make_persistent_id("reminder-toast"),
+                                        egui::Sense::click(),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                } else {
+                                    false
+                                };
                                 let p = ui.painter();
+                                let font = egui::FontId::proportional(11.5);
+                                let text_color = Color32::from_white_alpha((255.0 * banner_alpha) as u8);
+                                let max_text_w = (toast_w - 24.0).max(40.0);
+                                let display_text = format_toast_preserving_suffix(
+                                    p,
+                                    &body,
+                                    &suffix,
+                                    &font,
+                                    text_color,
+                                    max_text_w,
+                                );
                                 p.rect_filled(
                                     toast_rect,
                                     Rounding::same(toast_h / 2.0),
@@ -646,10 +693,14 @@ impl Noktah {
                                 p.text(
                                     toast_rect.center(),
                                     egui::Align2::CENTER_CENTER,
-                                    banner_text,
-                                    egui::FontId::proportional(11.5),
-                                    Color32::from_white_alpha((255.0 * banner_alpha) as u8),
+                                    display_text,
+                                    font,
+                                    text_color,
                                 );
+                                if clicked_reminder {
+                                    self.dismiss_active_reminder();
+                                    ui.ctx().request_repaint();
+                                }
                             }
                         }
                         // Halaman digambar lewat `new_child`, yang tidak
@@ -672,4 +723,38 @@ impl Noktah {
                 );
             });
     }
+}
+
+/// Memotong `body` dengan elipsis (`…`) agar `{body}…{suffix}` tetap muat dalam
+/// `max_w` sehingga sufiks antrean `(+N)` tidak terpotong di tepi kanan toast.
+fn format_toast_preserving_suffix(
+    painter: &egui::Painter,
+    body: &str,
+    suffix: &str,
+    font: &egui::FontId,
+    color: Color32,
+    max_w: f32,
+) -> String {
+    let width_of = |s: &str| {
+        painter
+            .layout_no_wrap(s.to_owned(), font.clone(), color)
+            .size()
+            .x
+    };
+    let full = format!("{body}{suffix}");
+    if width_of(&full) <= max_w {
+        return full;
+    }
+    let mut buf = String::with_capacity(body.len());
+    let mut ok = format!("…{suffix}");
+    for c in body.chars() {
+        buf.push(c);
+        let cand = format!("{buf}…{suffix}");
+        if width_of(&cand) <= max_w {
+            ok = cand;
+        } else {
+            break;
+        }
+    }
+    ok
 }
