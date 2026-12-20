@@ -751,6 +751,7 @@ impl Noktah {
 
     /// Menutup pengingat rapat kalender aktif sehingga item antrean berikutnya
     /// segera dipromosikan pada pemanggilan `check_calendar_reminders` berikutnya.
+    #[cfg(test)]
     pub fn dismiss_active_calendar_reminder(&mut self) {
         self.active_calendar_reminder = None;
     }
