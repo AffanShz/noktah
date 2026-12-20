@@ -21,6 +21,7 @@ use crate::presentation::theme::Theme;
 use eframe::egui;
 use noktah_core::{
     i18n, lrc,
+    lyric_prefs::{self, LyricPrefsStore, LyricSource, PinnedLyric, TrackLyricPrefs},
     model::{ChatMessage, MediaState, PomodoroState, Scratchpad, Todo},
     settings::{DefaultPage, Lang, Settings},
 };
@@ -101,6 +102,11 @@ pub struct Noktah {
     pub lyrics_synced: bool,
     pub lyrics_status: LyricsStatus,
     pub lyrics_provider: String,
+    pub lyric_prefs: LyricPrefsStore,
+    pub(crate) lyric_prefs_save_at: Option<Instant>,
+    pub(crate) music_menu_open: bool,
+    pub(crate) music_pins_open: bool,
+    pub(crate) local_lrc_path_input: String,
     pub music: MusicHandle,
     pub lyrics_client: LyricsHandle,
     pub art: Option<egui::TextureHandle>,
@@ -356,6 +362,309 @@ impl Noktah {
         !self.lyrics.is_empty() && (self.lyrics_synced || self.lyrics.iter().any(|l| l.time >= 0.0))
     }
 
+    pub fn current_track_key(&self) -> Option<String> {
+        if !self.media.active {
+            return None;
+        }
+        if self.media.title.trim().is_empty() && self.media.artist.trim().is_empty() {
+            return None;
+        }
+        Some(lyric_prefs::track_key(&self.media.title, &self.media.artist))
+    }
+
+    pub fn current_track_prefs(&self) -> Option<&TrackLyricPrefs> {
+        let key = self.current_track_key()?;
+        self.lyric_prefs.get(&key)
+    }
+
+    pub fn effective_lyric_offset_ms(&self) -> i64 {
+        match self.current_track_key() {
+            Some(key) => lyric_prefs::effective_offset_ms(
+                &self.lyric_prefs,
+                &key,
+                self.settings.lyric_offset_ms,
+            ),
+            None => lyric_prefs::clamp_offset_ms(self.settings.lyric_offset_ms),
+        }
+    }
+
+    pub fn set_track_offset_ms(&mut self, val: i64) {
+        let Some(key) = self.current_track_key() else {
+            return;
+        };
+        let clamped = lyric_prefs::clamp_offset_ms(val);
+        self.lyric_prefs.entry(key).or_default().offset_ms = Some(clamped);
+        self.save_lyric_prefs();
+    }
+
+    pub fn reset_track_offset_ms(&mut self) {
+        let Some(key) = self.current_track_key() else {
+            return;
+        };
+        if let Some(entry) = self.lyric_prefs.get_mut(&key) {
+            entry.offset_ms = None;
+            if entry.is_empty() {
+                self.lyric_prefs.remove(&key);
+            }
+            self.save_lyric_prefs();
+        }
+    }
+
+    pub(crate) fn clear_track_lyric_override(&mut self) {
+        let Some(key) = self.current_track_key() else {
+            return;
+        };
+        let prev_source = match self.lyric_prefs.get_mut(&key) {
+            Some(entry) => {
+                let prev = entry.source;
+                entry.offset_ms = None;
+                entry.source = LyricSource::Auto;
+                if entry.is_empty() {
+                    self.lyric_prefs.remove(&key);
+                }
+                prev
+            }
+            None => return,
+        };
+        self.save_lyric_prefs();
+        if prev_source != LyricSource::Auto && self.media.active && self.settings.lyrics_enabled {
+            let track = format!("{}|{}", self.media.title, self.media.artist);
+            self.lyrics_for = track.clone();
+            self.lyrics_status = LyricsStatus::Searching;
+            self.lyrics_provider.clear();
+            self.lyrics.clear();
+            self.lyrics_synced = false;
+            self.lyric_scroll_pos = 0.0;
+            self.lyric_target_scroll = 0.0;
+            self.last_active_lyric = None;
+            self.mini_prev_lyric = None;
+            self.mini_curr_lyric = None;
+            let req = self.build_lyrics_request(track);
+            let _ = self.lyrics_client.tx.send(req);
+        }
+    }
+
+    pub(crate) fn local_lrc_error_key(code: &'static str) -> &'static str {
+        match code {
+            "local_lrc_empty" => "music.lrc_err_empty",
+            "local_lrc_too_large" => "music.lrc_err_too_large",
+            "local_lrc_invalid" => "music.lrc_err_invalid",
+            "local_lrc_not_lrc" => "music.lrc_err_not_lrc",
+            "no_active_track" => "music.no_active_track",
+            _ => "music.lrc_err_read",
+        }
+    }
+
+    pub(crate) fn apply_local_lrc_lines(&mut self, mut lines: Vec<lrc::LrcLine>) {
+        if self.settings.lyrics_romaji {
+            lyrics_client::apply_local_romaji(&mut lines);
+        }
+        self.lyrics = lines;
+        self.lyrics_synced = true;
+        self.lyrics_status = LyricsStatus::Found;
+        self.lyrics_provider = LyricSource::LocalLrc.provider_name().to_string();
+        self.lyric_scroll_pos = 0.0;
+        self.lyric_target_scroll = 0.0;
+        self.last_active_lyric = None;
+        self.mini_prev_lyric = None;
+        self.mini_curr_lyric = None;
+        // Naikkan generasi agar respons jaringan usang tidak menimpa lirik lokal.
+        self.lyrics_req_gen = self.lyrics_req_gen.wrapping_add(1);
+        self.lyrics_client.set_latest_gen(self.lyrics_req_gen);
+    }
+
+    pub fn set_track_lyric_source(&mut self, src: LyricSource) {
+        let Some(key) = self.current_track_key() else {
+            return;
+        };
+        let local_raw = {
+            let entry = self.lyric_prefs.entry(key.clone()).or_default();
+            entry.source = src;
+            let raw = entry.local_lrc_raw.clone();
+            if entry.is_empty() {
+                self.lyric_prefs.remove(&key);
+            }
+            raw
+        };
+        self.save_lyric_prefs();
+
+        if src == LyricSource::LocalLrc {
+            if let Some(raw) = local_raw {
+                match lyric_prefs::parse_local_lrc_strict(&raw) {
+                    Ok(lines) => {
+                        self.lyrics_for = format!("{}|{}", self.media.title, self.media.artist);
+                        self.apply_local_lrc_lines(lines);
+                    }
+                    Err(code) => {
+                        self.banner = Some((
+                            i18n::t(self.lang, Self::local_lrc_error_key(code)).to_string(),
+                            Instant::now(),
+                        ));
+                    }
+                }
+            } else {
+                self.lyrics_req_gen = self.lyrics_req_gen.wrapping_add(1);
+                self.lyrics_client.set_latest_gen(self.lyrics_req_gen);
+            }
+        } else if self.media.active && self.settings.lyrics_enabled {
+            let track = format!("{}|{}", self.media.title, self.media.artist);
+            self.lyrics_for = track.clone();
+            self.lyrics_status = LyricsStatus::Searching;
+            self.lyrics_provider.clear();
+            self.lyrics.clear();
+            self.lyrics_synced = false;
+            self.lyric_scroll_pos = 0.0;
+            self.lyric_target_scroll = 0.0;
+            self.last_active_lyric = None;
+            self.mini_prev_lyric = None;
+            self.mini_curr_lyric = None;
+            let req = self.build_lyrics_request(track);
+            let _ = self.lyrics_client.tx.send(req);
+        }
+    }
+
+    pub fn import_local_lrc_raw(
+        &mut self,
+        label: impl Into<String>,
+        raw: &str,
+    ) -> Result<(), &'static str> {
+        let Some(key) = self.current_track_key() else {
+            self.banner = Some((
+                i18n::t(self.lang, "music.no_active_track").to_string(),
+                Instant::now(),
+            ));
+            return Err("no_active_track");
+        };
+        // Validasi ketat sebelum mengubah lirik aktif atau local_lrc_raw sebelumnya.
+        let lines = match lyric_prefs::parse_local_lrc_strict(raw) {
+            Ok(parsed) => parsed,
+            Err(code) => {
+                self.banner = Some((
+                    i18n::t(self.lang, Self::local_lrc_error_key(code)).to_string(),
+                    Instant::now(),
+                ));
+                return Err(code);
+            }
+        };
+        let label = label.into();
+        let entry = self.lyric_prefs.entry(key).or_default();
+        entry.source = LyricSource::LocalLrc;
+        entry.local_lrc_path = Some(label);
+        entry.local_lrc_raw = Some(raw.to_string());
+        self.save_lyric_prefs();
+        self.lyrics_for = format!("{}|{}", self.media.title, self.media.artist);
+        self.apply_local_lrc_lines(lines);
+        self.banner = Some((
+            i18n::t(self.lang, "music.lrc_imported").to_string(),
+            Instant::now(),
+        ));
+        Ok(())
+    }
+
+    pub fn import_local_lrc_from_path(
+        &mut self,
+        path: &std::path::Path,
+    ) -> Result<(), &'static str> {
+        let is_lrc = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("lrc"));
+        if !is_lrc {
+            self.banner = Some((
+                i18n::t(self.lang, "music.lrc_err_not_lrc").to_string(),
+                Instant::now(),
+            ));
+            return Err("local_lrc_not_lrc");
+        }
+        let meta = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(_) => {
+                self.banner = Some((
+                    i18n::t(self.lang, "music.lrc_err_read").to_string(),
+                    Instant::now(),
+                ));
+                return Err("local_lrc_read");
+            }
+        };
+        if meta.len() > lyric_prefs::LOCAL_LRC_MAX_BYTES as u64 {
+            self.banner = Some((
+                i18n::t(self.lang, "music.lrc_err_too_large").to_string(),
+                Instant::now(),
+            ));
+            return Err("local_lrc_too_large");
+        }
+        let raw = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(_) => {
+                self.banner = Some((
+                    i18n::t(self.lang, "music.lrc_err_read").to_string(),
+                    Instant::now(),
+                ));
+                return Err("local_lrc_read");
+            }
+        };
+        self.import_local_lrc_raw(path.to_string_lossy().to_string(), &raw)
+    }
+
+    pub fn set_local_remote_enrich(&mut self, allow: bool) {
+        let Some(key) = self.current_track_key() else {
+            return;
+        };
+        let entry = self.lyric_prefs.entry(key.clone()).or_default();
+        entry.allow_local_remote_enrich = allow;
+        if entry.is_empty() {
+            self.lyric_prefs.remove(&key);
+        }
+        self.save_lyric_prefs();
+        if self
+            .current_track_prefs()
+            .is_some_and(|p| p.source == LyricSource::LocalLrc)
+        {
+            self.refresh_lyrics_enrichment();
+        }
+    }
+
+    pub fn toggle_pin_lyric(&mut self, line: &lrc::LrcLine) {
+        let Some(key) = self.current_track_key() else {
+            return;
+        };
+        let time_ms = lyric_prefs::line_time_ms(line);
+        let source = self.lyrics_provider.clone();
+        let entry = self.lyric_prefs.entry(key.clone()).or_default();
+        if let Some(pos) = entry
+            .pinned
+            .iter()
+            .position(|p| lyric_prefs::matches_pinned_line(p, &source, time_ms, &line.text))
+        {
+            entry.pinned.remove(pos);
+        } else {
+            entry.pinned.push(PinnedLyric {
+                time_ms,
+                text: line.text.clone(),
+                source,
+            });
+        }
+        if entry.is_empty() {
+            self.lyric_prefs.remove(&key);
+        }
+        self.save_lyric_prefs();
+    }
+
+    pub fn unpin_lyric(&mut self, idx: usize) {
+        let Some(key) = self.current_track_key() else {
+            return;
+        };
+        if let Some(entry) = self.lyric_prefs.get_mut(&key) {
+            if idx < entry.pinned.len() {
+                entry.pinned.remove(idx);
+                if entry.is_empty() {
+                    self.lyric_prefs.remove(&key);
+                }
+                self.save_lyric_prefs();
+            }
+        }
+    }
+
     /// Menentukan halaman tujuan berdasarkan `settings.default_page` dengan
     /// menghormati daftar halaman aktif (`active_nav_pages`). Mengembalikan `None`
     /// jika pengguna memilih mempertahankan halaman terakhir dibuka.
@@ -513,6 +822,8 @@ impl Noktah {
         let scratchpad: Scratchpad = store::load("notes.json");
         let chat: Vec<ChatMessage> = store::load("chat.json");
         let pomodoro: PomodoroState = store::load("pomodoro.json");
+        let lyric_prefs: LyricPrefsStore =
+            store::load(crate::application::ports::files::LYRIC_PREFS);
         let (is_charging, battery_pct) = crate::infrastructure::os::power_status();
         let pill_w = settings.mini_width(false, false);
         let lyrics_enabled = settings.lyrics_enabled;
@@ -565,6 +876,11 @@ impl Noktah {
             lyrics_synced: false,
             lyrics_status: LyricsStatus::Idle,
             lyrics_provider: String::new(),
+            lyric_prefs,
+            lyric_prefs_save_at: None,
+            music_menu_open: false,
+            music_pins_open: false,
+            local_lrc_path_input: String::new(),
             music: music::spawn(ctx.clone()),
             lyrics_client: lyrics_client::spawn(ctx.clone()),
             art: None,
@@ -726,6 +1042,11 @@ impl Noktah {
             lyrics_synced: false,
             lyrics_status: LyricsStatus::Idle,
             lyrics_provider: String::new(),
+            lyric_prefs: LyricPrefsStore::new(),
+            lyric_prefs_save_at: None,
+            music_menu_open: false,
+            music_pins_open: false,
+            local_lrc_path_input: String::new(),
             music: music::MusicHandle::dummy(),
             lyrics_client: lyrics_client::LyricsHandle::dummy(),
             art: None,

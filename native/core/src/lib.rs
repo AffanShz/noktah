@@ -7,6 +7,7 @@ pub mod calendar;
 pub mod format;
 pub mod i18n;
 pub mod lrc;
+pub mod lyric_prefs;
 pub mod lyrics;
 pub mod model;
 pub mod pill;
@@ -17,6 +18,7 @@ pub mod tile;
 pub mod translit;
 
 pub use calendar::CalendarEvent;
+pub use lyric_prefs::{LyricPrefsStore, LyricSource, PinnedLyric, TrackLyricPrefs};
 pub use model::{
     ChatMessage, FocusTaskSummary, MediaState, PomodoroMode, PomodoroPrompt, PomodoroState,
     Scratchpad, Todo, WaterState, WeatherNow, SLEEP_GAP_THRESHOLD_SECS,

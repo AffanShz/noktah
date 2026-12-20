@@ -190,6 +190,7 @@ pub mod files {
     pub const REMINDER_HISTORY: &str = "reminder_history.json";
     pub const CHAT: &str = "chat.json";
     pub const POMODORO: &str = "pomodoro.json";
+    pub const LYRIC_PREFS: &str = "lyric_prefs.json";
 }
 
 /// Bentuk data yang disimpan, dikumpulkan supaya adapter penyimpanan tidak

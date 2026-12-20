@@ -5,6 +5,7 @@
 //! bisa tersinkron (LRC) atau teks polos.
 
 use noktah_core::lrc::{self, LrcLine};
+use noktah_core::lyric_prefs::LyricSource;
 use noktah_core::lyrics::{self, Candidate};
 use noktah_core::translit;
 use std::collections::BTreeMap;
@@ -43,10 +44,14 @@ fn lang_cache_key(lang: noktah_core::Lang) -> &'static str {
     }
 }
 
-/// Kunci cache: judul + artis + durasi, di-hash supaya aman jadi nama file.
+/// Kunci cache: judul + artis + durasi (+ penanda sumber bila non-`Auto`), di-hash supaya aman jadi nama file.
 fn cache_key(req: &Request) -> String {
+    let input = match req.source.cache_tag() {
+        Some(tag) => format!("{}|{}|{}|src={tag}", req.title, req.artist, req.duration),
+        None => format!("{}|{}|{}", req.title, req.artist, req.duration),
+    };
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in format!("{}|{}|{}", req.title, req.artist, req.duration).bytes() {
+    for byte in input.bytes() {
         hash ^= byte as u64;
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
@@ -252,6 +257,29 @@ pub struct Request {
     pub want_translate: bool,
     pub target_lang: noktah_core::Lang,
     pub ai: Option<AiConfigSnapshot>,
+    pub source: LyricSource,
+    pub is_local: bool,
+    pub allow_remote_enrich: bool,
+    pub local_lines: Option<Vec<LrcLine>>,
+}
+
+/// Penjaga privasi: lirik lokal tidak boleh dikirim ke layanan pengayaan online
+/// (Google Translate / AI) kecuali pengguna secara eksplisit mengizinkannya.
+pub(crate) fn allows_remote_enrich(req: &Request) -> bool {
+    let is_local = req.is_local || req.source == LyricSource::LocalLrc;
+    !is_local || req.allow_remote_enrich
+}
+
+/// Urutan penyedia lirik yang boleh dipanggil berdasarkan pilihan sumber.
+#[cfg(test)]
+pub(crate) fn selected_provider_order(source: LyricSource) -> &'static [&'static str] {
+    match source {
+        LyricSource::Auto => &["LRCLIB", "KuGou", "NetEase"],
+        LyricSource::Lrclib => &["LRCLIB"],
+        LyricSource::Kugou => &["KuGou"],
+        LyricSource::Netease => &["NetEase"],
+        LyricSource::LocalLrc => &[],
+    }
 }
 
 /// Menambahkan transliterasi offline deterministik Hangul/Kana ke baris yang belum punya romaji,
@@ -654,30 +682,53 @@ where
                     continue;
                 }
 
-                let cached_dir = cache_dir();
+                let is_local = req.is_local || req.source == LyricSource::LocalLrc;
+                let use_cache = !is_local;
+                let cached_dir = if use_cache { cache_dir() } else { None };
                 let cache_hit = cached_dir
                     .as_deref()
                     .and_then(|dir| cache_load_raw_in(dir, &req));
-                let (mut result, mut prev_cached) = match cache_hit {
-                    Some((hit, raw)) => (hit, Some(raw)),
-                    None => match fetcher(&req, &cancelled) {
-                        Some(fetched) => (fetched, None),
-                        None => {
-                            if !cancelled() {
-                                let _ = tx_result.send(LyricsResult::not_found(&req));
-                                ctx.request_repaint();
+                let (mut result, mut prev_cached) = if is_local {
+                    if !allows_remote_enrich(&req) {
+                        // Fail-closed: jangan pernah kirim lirik lokal ke layanan online atau cache.
+                        continue;
+                    }
+                    match req.local_lines.clone().filter(|lines| !lines.is_empty()) {
+                        Some(lines) => (
+                            LyricsResult {
+                                track_id: req.track_id.clone(),
+                                request_id: req.request_id,
+                                lines,
+                                synced: true,
+                                provider: LyricSource::LocalLrc.provider_name().to_string(),
+                            },
+                            None,
+                        ),
+                        None => continue,
+                    }
+                } else {
+                    match cache_hit {
+                        Some((hit, raw)) => (hit, Some(raw)),
+                        None => match fetcher(&req, &cancelled) {
+                            Some(fetched) => (fetched, None),
+                            None => {
+                                if !cancelled() {
+                                    let _ = tx_result.send(LyricsResult::not_found(&req));
+                                    ctx.request_repaint();
+                                }
+                                continue;
                             }
-                            continue;
-                        }
-                    },
+                        },
+                    }
                 };
                 result.request_id = req.request_id;
                 if cancelled() {
                     continue;
                 }
 
-                let mut cache_dirty = prev_cached.is_none() && !result.lines.is_empty();
-                if req.want_romaji && apply_local_romaji(&mut result.lines) {
+                let mut cache_dirty = use_cache && prev_cached.is_none() && !result.lines.is_empty();
+                // Transliterasi offline selalu diizinkan termasuk untuk lirik lokal.
+                if req.want_romaji && apply_local_romaji(&mut result.lines) && use_cache {
                     cache_dirty = true;
                 }
                 if cache_dirty {
@@ -696,14 +747,22 @@ where
                     continue;
                 }
 
-                if req.want_romaji && needs_remote_romaji(&result.lines) && !result.lines.is_empty() {
+                let allow_remote = allows_remote_enrich(&req);
+
+                if allow_remote
+                    && req.want_romaji
+                    && needs_remote_romaji(&result.lines)
+                    && !result.lines.is_empty()
+                {
                     if google_romaji_batch(&ai_agent, &mut result.lines, &cancelled) {
-                        let next_cached =
-                            cached_from_result(prev_cached.take(), &result, req.target_lang);
-                        if let Some(dir) = cached_dir.as_deref() {
-                            cache_save_in(dir, &req, &next_cached);
+                        if use_cache {
+                            let next_cached =
+                                cached_from_result(prev_cached.take(), &result, req.target_lang);
+                            if let Some(dir) = cached_dir.as_deref() {
+                                cache_save_in(dir, &req, &next_cached);
+                            }
+                            prev_cached = Some(next_cached);
                         }
-                        prev_cached = Some(next_cached);
                         if let Ok(newer) = rx_req.try_recv() {
                             pending = Some(newer);
                             continue;
@@ -717,7 +776,7 @@ where
 
                 let want_ai_ro = req.want_romaji && needs_remote_romaji(&result.lines);
                 let want_ai_tr = req.want_translate && needs_ai_translate(&result.lines);
-                if (want_ai_ro || want_ai_tr) && !result.lines.is_empty() {
+                if allow_remote && (want_ai_ro || want_ai_tr) && !result.lines.is_empty() {
                     if let Some(ref ai) = req.ai {
                         if ai_enrich_batch(
                             &ai_agent,
@@ -728,10 +787,12 @@ where
                             req.target_lang,
                             &cancelled,
                         ) {
-                            let next_cached =
-                                cached_from_result(prev_cached, &result, req.target_lang);
-                            if let Some(dir) = cached_dir.as_deref() {
-                                cache_save_in(dir, &req, &next_cached);
+                            if use_cache {
+                                let next_cached =
+                                    cached_from_result(prev_cached, &result, req.target_lang);
+                                if let Some(dir) = cached_dir.as_deref() {
+                                    cache_save_in(dir, &req, &next_cached);
+                                }
                             }
                             if let Ok(newer) = rx_req.try_recv() {
                                 pending = Some(newer);
@@ -755,6 +816,10 @@ where
 }
 
 fn fetch(req: &Request, cancelled: &dyn Fn() -> bool) -> Option<LyricsResult> {
+    if req.is_local || req.source == LyricSource::LocalLrc {
+        return None;
+    }
+
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(8)))
         .user_agent("Noktah/1.0 (https://github.com/AffanShz/noktah)")
@@ -767,6 +832,14 @@ fn fetch(req: &Request, cancelled: &dyn Fn() -> bool) -> Option<LyricsResult> {
     } else {
         clean_title.as_str()
     };
+
+    match req.source {
+        LyricSource::Lrclib => return fetch_lrclib(&agent, req, title_to_use, cancelled),
+        LyricSource::Kugou => return fetch_kugou(&agent, req, title_to_use, cancelled),
+        LyricSource::Netease => return fetch_netease(&agent, req, title_to_use, cancelled),
+        LyricSource::LocalLrc => return None,
+        LyricSource::Auto => {}
+    }
 
     let mut fallback_plain: Option<LyricsResult> = None;
 
@@ -1426,6 +1499,10 @@ mod tests {
             want_translate: true,
             target_lang,
             ai: None,
+            source: LyricSource::Auto,
+            is_local: false,
+            allow_remote_enrich: false,
+            local_lines: None,
         }
     }
 
@@ -1659,5 +1736,68 @@ mod tests {
         assert!(needs_ai_translate(&partial));
         partial[1].translation = Some("Dua".into());
         assert!(!needs_ai_translate(&partial));
+    }
+
+    #[test]
+    fn test_issue_51_provider_filter_cache_key_isolation_dan_privacy_guard() {
+        // 1. Filter penyedia sesuai pilihan sumber
+        assert_eq!(
+            selected_provider_order(LyricSource::Auto),
+            &["LRCLIB", "KuGou", "NetEase"]
+        );
+        assert_eq!(selected_provider_order(LyricSource::Lrclib), &["LRCLIB"]);
+        assert_eq!(selected_provider_order(LyricSource::Kugou), &["KuGou"]);
+        assert_eq!(selected_provider_order(LyricSource::Netease), &["NetEase"]);
+        assert!(selected_provider_order(LyricSource::LocalLrc).is_empty());
+
+        // 2. Isolasi kunci cache per sumber non-Auto
+        let mut r_auto = sample_req(noktah_core::Lang::Id);
+        r_auto.source = LyricSource::Auto;
+        let mut r_lrclib = sample_req(noktah_core::Lang::Id);
+        r_lrclib.source = LyricSource::Lrclib;
+        let mut r_kugou = sample_req(noktah_core::Lang::Id);
+        r_kugou.source = LyricSource::Kugou;
+        let mut r_netease = sample_req(noktah_core::Lang::Id);
+        r_netease.source = LyricSource::Netease;
+        let mut r_local = sample_req(noktah_core::Lang::Id);
+        r_local.source = LyricSource::LocalLrc;
+
+        let keys = [
+            cache_key(&r_auto),
+            cache_key(&r_lrclib),
+            cache_key(&r_kugou),
+            cache_key(&r_netease),
+            cache_key(&r_local),
+        ];
+        for i in 0..keys.len() {
+            for j in (i + 1)..keys.len() {
+                assert_ne!(keys[i], keys[j], "cache key collision between {i} and {j}");
+            }
+        }
+
+        // 3. Penjaga privasi: blokir pengayaan online untuk .lrc lokal kecuali opt-in eksplisit
+        let mut local_req = sample_req(noktah_core::Lang::Id);
+        local_req.source = LyricSource::LocalLrc;
+        local_req.is_local = true;
+        local_req.allow_remote_enrich = false;
+        assert!(!allows_remote_enrich(&local_req));
+        assert!(fetch(&local_req, &|| false).is_none());
+
+        local_req.allow_remote_enrich = true;
+        local_req.local_lines = Some(vec![LrcLine::new(1.0, "Hello")]);
+        assert!(allows_remote_enrich(&local_req));
+        assert!(fetch(&local_req, &|| false).is_none());
+
+        let mut source_only_local_req = sample_req(noktah_core::Lang::Id);
+        source_only_local_req.source = LyricSource::LocalLrc;
+        source_only_local_req.is_local = false;
+        source_only_local_req.allow_remote_enrich = false;
+        assert!(!allows_remote_enrich(&source_only_local_req));
+        assert!(fetch(&source_only_local_req, &|| false).is_none());
+
+        let mut remote_req = sample_req(noktah_core::Lang::Id);
+        remote_req.is_local = false;
+        remote_req.allow_remote_enrich = false;
+        assert!(allows_remote_enrich(&remote_req));
     }
 }

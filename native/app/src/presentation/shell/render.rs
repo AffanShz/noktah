@@ -482,7 +482,7 @@ impl Noktah {
                 let mini_alpha = ((0.35 - t_h) / 0.35).clamp(0.0, 1.0) * (1.0 - mix);
                 let lyric = lrc::active_line(
                     &self.lyrics,
-                    self.media.position_ms + self.settings.lyric_offset_ms,
+                    self.media.position_ms + self.effective_lyric_offset_ms(),
                 )
                 .and_then(|i| self.lyrics.get(i))
                 .map(|l| {
