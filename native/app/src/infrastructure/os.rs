@@ -861,6 +861,18 @@ mod tray {
                 PostQuitMessage(0);
                 LRESULT(0)
             }
+            // WM_POWERBROADCAST (0x0218): tandai bangun dari sleep/hibernate.
+            0x0218 => {
+                const PBT_APMRESUMESUSPEND: usize = 0x0007;
+                const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+                if wparam.0 == PBT_APMRESUMEAUTOMATIC || wparam.0 == PBT_APMRESUMESUSPEND {
+                    crate::infrastructure::platform::mark_system_resumed();
+                    if let Some(ctx) = CONTEXT.get() {
+                        ctx.request_repaint();
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
