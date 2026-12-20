@@ -35,6 +35,14 @@ pub struct QueuedPermission {
     pub responder: std::sync::mpsc::SyncSender<noktah_core::model::PermissionDecision>,
 }
 
+/// Pengingat tugas yang sedang ditampilkan di banner/toast Notch.
+#[derive(Clone, Debug)]
+pub struct ActiveReminder {
+    pub task_id: String,
+    pub text: String,
+    pub shown_at: Instant,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SettingsTab {
     General,
@@ -149,6 +157,8 @@ pub struct Noktah {
     pub levels: [f32; 4],
 
     pub banner: Option<(String, Instant)>,
+    pub reminder_queue: VecDeque<String>,
+    pub active_reminder: Option<ActiveReminder>,
     pub(crate) save_at: Option<Instant>,
     pub(crate) settings_epoch: u64,
     pub(crate) ask_epoch: u64,
@@ -360,6 +370,41 @@ impl Noktah {
             && self.pomodoro.mode == noktah_core::model::PomodoroMode::Focus
     }
 
+    /// Teks banner pengingat aktif jika masih dalam jendela tampil `< 4.0s`,
+    /// dilengkapi sufiks `(+N)` bila masih ada pengingat lain yang mengantre.
+    pub fn active_reminder_banner(&self) -> Option<String> {
+        let r = self.active_reminder.as_ref()?;
+        if r.shown_at.elapsed().as_secs_f32() >= 4.0 {
+            return None;
+        }
+        let base = format!("{}: {}", self.tr("tasks.reminder_title"), r.text);
+        if self.reminder_queue.is_empty() {
+            Some(base)
+        } else {
+            Some(format!("{} (+{})", base, self.reminder_queue.len()))
+        }
+    }
+
+    /// Banner efektif untuk ditampilkan: memprioritaskan pengingat aktif
+    /// agar toast lain yang tidak terkait tidak menimpanya.
+    pub fn effective_banner(&self) -> Option<String> {
+        self.active_reminder_banner().or_else(|| {
+            self.banner.as_ref().and_then(|(msg, at)| {
+                if at.elapsed().as_secs_f32() < 4.0 {
+                    Some(msg.clone())
+                } else {
+                    None
+                }
+            })
+        })
+    }
+
+    /// Menutup pengingat aktif sehingga item antrean berikutnya segera dipromosikan
+    /// pada pemanggilan `check_reminders` berikutnya.
+    pub fn dismiss_active_reminder(&mut self) {
+        self.active_reminder = None;
+    }
+
     /// Menyelesaikan permintaan izin terdepan pada antrean FIFO dan mempromosikan
     /// antrean berikutnya (jika ada) tanpa menutup panel.
     pub fn resolve_front_permission(
@@ -558,6 +603,8 @@ impl Noktah {
             bands: crate::infrastructure::audio::spawn(ctx.clone()),
             levels: [0.0; 4],
             banner: None,
+            reminder_queue: VecDeque::new(),
+            active_reminder: None,
             save_at: None,
             settings_epoch: 0,
             ask_epoch: 0,
@@ -705,6 +752,8 @@ impl Noktah {
             bands: crate::infrastructure::audio::AudioHandle::dummy(),
             levels: [0.0; 4],
             banner: None,
+            reminder_queue: VecDeque::new(),
+            active_reminder: None,
             save_at: None,
             settings_epoch: 0,
             ask_epoch: 0,

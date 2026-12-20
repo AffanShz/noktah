@@ -49,11 +49,7 @@ impl Noktah {
     /// Lebar target pill saat panel tertutup atau dalam masa transisi.
     pub(crate) fn compute_pill_target(&self) -> f32 {
         let peek = self.peek_until.map(|t| Instant::now() < t).unwrap_or(false);
-        let banner_active = self
-            .banner
-            .as_ref()
-            .map(|(_, at)| at.elapsed().as_secs_f32() < 4.0)
-            .unwrap_or(false);
+        let banner_active = self.effective_banner().is_some();
         let media_in_mini = self.show_media_in_mini();
 
         if banner_active {
@@ -140,8 +136,24 @@ impl Noktah {
             return Duration::from_millis(50);
         }
         // Banner aktif: bangun 30 fps untuk animasi halus
-        if self.banner.as_ref().map(|(_, at)| at.elapsed().as_secs_f32() < 4.0).unwrap_or(false) {
+        let active_reminder_showing = self
+            .active_reminder
+            .as_ref()
+            .map(|r| r.shown_at.elapsed().as_secs_f32() < 4.0)
+            .unwrap_or(false);
+        let banner_showing = self
+            .banner
+            .as_ref()
+            .map(|(_, at)| at.elapsed().as_secs_f32() < 4.0)
+            .unwrap_or(false);
+        if active_reminder_showing || banner_showing {
             return Duration::from_millis(32);
+        }
+        if !active_reminder_showing
+            && !self.reminder_queue.is_empty()
+            && !self.is_focus_dnd_active()
+        {
+            return Duration::from_millis(16);
         }
         // Jika baru saja masuk status pause dan setelan idle-saat-jeda aktif,
         // jadwalkan bangun tepat setelah jendela toleransi 350 ms berakhir.
@@ -221,14 +233,16 @@ impl Noktah {
             tunggu = tunggu.min(Duration::from_millis(500));
         }
 
-        if let Some(next) = reminders::next_due(&self.todos, now_ms) {
-            if next.in_ms > 0 {
-                let d = Duration::from_millis(next.in_ms as u64);
-                if d < tunggu {
-                    tunggu = d;
+        if !self.is_focus_dnd_active() {
+            if let Some(next) = reminders::next_due(&self.todos, now_ms) {
+                if next.in_ms > 0 {
+                    let d = Duration::from_millis(next.in_ms as u64);
+                    if d < tunggu {
+                        tunggu = d;
+                    }
+                } else {
+                    tunggu = Duration::from_millis(16);
                 }
-            } else {
-                tunggu = Duration::from_millis(16);
             }
         }
 
@@ -557,11 +571,7 @@ impl Noktah {
         // pada lebar "sedang memutar dengan judul" — judul + artis lagu baru
         // terbaca, lalu menyusut sendiri.
         let peek = self.peek_until.map(|t| Instant::now() < t).unwrap_or(false);
-        let banner_active = self
-            .banner
-            .as_ref()
-            .map(|(_, at)| at.elapsed().as_secs_f32() < 4.0)
-            .unwrap_or(false);
+        let banner_active = self.effective_banner().is_some();
 
         let now_utc_ms = chrono::Utc::now().timestamp_millis();
         if self.custom_tiles.prune_expired(now_utc_ms) && self.custom_tiles.is_empty() {
