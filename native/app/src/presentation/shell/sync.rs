@@ -681,6 +681,7 @@ impl Noktah {
             let _ = self.calendar_worker.tx.send(CalendarReq {
                 path: current_trimmed,
                 default_dir: self.calendar_worker.default_dir.clone(),
+                now_sec: chrono::Local::now().timestamp(),
             });
         }
     }

@@ -1108,6 +1108,26 @@ impl Noktah {
                 ));
             });
             widgets::card_divider(ui);
+            widgets::row(ui, i18n::t(lang, "focus.target"), &theme, |ui| {
+                let mut target = self.settings.daily_focus_target as f32;
+                ui.spacing_mut().slider_width = 150.0;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut target, 1.0..=20.0)
+                            .step_by(1.0)
+                            .show_value(false),
+                    )
+                    .changed()
+                {
+                    self.settings.daily_focus_target = target.round().clamp(1.0, 20.0) as u32;
+                    self.touch_settings();
+                }
+                ui.label(style::cap(
+                    format!("{}", self.settings.daily_focus_target),
+                    theme.faint,
+                ));
+            });
+            widgets::card_divider(ui);
             widgets::row_desc(
                 ui,
                 i18n::t(lang, "settings.focus_dnd"),
@@ -1123,20 +1143,46 @@ impl Noktah {
 
         widgets::section(ui, i18n::t(lang, "settings.section_activity"), &theme);
         widgets::card_group(ui, |ui| {
+            let focus_mins = self.pomodoro.focus_secs_today / 60;
+            let target = self.settings.daily_focus_target.max(1);
             let summary = if lang == noktah_core::Lang::Id {
                 format!(
-                    "{} sesi selesai hari ini · {} sesi dalam 7 hari terakhir",
+                    "{}/{} sesi hari ini · {} mnt fokus · {} sesi dalam 7 hari terakhir",
                     self.pomodoro.sessions_today,
+                    target,
+                    focus_mins,
                     self.pomodoro.weekly_total()
                 )
             } else {
                 format!(
-                    "{} sessions completed today · {} in last 7 days",
+                    "{}/{} sessions today · {}m focus · {} in last 7 days",
                     self.pomodoro.sessions_today,
+                    target,
+                    focus_mins,
                     self.pomodoro.weekly_total()
                 )
             };
             ui.label(style::cap(summary, theme.ink));
+            if !self.pomodoro.task_summaries_today.is_empty() {
+                widgets::card_divider(ui);
+                for entry in &self.pomodoro.task_summaries_today {
+                    let title = if entry.task_title.trim().is_empty() {
+                        i18n::t(lang, "focus.task_none")
+                    } else {
+                        entry.task_title.as_str()
+                    };
+                    let mins = entry.focus_secs / 60;
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Label::new(style::cap(title, theme.dim)).truncate());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(style::cap(
+                                format!("{}x · {}m", entry.sessions, mins),
+                                theme.faint,
+                            ));
+                        });
+                    });
+                }
+            }
         });
     }
 

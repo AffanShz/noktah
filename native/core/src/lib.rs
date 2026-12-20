@@ -18,7 +18,8 @@ pub mod translit;
 
 pub use calendar::CalendarEvent;
 pub use model::{
-    ChatMessage, MediaState, PomodoroMode, PomodoroState, Scratchpad, Todo, WaterState, WeatherNow,
+    ChatMessage, FocusTaskSummary, MediaState, PomodoroMode, PomodoroPrompt, PomodoroState,
+    Scratchpad, Todo, WaterState, WeatherNow, SLEEP_GAP_THRESHOLD_SECS,
 };
 pub use reminders::{ReminderHistoryEntry, ReminderOutcome, MAX_REMINDER_HISTORY};
 pub use settings::{
