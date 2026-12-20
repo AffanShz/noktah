@@ -47,6 +47,11 @@ pub const STRINGS: &[(&str, &str, &str)] = &[
     ("home.forecast", "Prakiraan", "Forecast"),
     ("home.open_music", "Buka Musik untuk memutar lagu", "Open Music to play a song"),
     ("home.day_progress", "Hari ini", "Today"),
+    ("home.task_one", "tugas", "task"),
+    ("home.task_many", "tugas", "tasks"),
+    ("calendar.untitled", "Acara Tanpa Judul", "Untitled Event"),
+    ("calendar.ongoing", "Sedang berlangsung", "Ongoing"),
+    ("calendar.ended", "Selesai", "Ended"),
     //
     // Kuota Antigravity di Beranda. Kunci berakhiran `.err.` adalah **kunci
     // sebab**, bukan kalimat siap pakai: lapisan data (`quota.rs`) tidak tahu

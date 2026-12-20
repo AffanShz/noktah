@@ -66,11 +66,12 @@ pub fn spawn(ctx: egui::Context) -> AiHandle {
 }
 
 fn stream(req: &AiRequest, tx: &Sender<AiEvent>, ctx: &egui::Context) -> Result<(), String> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(60))
-        .timeout_write(Duration::from_secs(15))
-        .build();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_send_body(Some(Duration::from_secs(15)))
+        .timeout_recv_response(Some(Duration::from_secs(60)))
+        .build()
+        .into();
 
     let pesan: Vec<serde_json::Value> = req
         .messages
@@ -92,17 +93,17 @@ fn stream(req: &AiRequest, tx: &Sender<AiEvent>, ctx: &egui::Context) -> Result<
 
     let url = format!("{}/chat/completions", req.base_url.trim_end_matches('/'));
 
-    let mut request = agent.post(&url).set("Content-Type", "application/json");
+    let mut request = agent.post(&url).header("Content-Type", "application/json");
     if !req.api_key.trim().is_empty() {
-        request = request.set("Authorization", &format!("Bearer {}", req.api_key.trim()));
+        request = request.header("Authorization", &format!("Bearer {}", req.api_key.trim()));
     }
 
-    let response = request.send_string(&body.to_string()).map_err(|e| match e {
-        ureq::Error::Status(code, _) => format!("HTTP {code}"),
+    let response = request.send(&body.to_string()).map_err(|e| match e {
+        ureq::Error::StatusCode(code) => format!("HTTP {code}"),
         other => other.to_string(),
     })?;
 
-    let reader = BufReader::new(response.into_reader());
+    let reader = BufReader::new(response.into_body().into_reader());
 
     for line in reader.lines() {
         let line = line.map_err(|e| format!("Stream read error: {e}"))?;

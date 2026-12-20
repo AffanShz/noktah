@@ -1465,7 +1465,14 @@ mod tests {
         assert_eq!(upcoming.len(), 2);
         assert_eq!(upcoming[0].summary, "Ongoing Event");
         assert_eq!(upcoming[1].summary, "Upcoming Meeting");
-        assert_eq!(upcoming[1].relative_time_label(now_sec), "1 jam lagi");
+        assert_eq!(
+            upcoming[1].relative_time_label(now_sec, noktah_core::Lang::Id),
+            "1 jam lagi"
+        );
+        assert_eq!(
+            upcoming[1].relative_time_label(now_sec, noktah_core::Lang::En),
+            "in 1 hour"
+        );
     }
 
     #[test]
@@ -3257,13 +3264,14 @@ mod tests {
                 "lang={lang:?}: label lirik menimpa tombol reset"
             );
 
+            let gen_before_lyric_reset = app.persist_gen;
             click_at(&mut app, lyric_reset_rect.center());
             assert_eq!(
                 app.settings.lyric_font_size,
                 noktah_core::Settings::DEFAULT_LYRIC_FONT_SIZE
             );
-            assert!(app.save_at.is_some());
-            app.save_at = None;
+            assert!(app.persist_gen > gen_before_lyric_reset);
+            assert!(app.save_at.is_none());
 
             // 2. Gulir panel kanan ke bawah di viewport 640x460 untuk memeriksa `mini_font_scale` + Reset
             let scroll_pos = pos2(420.0, 260.0);
@@ -3308,12 +3316,14 @@ mod tests {
                 "lang={lang:?}: label mini scale menimpa tombol reset"
             );
 
+            let gen_before_mini_reset = app.persist_gen;
             click_at(&mut app, mini_reset_rect.center());
             assert_eq!(
                 app.settings.mini_font_scale,
                 noktah_core::Settings::DEFAULT_MINI_FONT_SCALE
             );
-            assert!(app.save_at.is_some());
+            assert!(app.persist_gen > gen_before_mini_reset);
+            assert!(app.save_at.is_none());
         }
     }
 
@@ -3733,5 +3743,415 @@ mod tests {
             .unwrap();
         app.poll_media(&ctx);
         assert_eq!(app.lyrics[0].translation.as_deref(), Some("Hello"));
+    }
+
+    #[test]
+    fn test_issue_31_ukuran_lirik_perbesar_perkecil_realtime_dan_persisten() {
+        use crate::app::{Noktah, NotchPage, SettingsTab};
+        use crate::infrastructure::store;
+        use crate::presentation::{layout, mini};
+        use eframe::egui::{pos2, vec2, Event, PointerButton, Pos2, Rect};
+        use noktah_core::lrc::LrcLine;
+
+        let win_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(740.0, 900.0));
+        let ctx = egui::Context::default();
+        let hover = crate::infrastructure::platform::Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        app.settings_tab = SettingsTab::Music;
+        app.settings.lyric_font_size = 19.0;
+        app.settings.mini_font_scale = 1.20;
+
+        let raw = |events: Vec<Event>| egui::RawInput {
+            screen_rect: Some(win_rect),
+            events,
+            ..Default::default()
+        };
+        let click_at = |app: &mut Noktah, pos: Pos2| {
+            let _ = ctx.run(
+                raw(vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Default::default(),
+                    },
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Default::default(),
+                    },
+                ]),
+                |ctx| {
+                    let _ = app.draw_settings_window(ctx);
+                },
+            );
+        };
+
+        // 1. Perbesar lalu perkecil kembali `lyric_font_size` via tombol + dan −
+        let mut output = egui::FullOutput::default();
+        for _ in 0..2 {
+            output = ctx.run(raw(Vec::new()), |ctx| {
+                assert!(!app.draw_settings_window(ctx));
+            });
+        }
+        let mut texts = Vec::new();
+        for cs in &output.shapes {
+            collect_text_shapes(&cs.shape, &mut texts);
+        }
+        let lyric_plus = texts
+            .iter()
+            .filter(|(t, _)| t == "+")
+            .min_by(|(_, a), (_, b)| a.top().total_cmp(&b.top()))
+            .expect("tombol + ukuran lirik harus ada")
+            .1
+            .center();
+        let lyric_minus = texts
+            .iter()
+            .filter(|(t, _)| t == "−")
+            .min_by(|(_, a), (_, b)| a.top().total_cmp(&b.top()))
+            .expect("tombol − ukuran lirik harus ada")
+            .1
+            .center();
+
+        let gen0 = app.persist_gen;
+        click_at(&mut app, lyric_plus);
+        click_at(&mut app, lyric_plus);
+        assert_eq!(app.settings.lyric_font_size, 20.0);
+        assert!(app.persist_gen > gen0 && app.save_at.is_none());
+
+        for _ in 0..18 {
+            let gen_prev = app.persist_gen;
+            click_at(&mut app, lyric_minus);
+            assert!(app.persist_gen > gen_prev && app.save_at.is_none());
+        }
+        assert_eq!(app.settings.lyric_font_size, 11.0);
+
+        // 2. Verifikasi render Music page langsung mengecil secara real-time pada instance `app` yang sama
+        let music_ctx = egui::Context::default();
+        let content_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(524.0, layout::CONTENT_BOTTOM));
+        app.current_page = NotchPage::Music;
+        app.settings.lyrics_enabled = true;
+        app.media.active = true;
+        app.media.playing = true;
+        app.media.title = "Track".into();
+        app.media.artist = "Artist".into();
+        app.media.duration_ms = 60_000;
+        app.media.position_ms = 1_000;
+        app.lyrics = vec![LrcLine::new(0.0, "Sample Lyric Line")];
+        app.lyrics_synced = true;
+        app.open.pos = 1.0;
+        app.open.target = 1.0;
+        app.open_h.pos = 1.0;
+        app.open_h.target = 1.0;
+        app.lyrics_anim.pos = 1.0;
+        app.lyrics_anim.target = 1.0;
+
+        let measure_music_lyric_h = |app: &mut Noktah, size: f32| -> f32 {
+            app.settings.lyric_font_size = size;
+            let mut out = egui::FullOutput::default();
+            for _ in 0..2 {
+                out = music_ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(content_rect),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::Area::new(egui::Id::new("issue_31_music_realtime"))
+                            .fixed_pos(content_rect.min)
+                            .show(ctx, |ui| {
+                                let mut page_ui = ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .max_rect(content_rect)
+                                        .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                                );
+                                page_ui.set_clip_rect(content_rect);
+                                app.draw_page_music(&mut page_ui, content_rect);
+                            });
+                    },
+                );
+            }
+            let mut rendered = Vec::new();
+            for cs in &out.shapes {
+                collect_text_shapes(&cs.shape, &mut rendered);
+            }
+            rendered
+                .into_iter()
+                .find(|(t, _)| t == "Sample Lyric Line")
+                .map(|(_, r)| r.height())
+                .expect("teks lirik harus ter-render di halaman Music")
+        };
+
+        let big_h = measure_music_lyric_h(&mut app, 20.0);
+        let small_h = measure_music_lyric_h(&mut app, 11.0);
+        assert!(
+            small_h < big_h,
+            "tinggi teks lirik saat diperkecil ({small_h}) harus lebih kecil dari saat diperbesar ({big_h})"
+        );
+
+        // 3. Perbesar lalu perkecil `mini_font_scale` + verifikasi render mini pill mengecil
+        output = ctx.run(raw(Vec::new()), |ctx| {
+            assert!(!app.draw_settings_window(ctx));
+        });
+        texts.clear();
+        for cs in &output.shapes {
+            collect_text_shapes(&cs.shape, &mut texts);
+        }
+        let mini_plus = texts
+            .iter()
+            .filter(|(t, _)| t == "+")
+            .max_by(|(_, a), (_, b)| a.top().total_cmp(&b.top()))
+            .expect("tombol + skala mini harus ada")
+            .1
+            .center();
+
+        click_at(&mut app, mini_plus);
+        assert!((app.settings.mini_font_scale - 1.25).abs() < 0.001);
+        for _ in 0..9 {
+            let out_step = ctx.run(raw(Vec::new()), |ctx| {
+                assert!(!app.draw_settings_window(ctx));
+            });
+            let mut step_texts = Vec::new();
+            for cs in &out_step.shapes {
+                collect_text_shapes(&cs.shape, &mut step_texts);
+            }
+            let pos_minus = step_texts
+                .iter()
+                .filter(|(t, _)| t == "−")
+                .max_by(|(_, a), (_, b)| a.top().total_cmp(&b.top()))
+                .expect("tombol − skala mini harus ada")
+                .1
+                .center();
+            click_at(&mut app, pos_minus);
+        }
+        assert!(
+            (app.settings.mini_font_scale - 0.80).abs() < 0.001,
+            "expected mini_font_scale ~0.80, got {}",
+            app.settings.mini_font_scale
+        );
+
+        let mini_ctx = egui::Context::default();
+        let measure_mini_lyric_h = |scale: f32| -> f32 {
+            let mut s = app.settings.clone();
+            s.mini_font_scale = scale;
+            s.mini_lyrics = true;
+            s.mini_art = false;
+            s.mini_title = false;
+            s.mini_controls = false;
+            s.mini_wave = false;
+            s.mini_agent = false;
+            s.mini_clock = false;
+            s.mini_cpu = false;
+            s.mini_ram = false;
+            let pill = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 38.0));
+            let out = mini_ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(pill),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let painter = ctx.layer_painter(egui::LayerId::new(
+                        egui::Order::Foreground,
+                        egui::Id::new("issue_31_mini_realtime"),
+                    ));
+                    let mctx = mini::MiniCtx {
+                        theme: &app.theme,
+                        settings: &s,
+                        media: &app.media,
+                        show_media: true,
+                        lyric: Some("Sample Mini Lyric"),
+                        prev_lyric: None,
+                        lyric_trans: 1.0,
+                        lyric_t: 0.0,
+                        has_lyrics: true,
+                        cpu: 0.0,
+                        ram: 0.0,
+                        art: None,
+                        clock: "12:00".into(),
+                        weather: None,
+                        t: 0.0,
+                        levels: [0.0; 4],
+                        alpha: 1.0,
+                        is_charging: false,
+                        battery_pct: 100,
+                        album_color: app.theme.accent,
+                        reduce_motion: true,
+                        agent: &app.agent,
+                        mascot: &app.mascot,
+                        banner: None,
+                        pending_approval_count: 0,
+                        focus_dnd_rem: None,
+                        custom_tile: None,
+                    };
+                    mini::draw(&painter.with_clip_rect(pill), pill, &mctx);
+                },
+            );
+            let mut rendered = Vec::new();
+            for cs in &out.shapes {
+                collect_text_shapes(&cs.shape, &mut rendered);
+            }
+            rendered
+                .into_iter()
+                .find(|(t, _)| t == "Sample Mini Lyric")
+                .map(|(_, r)| r.height())
+                .expect("teks lirik harus ter-render di mode mini")
+        };
+
+        let mini_big_h = measure_mini_lyric_h(1.25);
+        let mini_small_h = measure_mini_lyric_h(0.80);
+        assert!(
+            mini_small_h < mini_big_h,
+            "tinggi teks lirik mini saat diperkecil ({mini_small_h}) harus lebih kecil dari saat diperbesar ({mini_big_h})"
+        );
+
+        // 4. Verifikasi persistensi simpan -> baca ulang setelah restart
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "noktah_issue_31_{}_{nanos}",
+            std::process::id()
+        ));
+        let raw_json = serde_json::to_string_pretty(&app.settings).unwrap();
+        store::save_raw_in(&tmp_dir, "settings.json", &raw_json).unwrap();
+        let mut reloaded: noktah_core::Settings =
+            store::load_strict(&tmp_dir.join("settings.json")).unwrap();
+        reloaded.sanitize();
+        assert_eq!(reloaded.lyric_font_size, 11.0);
+        assert!((reloaded.mini_font_scale - 0.80).abs() < 0.001);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_home_i18n_tasks_and_calendar_labels_id_en() {
+        use crate::app::Noktah;
+        use noktah_core::calendar::CalendarEvent;
+        use noktah_core::{Lang, Todo};
+
+        let render_home_texts = |lang: Lang, task_count: usize, events: Vec<CalendarEvent>| {
+            let ctx = egui::Context::default();
+            let hover = crate::infrastructure::platform::Hover::new(false);
+            let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+            app.settings.language = lang;
+            app.lang = lang;
+            app.settings.calendar_enabled = true;
+            app.media.active = false;
+            app.calendar_events = events;
+            app.todos = (0..task_count)
+                .map(|i| Todo::new(format!("t{i}"), format!("Task {i}"), 1_000 + i as i64))
+                .collect();
+
+            // Gunakan lebar ekstra pada harness test agar string terjemahan penuh
+            // tidak terpotong `ellipsis_sized` oleh metrik font bawaan egui.
+            let panel = egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(
+                    700.0,
+                    crate::presentation::layout::CONTENT_BOTTOM - crate::presentation::style::S2,
+                ),
+            );
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(panel),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::none())
+                        .show(ctx, |ui| {
+                            app.draw_page_home(ui, panel);
+                        });
+                },
+            );
+
+            let mut texts = Vec::new();
+            for cs in &out.shapes {
+                collect_text_shapes(&cs.shape, &mut texts);
+            }
+            texts.into_iter().map(|(t, _)| t).collect::<Vec<_>>()
+        };
+
+        let now_sec = chrono::Local::now().timestamp();
+        let ongoing = vec![CalendarEvent {
+            uid: "ev-ongoing".into(),
+            summary: "Daily Sync".into(),
+            description: None,
+            location: None,
+            start_timestamp: now_sec - 120,
+            end_timestamp: Some(now_sec + 1800),
+            all_day: false,
+        }];
+        let one_hour = vec![CalendarEvent {
+            uid: "ev-1h".into(),
+            summary: "Review".into(),
+            description: None,
+            location: None,
+            start_timestamp: now_sec + 3630,
+            end_timestamp: Some(now_sec + 7200),
+            all_day: false,
+        }];
+        let empty_title = vec![CalendarEvent {
+            uid: "ev-empty".into(),
+            summary: String::new(),
+            description: None,
+            location: None,
+            start_timestamp: now_sec - 60,
+            end_timestamp: Some(now_sec + 1800),
+            all_day: false,
+        }];
+
+        // 1 task + ongoing event
+        let id_1 = render_home_texts(Lang::Id, 1, ongoing.clone());
+        let en_1 = render_home_texts(Lang::En, 1, ongoing);
+        assert!(
+            id_1.iter().any(|t| t.contains("1 tugas")),
+            "expected '1 tugas' in {id_1:?}"
+        );
+        assert!(
+            en_1.iter().any(|t| t.contains("1 task") && !t.contains("1 tasks")),
+            "expected singular '1 task' in {en_1:?}"
+        );
+        assert!(
+            id_1.iter().any(|t| t.contains("Sedang berlangsung")),
+            "expected 'Sedang berlangsung' in {id_1:?}"
+        );
+        assert!(
+            en_1.iter().any(|t| t.contains("Ongoing")),
+            "expected 'Ongoing' in {en_1:?}"
+        );
+
+        // 2 tasks + 1 hour away event
+        let id_2 = render_home_texts(Lang::Id, 2, one_hour.clone());
+        let en_2 = render_home_texts(Lang::En, 2, one_hour);
+        assert!(
+            id_2.iter().any(|t| t.contains("2 tugas")),
+            "expected '2 tugas' in {id_2:?}"
+        );
+        assert!(
+            en_2.iter().any(|t| t.contains("2 tasks")),
+            "expected plural '2 tasks' in {en_2:?}"
+        );
+        assert!(
+            id_2.iter().any(|t| t.contains("1 jam lagi")),
+            "expected '1 jam lagi' in {id_2:?}"
+        );
+        assert!(
+            en_2.iter().any(|t| t.contains("in 1 hour")),
+            "expected 'in 1 hour' in {en_2:?}"
+        );
+
+        // Empty-title fallback follows active language dynamically
+        let id_empty = render_home_texts(Lang::Id, 0, empty_title.clone());
+        let en_empty = render_home_texts(Lang::En, 0, empty_title);
+        assert!(
+            id_empty.iter().any(|t| t.contains("Acara Tanpa Judul")),
+            "expected 'Acara Tanpa Judul' in {id_empty:?}"
+        );
+        assert!(
+            en_empty.iter().any(|t| t.contains("Untitled Event")),
+            "expected 'Untitled Event' in {en_empty:?}"
+        );
     }
 }

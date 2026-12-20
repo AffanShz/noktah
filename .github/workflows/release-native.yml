@@ -113,7 +113,7 @@ jobs:
       - name: Tanda tangani biner dengan Azure Trusted Signing
         id: sign_azure
         if: steps.detect_signing.outputs.mode == 'azure'
-        uses: azure/trusted-signing-action@v0.5.0
+        uses: azure/trusted-signing-action@v2.0.0
         env:
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}

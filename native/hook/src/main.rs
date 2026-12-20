@@ -734,8 +734,12 @@ mod tests {
 
     #[test]
     fn merge_with_stdin_json() {
+        #[cfg(windows)]
+        let cwd = r"C:\projects\demo";
+        #[cfg(not(windows))]
+        let cwd = "/tmp/projects/demo";
         let stdin = serde_json::json!({
-            "cwd": "C:\\projects\\demo",
+            "cwd": cwd,
             "tile": {
                 "id": "inner",
                 "value": "initial"
