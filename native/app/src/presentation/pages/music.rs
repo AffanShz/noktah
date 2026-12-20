@@ -88,6 +88,9 @@ pub(crate) fn lyric_slot_h(galley_big_h: f32) -> f32 {
 /// Jarak vertikal antar-slot lirik (`ui.spacing_mut().item_spacing.y`).
 pub(crate) const LYRIC_ROW_GAP: f32 = 4.0;
 
+/// Tinggi baris header chip tetap di atas area gulir lirik (offset, sematan, R/T).
+pub(crate) const LYRIC_HEADER_H: f32 = 22.0;
+
 /// Pusat vertikal tiap baris lirik dari tinggi galley slot-nya.
 ///
 /// Murni (tanpa egui) supaya produksi dan tes memakai model yang SAMA, bukan
@@ -204,9 +207,10 @@ impl Noktah {
     /// Halaman 0: Music & Synced Lyrics split view.
     pub(crate) fn draw_page_music(&mut self, ui: &mut egui::Ui, area: Rect) {
         let theme = self.theme;
+        let eff_offset_ms = self.effective_lyric_offset_ms();
         let aktif = noktah_core::lrc::active_line(
             &self.lyrics,
-            self.media.position_ms + self.settings.lyric_offset_ms,
+            self.media.position_ms + eff_offset_ms,
         );
         // Pergantian baris aktif menggerakkan SATU spring (indeks baris) alih-alih
         // menganimasikan ukuran huruf. Ukuran dulu dianimasikan 13.5→16 px dan itu
@@ -270,6 +274,20 @@ impl Noktah {
         let mut seek: Option<i64> = None;
         let mut toggle_romaji = false;
         let mut toggle_translate = false;
+        let mut toggle_menu = false;
+        let mut toggle_pins = false;
+        let mut offset_delta: Option<i64> = None;
+        let mut reset_offset = false;
+        let mut new_source: Option<noktah_core::lyric_prefs::LyricSource> = None;
+        let mut do_import_lrc = false;
+        let mut new_allow_remote: Option<bool> = None;
+        let mut toggle_pin_idx: Option<usize> = None;
+        let mut unpin_idx: Option<usize> = None;
+        let has_track = self.current_track_key().is_some();
+        let track_prefs = self.current_track_prefs().cloned().unwrap_or_default();
+        let pin_count = track_prefs.pinned.len();
+        let lang = self.lang;
+        let mut lyrics_area_opt: Option<Rect> = None;
 
         // Buka-tutup kolom lirik dengan animasi pegas yang smooth:
         let gap_max = style::S3;
@@ -592,10 +610,11 @@ impl Noktah {
             // ---- Kanan: lirik tersinkron ----
             if col_right_w > 10.0 && t_lyr > 0.01 {
                 let lyrics_area = Rect::from_min_size(ui.cursor().min, egui::vec2(col_right_w, body_h));
+                lyrics_area_opt = Some(lyrics_area);
                 let pointer_in_lyrics = ui.rect_contains_pointer(lyrics_area);
                 let scrolled_wheel = pointer_in_lyrics && ui.input(|i| i.raw_scroll_delta.y.abs() > 0.1);
                 let dragged_lyrics = pointer_in_lyrics && ui.input(|i| i.pointer.is_decidedly_dragging());
-                if scrolled_wheel || dragged_lyrics {
+                if (scrolled_wheel || dragged_lyrics) && !self.music_menu_open && !self.music_pins_open {
                     self.lyric_manual_at = std::time::Instant::now();
                 }
 
@@ -605,10 +624,157 @@ impl Noktah {
                         .layout(egui::Layout::top_down(egui::Align::LEFT)),
                 );
                 lyrics_ui.set_clip_rect(lyrics_area.intersect(ui.clip_rect()));
+                lyrics_ui.spacing_mut().item_spacing.y = 0.0;
+
+                // Satu baris header chip tetap (22 px) — tanpa toolbar kedua sehingga
+                // CONTENT_BOTTOM = 132.0 tetap terjaga.
+                let show_rt_chips = !self.lyrics.is_empty()
+                    && noktah_core::translit::lyrics_need_quick_toggles(&self.lyrics);
+                let header_h = LYRIC_HEADER_H;
+                let scroll_h = (body_h - header_h).max(24.0);
+                let scroll_area_rect = Rect::from_min_size(
+                    egui::pos2(lyrics_area.left(), lyrics_area.top() + header_h),
+                    egui::vec2(col_right_w, scroll_h),
+                );
+
+                {
+                    let offset_label = noktah_core::lyric_prefs::format_offset_ms(eff_offset_ms);
+                    let menu_has_override = track_prefs.has_override();
+                    lyrics_ui.allocate_ui_with_layout(
+                        egui::vec2(col_right_w, header_h),
+                        egui::Layout::right_to_left(egui::Align::TOP),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let mut draw_chip =
+                                |id_salt: &str, label: &str, width: f32, active: bool, highlight: bool, tip: &str| -> bool {
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(width, 18.0),
+                                        Sense::hover(),
+                                    );
+                                    let resp =
+                                        ui.interact(rect, Id::new(id_salt), Sense::click());
+                                    let bg = if active {
+                                        let c = theme.accent;
+                                        Color32::from_rgba_unmultiplied(
+                                            c.r(),
+                                            c.g(),
+                                            c.b(),
+                                            ((c.a() as f32) * t_lyr).round() as u8,
+                                        )
+                                    } else {
+                                        let a = if resp.hovered() { 34.0 } else { 18.0 };
+                                        Color32::from_rgba_unmultiplied(
+                                            theme.ink.r(),
+                                            theme.ink.g(),
+                                            theme.ink.b(),
+                                            (a * t_lyr).round() as u8,
+                                        )
+                                    };
+                                    let fg_base = if active {
+                                        crate::presentation::theme::on_color(theme.accent)
+                                    } else if highlight {
+                                        theme.accent
+                                    } else {
+                                        theme.dim
+                                    };
+                                    let fg = Color32::from_rgba_unmultiplied(
+                                        fg_base.r(),
+                                        fg_base.g(),
+                                        fg_base.b(),
+                                        ((fg_base.a() as f32) * t_lyr).round() as u8,
+                                    );
+                                    ui.painter().rect_filled(rect, Rounding::same(6.0), bg);
+                                    if !active {
+                                        let sc = if highlight { theme.accent } else { theme.ink };
+                                        let sa = if highlight { 120.0 } else { 28.0 };
+                                        ui.painter().rect_stroke(
+                                            rect,
+                                            Rounding::same(6.0),
+                                            Stroke::new(
+                                                0.5,
+                                                Color32::from_rgba_unmultiplied(
+                                                    sc.r(),
+                                                    sc.g(),
+                                                    sc.b(),
+                                                    (sa * t_lyr).round() as u8,
+                                                ),
+                                            ),
+                                        );
+                                    }
+                                    ui.painter().text(
+                                        rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        label,
+                                        egui::FontId::proportional(10.0),
+                                        fg,
+                                    );
+                                    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(tip)
+                                        .clicked()
+                                };
+
+                            // Chip offset/sumber (.lrc) popup trigger
+                            let ctrl_w = (offset_label.len() as f32 * 5.8 + 12.0).clamp(28.0, 58.0);
+                            if draw_chip(
+                                "p_lyr_controls",
+                                &offset_label,
+                                ctrl_w,
+                                self.music_menu_open,
+                                menu_has_override,
+                                noktah_core::i18n::t(lang, "music.controls_tip"),
+                            ) {
+                                toggle_menu = true;
+                            }
+
+                            // Chip sematan (tampil jika ada sematan atau drawer sedang terbuka)
+                            if pin_count > 0 || self.music_pins_open {
+                                let pin_label = if pin_count > 0 {
+                                    format!("P {pin_count}")
+                                } else {
+                                    "P".to_string()
+                                };
+                                let pin_w = (pin_label.len() as f32 * 6.0 + 10.0).clamp(22.0, 44.0);
+                                if draw_chip(
+                                    "p_lyr_pins",
+                                    &pin_label,
+                                    pin_w,
+                                    self.music_pins_open,
+                                    pin_count > 0,
+                                    noktah_core::i18n::t(lang, "music.pins_title"),
+                                ) {
+                                    toggle_pins = true;
+                                }
+                            }
+
+                            if show_rt_chips {
+                                if draw_chip(
+                                    "p_lyr_quick_t",
+                                    "T",
+                                    20.0,
+                                    self.settings.lyrics_translate,
+                                    false,
+                                    noktah_core::i18n::t(lang, "settings.lyrics_translate"),
+                                ) {
+                                    toggle_translate = true;
+                                }
+                                if draw_chip(
+                                    "p_lyr_quick_r",
+                                    "R",
+                                    20.0,
+                                    self.settings.lyrics_romaji,
+                                    false,
+                                    noktah_core::i18n::t(lang, "settings.lyrics_romaji"),
+                                ) {
+                                    toggle_romaji = true;
+                                }
+                            }
+                        },
+                    );
+                }
 
                 if self.lyrics.is_empty() {
                     lyrics_ui.vertical_centered(|ui| {
-                        ui.add_space(body_h * 0.28);
+                        ui.add_space((scroll_h * 0.22).max(4.0));
                         let (icon, msg) = match self.lyrics_status {
                             LyricsStatus::Searching => {
                                 (Icon::Sparkles, "Searching lyrics…")
@@ -634,109 +800,6 @@ impl Noktah {
                         ui.label(style::text(msg, faint_color));
                     });
                 } else {
-                    lyrics_ui.spacing_mut().item_spacing.y = 0.0;
-                    let show_rt_chips =
-                        noktah_core::translit::lyrics_need_quick_toggles(&self.lyrics);
-                    let header_h = if show_rt_chips { 22.0 } else { 0.0 };
-                    let scroll_h = (body_h - header_h).max(24.0);
-                    let scroll_area_rect = Rect::from_min_size(
-                        egui::pos2(lyrics_area.left(), lyrics_area.top() + header_h),
-                        egui::vec2(col_right_w, scroll_h),
-                    );
-
-                    if show_rt_chips {
-                        lyrics_ui.allocate_ui_with_layout(
-                            egui::vec2(col_right_w, header_h),
-                            egui::Layout::right_to_left(egui::Align::TOP),
-                            |ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                let mut draw_chip =
-                                    |id_salt: &str, label: &str, active: bool, tip_key: &str| -> bool {
-                                        let (rect, _) = ui.allocate_exact_size(
-                                            egui::vec2(20.0, 18.0),
-                                            Sense::hover(),
-                                        );
-                                        let resp =
-                                            ui.interact(rect, Id::new(id_salt), Sense::click());
-                                        let bg = if active {
-                                            let c = theme.accent;
-                                            Color32::from_rgba_unmultiplied(
-                                                c.r(),
-                                                c.g(),
-                                                c.b(),
-                                                ((c.a() as f32) * t_lyr).round() as u8,
-                                            )
-                                        } else {
-                                            let a = if resp.hovered() { 34.0 } else { 18.0 };
-                                            Color32::from_rgba_unmultiplied(
-                                                theme.ink.r(),
-                                                theme.ink.g(),
-                                                theme.ink.b(),
-                                                (a * t_lyr).round() as u8,
-                                            )
-                                        };
-                                        let fg_base = if active {
-                                            crate::presentation::theme::on_color(theme.accent)
-                                        } else {
-                                            theme.dim
-                                        };
-                                        let fg = Color32::from_rgba_unmultiplied(
-                                            fg_base.r(),
-                                            fg_base.g(),
-                                            fg_base.b(),
-                                            ((fg_base.a() as f32) * t_lyr).round() as u8,
-                                        );
-                                        ui.painter().rect_filled(rect, Rounding::same(6.0), bg);
-                                        if !active {
-                                            ui.painter().rect_stroke(
-                                                rect,
-                                                Rounding::same(6.0),
-                                                Stroke::new(
-                                                    0.5,
-                                                    Color32::from_rgba_unmultiplied(
-                                                        theme.ink.r(),
-                                                        theme.ink.g(),
-                                                        theme.ink.b(),
-                                                        (28.0 * t_lyr).round() as u8,
-                                                    ),
-                                                ),
-                                            );
-                                        }
-                                        ui.painter().text(
-                                            rect.center(),
-                                            egui::Align2::CENTER_CENTER,
-                                            label,
-                                            egui::FontId::proportional(10.5),
-                                            fg,
-                                        );
-                                        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .on_hover_text(noktah_core::i18n::t(
-                                                self.settings.language,
-                                                tip_key,
-                                            ))
-                                            .clicked()
-                                    };
-
-                                if draw_chip(
-                                    "p_lyr_quick_t",
-                                    "T",
-                                    self.settings.lyrics_translate,
-                                    "settings.lyrics_translate",
-                                ) {
-                                    toggle_translate = true;
-                                }
-                                if draw_chip(
-                                    "p_lyr_quick_r",
-                                    "R",
-                                    self.settings.lyrics_romaji,
-                                    "settings.lyrics_romaji",
-                                ) {
-                                    toggle_romaji = true;
-                                }
-                            },
-                        );
-                    }
-
                     let mut scroll_area = egui::ScrollArea::vertical()
                         .id_salt("page_lyrics_scroll")
                         .max_height(scroll_h)
@@ -923,15 +986,89 @@ impl Noktah {
                                 );
                                 cy += sh;
                             }
+                            // Aksi semat hover-only/klik di overlay pojok kanan atas baris:
+                            // tidak mengubah `wrap_w`, `slot_h`, maupun `lyric_row_centers`.
+                            let is_pinned = has_track
+                                && track_prefs.pinned.iter().any(|p| {
+                                    noktah_core::lyric_prefs::matches_pinned_line(
+                                        p,
+                                        &self.lyrics_provider,
+                                        noktah_core::lyric_prefs::line_time_ms(line),
+                                        &line.text,
+                                    )
+                                });
+                            let pin_rect = Rect::from_min_size(
+                                egui::pos2(row.right() - 16.0, row.top() + 2.0),
+                                egui::vec2(14.0, 14.0),
+                            );
+                            let pin_resp = if has_track && !self.music_menu_open && !self.music_pins_open {
+                                Some(ui.interact(
+                                    pin_rect,
+                                    Id::new("p_lyric_pin").with(idx),
+                                    Sense::click(),
+                                ))
+                            } else {
+                                None
+                            };
+                            let pin_hovered = pin_resp.as_ref().is_some_and(|r| r.hovered());
+                            let row_hovered = ui.rect_contains_pointer(row);
+                            if (row_hovered || is_pinned) && has_track {
+                                let c = if is_pinned || pin_hovered {
+                                    theme.accent
+                                } else {
+                                    theme.dim
+                                };
+                                let a = if is_pinned {
+                                    230.0
+                                } else if pin_hovered {
+                                    210.0
+                                } else {
+                                    110.0
+                                };
+                                let dot_col = Color32::from_rgba_unmultiplied(
+                                    c.r(),
+                                    c.g(),
+                                    c.b(),
+                                    ((a / 255.0) * t_lyr * 255.0).round() as u8,
+                                );
+                                let center = pin_rect.center();
+                                if is_pinned {
+                                    ui.painter().circle_filled(center, 3.0, dot_col);
+                                } else {
+                                    ui.painter().circle_stroke(
+                                        center,
+                                        3.0,
+                                        Stroke::new(1.0, dot_col),
+                                    );
+                                }
+                            }
+                            let mut pin_clicked = false;
+                            if let Some(resp) = pin_resp {
+                                let resp = resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(noktah_core::i18n::t(
+                                        lang,
+                                        if is_pinned {
+                                            "music.unpin"
+                                        } else {
+                                            "music.pin"
+                                        },
+                                    ));
+                                if resp.clicked() {
+                                    toggle_pin_idx = Some(idx);
+                                    pin_clicked = true;
+                                }
+                            }
+
                             let line_resp = ui.interact(
                                 row,
                                 Id::new("p_lyric_click").with(idx),
                                 Sense::click(),
                             );
-                            if line_resp.clicked() && line.time >= 0.0 {
+                            if line_resp.clicked() && !pin_clicked && !pin_hovered && line.time >= 0.0 {
                                 seek = Some(noktah_core::lrc::seek_target_ms(
                                     line.time,
-                                    self.settings.lyric_offset_ms,
+                                    eff_offset_ms,
                                 ));
                                 // Klik pada baris lirik: langsung sinkron dan auto-follow baris tersebut
                                 self.lyric_manual_at = std::time::Instant::now()
@@ -1010,6 +1147,312 @@ impl Noktah {
                 }
             }
         });
+
+        // Popup kontrol lirik (offset, sumber, impor .lrc lokal, privasi) & drawer sematan.
+        // Digambar di `Order::Foreground` agar tidak menambah tinggi halaman (`CONTENT_BOTTOM = 132.0`).
+        if let Some(lyrics_area) = lyrics_area_opt {
+            let popup_w = lyrics_area.width().clamp(210.0, 292.0);
+            let popup_pos = egui::pos2(
+                (lyrics_area.right() - popup_w).max(area.left()),
+                lyrics_area.top() + 21.0,
+            );
+            let popup_frame = egui::Frame::none()
+                .fill(Color32::from_rgba_unmultiplied(
+                    theme.panel.r(),
+                    theme.panel.g(),
+                    theme.panel.b(),
+                    245,
+                ))
+                .stroke(Stroke::new(0.75, Color32::from_white_alpha(38)))
+                .rounding(Rounding::same(10.0))
+                .inner_margin(egui::Margin::same(8.0));
+
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.music_menu_open = false;
+                self.music_pins_open = false;
+            }
+
+            if self.music_menu_open {
+                egui::Area::new(Id::new("music_controls_popup"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(popup_pos)
+                    .show(ui.ctx(), |ui| {
+                        popup_frame.show(ui, |ui| {
+                            ui.set_width(popup_w - 16.0);
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            egui::ScrollArea::vertical()
+                                .id_salt("music_controls_popup_scroll")
+                                .max_height(185.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    if !has_track {
+                                        ui.label(style::cap(
+                                            noktah_core::i18n::t(lang, "music.no_active_track"),
+                                            theme.dim,
+                                        ));
+                                        return;
+                                    }
+
+                                    // Offset lagu ini
+                                    let status_key = if track_prefs.offset_ms.is_some() {
+                                        "music.offset_track_override"
+                                    } else {
+                                        "music.offset_using_global"
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        ui.label(style::cap(
+                                            format!(
+                                                "{}: {}",
+                                                noktah_core::i18n::t(lang, "music.offset"),
+                                                noktah_core::lyric_prefs::format_offset_ms(
+                                                    eff_offset_ms
+                                                )
+                                            ),
+                                            theme.ink,
+                                        ));
+                                        ui.label(style::cap(
+                                            format!("({})", noktah_core::i18n::t(lang, status_key)),
+                                            theme.dim,
+                                        ));
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        if widgets::chip_button(ui, "−100ms", false, &theme) {
+                                            offset_delta = Some(-100);
+                                        }
+                                        if widgets::chip_button(ui, "+100ms", false, &theme) {
+                                            offset_delta = Some(100);
+                                        }
+                                        if track_prefs.offset_ms.is_some()
+                                            && widgets::chip_button(
+                                                ui,
+                                                noktah_core::i18n::t(lang, "music.offset_reset"),
+                                                false,
+                                                &theme,
+                                            )
+                                        {
+                                            reset_offset = true;
+                                        }
+                                    });
+
+                                    ui.add_space(2.0);
+                                    ui.label(style::cap(
+                                        noktah_core::i18n::t(lang, "music.source"),
+                                        theme.dim,
+                                    ));
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
+                                        for src in noktah_core::lyric_prefs::LyricSource::ALL {
+                                            if widgets::chip_button(
+                                                ui,
+                                                src.label(lang),
+                                                track_prefs.source == src,
+                                                &theme,
+                                            ) {
+                                                new_source = Some(src);
+                                            }
+                                        }
+                                    });
+
+                                    ui.add_space(2.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        let edit_w = (popup_w - 94.0).max(90.0);
+                                        ui.add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.local_lrc_path_input,
+                                            )
+                                            .id(Id::new("music_local_lrc_path_input"))
+                                            .hint_text(noktah_core::i18n::t(
+                                                lang,
+                                                "music.lrc_path_hint",
+                                            ))
+                                            .desired_width(edit_w),
+                                        );
+                                        if widgets::chip_button(
+                                            ui,
+                                            noktah_core::i18n::t(lang, "music.lrc_import"),
+                                            false,
+                                            &theme,
+                                        ) {
+                                            do_import_lrc = true;
+                                        }
+                                    });
+
+                                    let mut allow_remote = track_prefs.allow_local_remote_enrich;
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        if widgets::toggle(ui, &mut allow_remote, &theme) {
+                                            new_allow_remote = Some(allow_remote);
+                                        }
+                                        ui.label(style::cap(
+                                            noktah_core::i18n::t(
+                                                lang,
+                                                "music.local_remote_enrich",
+                                            ),
+                                            theme.dim,
+                                        ))
+                                        .on_hover_text(noktah_core::i18n::t(
+                                            lang,
+                                            "music.local_remote_enrich_desc",
+                                        ));
+                                    });
+                                });
+                        });
+                    });
+            } else if self.music_pins_open {
+                egui::Area::new(Id::new("music_pins_drawer"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(popup_pos)
+                    .show(ui.ctx(), |ui| {
+                        popup_frame.show(ui, |ui| {
+                            ui.set_width(popup_w - 16.0);
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.label(style::cap(
+                                noktah_core::i18n::t(lang, "music.pins_title"),
+                                theme.ink,
+                            ));
+                            if track_prefs.pinned.is_empty() {
+                                ui.label(style::cap(
+                                    noktah_core::i18n::t(lang, "music.pins_empty"),
+                                    theme.dim,
+                                ));
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("music_pins_drawer_scroll")
+                                    .max_height(145.0)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        for (p_idx, pin) in track_prefs.pinned.iter().enumerate() {
+                                            let matched_idx =
+                                                noktah_core::lyric_prefs::find_pinned_match(
+                                                    pin,
+                                                    &self.lyrics_provider,
+                                                    &self.lyrics,
+                                                );
+                                            let can_seek_pin = matched_idx
+                                                .and_then(|i| self.lyrics.get(i))
+                                                .is_some_and(|l| l.time >= 0.0);
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                let text_w = (popup_w - 76.0).max(80.0);
+                                                let disp = widgets::ellipsis_sized(
+                                                    ui,
+                                                    &pin.text,
+                                                    text_w,
+                                                    style::T_CAPTION,
+                                                );
+                                                let col = if can_seek_pin {
+                                                    theme.ink
+                                                } else {
+                                                    theme.dim
+                                                };
+                                                let label_resp = ui.add(
+                                                    egui::Label::new(style::cap(disp, col)).sense(
+                                                        if can_seek_pin {
+                                                            Sense::click()
+                                                        } else {
+                                                            Sense::hover()
+                                                        },
+                                                    ),
+                                                );
+                                                if can_seek_pin {
+                                                    if label_resp
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        if let Some(target_line) = matched_idx
+                                                            .and_then(|i| self.lyrics.get(i))
+                                                        {
+                                                            seek = Some(
+                                                                noktah_core::lrc::seek_target_ms(
+                                                                    target_line.time,
+                                                                    eff_offset_ms,
+                                                                ),
+                                                            );
+                                                        }
+                                                    }
+                                                } else {
+                                                    label_resp.on_hover_text(
+                                                        noktah_core::i18n::t(
+                                                            lang,
+                                                            "music.pin_unavailable",
+                                                        ),
+                                                    );
+                                                }
+                                                if !pin.source.is_empty() {
+                                                    ui.label(style::micro_mono(
+                                                        pin.source.clone(),
+                                                        theme.faint,
+                                                    ));
+                                                }
+                                                if widgets::chip_button(
+                                                    ui,
+                                                    noktah_core::i18n::t(lang, "music.unpin"),
+                                                    false,
+                                                    &theme,
+                                                ) {
+                                                    unpin_idx = Some(p_idx);
+                                                }
+                                            });
+                                        }
+                                    });
+                            }
+                        });
+                    });
+            }
+        }
+
+        if toggle_menu {
+            self.music_menu_open = !self.music_menu_open;
+            if self.music_menu_open {
+                self.music_pins_open = false;
+            }
+            ui.ctx().request_repaint();
+        }
+        if toggle_pins {
+            self.music_pins_open = !self.music_pins_open;
+            if self.music_pins_open {
+                self.music_menu_open = false;
+            }
+            ui.ctx().request_repaint();
+        }
+        if let Some(delta) = offset_delta {
+            self.set_track_offset_ms(eff_offset_ms + delta);
+            ui.ctx().request_repaint();
+        }
+        if reset_offset {
+            self.reset_track_offset_ms();
+            ui.ctx().request_repaint();
+        }
+        if let Some(src) = new_source {
+            self.set_track_lyric_source(src);
+            ui.ctx().request_repaint();
+        }
+        if do_import_lrc {
+            let trimmed = self.local_lrc_path_input.trim().to_string();
+            if !trimmed.is_empty() {
+                let _ = self.import_local_lrc_from_path(std::path::Path::new(&trimmed));
+                ui.ctx().request_repaint();
+            }
+        }
+        if let Some(allow) = new_allow_remote {
+            self.set_local_remote_enrich(allow);
+            ui.ctx().request_repaint();
+        }
+        if let Some(idx) = toggle_pin_idx {
+            if let Some(line) = self.lyrics.get(idx).cloned() {
+                self.toggle_pin_lyric(&line);
+                ui.ctx().request_repaint();
+            }
+        }
+        if let Some(idx) = unpin_idx {
+            self.unpin_lyric(idx);
+            ui.ctx().request_repaint();
+        }
 
         if toggle_romaji {
             self.settings.lyrics_romaji = !self.settings.lyrics_romaji;

@@ -160,8 +160,39 @@ impl PomodoroMode {
     }
 }
 
+/// Ambang jeda (detik) sebelum timer yang berjalan meminta konfirmasi setelah sleep.
+pub const SLEEP_GAP_THRESHOLD_SECS: u64 = 300;
+
+/// Ringkasan sesi dan durasi fokus per tugas untuk hari berjalan.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct FocusTaskSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub task_title: String,
+    #[serde(default)]
+    pub sessions: u32,
+    #[serde(default)]
+    pub focus_secs: u64,
+}
+
+/// Prompt interaktif Pomodoro yang dipersistensikan bersama state timer.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PomodoroPrompt {
+    #[default]
+    None,
+    OfferBreak {
+        suggested: PomodoroMode,
+    },
+    ConfirmResume {
+        elapsed_secs: u64,
+        captured_remaining: u32,
+    },
+}
+
 /// Keadaan timer fokus / Pomodoro
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
 pub struct PomodoroState {
     pub mode: PomodoroMode,
     pub running: bool,
@@ -172,6 +203,21 @@ pub struct PomodoroState {
     /// Riwayat jumlah sesi selesai harian (maks 7 hari terakhir: `(YYYY-MM-DD, count)`).
     #[serde(default)]
     pub history: Vec<(String, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_task_title: Option<String>,
+    #[serde(default)]
+    pub focus_secs_today: u64,
+    #[serde(default)]
+    pub task_summaries_today: Vec<FocusTaskSummary>,
+    /// Riwayat durasi fokus harian dalam detik (maks 7 hari terakhir: `(YYYY-MM-DD, secs)`).
+    #[serde(default)]
+    pub focus_history: Vec<(String, u64)>,
+    #[serde(default)]
+    pub prompt: PomodoroPrompt,
+    #[serde(default)]
+    pub current_session_counted: bool,
 }
 
 impl Default for PomodoroState {
@@ -183,6 +229,13 @@ impl Default for PomodoroState {
             sessions_today: 0,
             last_date: String::new(),
             history: Vec::new(),
+            linked_task_id: None,
+            linked_task_title: None,
+            focus_secs_today: 0,
+            task_summaries_today: Vec::new(),
+            focus_history: Vec::new(),
+            prompt: PomodoroPrompt::None,
+            current_session_counted: false,
         }
     }
 }
@@ -192,12 +245,16 @@ impl PomodoroState {
         self.mode = mode;
         self.running = false;
         self.remaining_secs = mode.duration_secs();
+        self.prompt = PomodoroPrompt::None;
+        self.current_session_counted = false;
     }
 
     pub fn set_mode_with(&mut self, mode: PomodoroMode, focus_m: u32, break_m: u32) {
         self.mode = mode;
         self.running = false;
         self.remaining_secs = mode.duration_secs_custom(focus_m, break_m);
+        self.prompt = PomodoroPrompt::None;
+        self.current_session_counted = false;
     }
 
     pub fn toggle_run(&mut self) {
@@ -210,11 +267,25 @@ impl PomodoroState {
     pub fn reset(&mut self) {
         self.running = false;
         self.remaining_secs = self.mode.duration_secs();
+        self.prompt = PomodoroPrompt::None;
+        self.current_session_counted = false;
     }
 
     pub fn reset_with(&mut self, focus_m: u32, break_m: u32) {
         self.running = false;
         self.remaining_secs = self.mode.duration_secs_custom(focus_m, break_m);
+        self.prompt = PomodoroPrompt::None;
+        self.current_session_counted = false;
+    }
+
+    pub fn link_task(&mut self, id: impl Into<String>, title: impl Into<String>) {
+        self.linked_task_id = Some(id.into());
+        self.linked_task_title = Some(title.into());
+    }
+
+    pub fn unlink_task(&mut self) {
+        self.linked_task_id = None;
+        self.linked_task_title = None;
     }
 
     /// Majukan timer sebesar `elapsed_secs` dengan pengurangan terbatas.
@@ -224,11 +295,47 @@ impl PomodoroState {
             return false;
         }
         let step = elapsed_secs.min(u32::MAX as u64) as u32;
+        let credited = step.min(self.remaining_secs) as u64;
+        let summary_idx = if self.mode == PomodoroMode::Focus && credited > 0 {
+            self.focus_secs_today = self.focus_secs_today.saturating_add(credited);
+            let idx = if let Some(pos) = self
+                .task_summaries_today
+                .iter()
+                .position(|s| s.task_id == self.linked_task_id)
+            {
+                self.task_summaries_today[pos].focus_secs =
+                    self.task_summaries_today[pos].focus_secs.saturating_add(credited);
+                pos
+            } else {
+                self.task_summaries_today.push(FocusTaskSummary {
+                    task_id: self.linked_task_id.clone(),
+                    task_title: self.linked_task_title.clone().unwrap_or_default(),
+                    sessions: 0,
+                    focus_secs: credited,
+                });
+                self.task_summaries_today.len() - 1
+            };
+            Some(idx)
+        } else {
+            None
+        };
+
         self.remaining_secs = self.remaining_secs.saturating_sub(step);
         if self.remaining_secs == 0 {
             self.running = false;
-            if self.mode == PomodoroMode::Focus {
+            if self.mode == PomodoroMode::Focus && !self.current_session_counted {
                 self.sessions_today = self.sessions_today.saturating_add(1);
+                if let Some(idx) = summary_idx {
+                    self.task_summaries_today[idx].sessions =
+                        self.task_summaries_today[idx].sessions.saturating_add(1);
+                }
+                self.current_session_counted = true;
+                let suggested = if self.sessions_today % 4 == 0 {
+                    PomodoroMode::LongBreak
+                } else {
+                    PomodoroMode::ShortBreak
+                };
+                self.prompt = PomodoroPrompt::OfferBreak { suggested };
             }
             return true; // Completed
         }
@@ -239,8 +346,55 @@ impl PomodoroState {
         self.advance(1)
     }
 
+    pub fn accept_break(&mut self, focus_m: u32, break_m: u32) {
+        let PomodoroPrompt::OfferBreak { suggested } = self.prompt else {
+            return;
+        };
+        self.set_mode_with(suggested, focus_m, break_m);
+        self.running = true;
+    }
+
+    pub fn dismiss_prompt(&mut self) {
+        self.prompt = PomodoroPrompt::None;
+    }
+
+    pub fn enter_sleep_confirm(&mut self, elapsed_secs: u64) {
+        if self.running && elapsed_secs > 0 {
+            self.running = false;
+            self.prompt = PomodoroPrompt::ConfirmResume {
+                elapsed_secs,
+                captured_remaining: self.remaining_secs,
+            };
+        }
+    }
+
+    pub fn confirm_sleep_resume(&mut self) {
+        if let PomodoroPrompt::ConfirmResume {
+            captured_remaining, ..
+        } = self.prompt
+        {
+            self.remaining_secs = captured_remaining;
+            self.prompt = PomodoroPrompt::None;
+            self.running = true;
+        }
+    }
+
+    pub fn confirm_sleep_apply_elapsed(&mut self) -> bool {
+        let PomodoroPrompt::ConfirmResume {
+            elapsed_secs,
+            captured_remaining,
+        } = self.prompt
+        else {
+            return false;
+        };
+        self.prompt = PomodoroPrompt::None;
+        self.remaining_secs = captured_remaining;
+        self.running = true;
+        self.advance(elapsed_secs)
+    }
+
     /// Reset counter sesi harian saat tanggal kalender berganti sambil
-    /// mengarsipkan total sesi hari sebelumnya ke riwayat 7 hari.
+    /// mengarsipkan total sesi dan durasi fokus hari sebelumnya ke riwayat 7 hari.
     pub fn check_daily_reset(&mut self, today: &str) -> bool {
         if today.trim().is_empty() {
             return false;
@@ -255,7 +409,23 @@ impl PomodoroState {
                 let drop_n = self.history.len() - 7;
                 self.history.drain(0..drop_n);
             }
+            if let Some(entry) = self
+                .focus_history
+                .iter_mut()
+                .find(|(d, _)| d == &self.last_date)
+            {
+                entry.1 = self.focus_secs_today;
+            } else {
+                self.focus_history
+                    .push((self.last_date.clone(), self.focus_secs_today));
+            }
+            if self.focus_history.len() > 7 {
+                let drop_n = self.focus_history.len() - 7;
+                self.focus_history.drain(0..drop_n);
+            }
             self.sessions_today = 0;
+            self.focus_secs_today = 0;
+            self.task_summaries_today.clear();
             self.last_date = today.to_string();
             true
         } else if self.last_date.is_empty() {
@@ -264,6 +434,14 @@ impl PomodoroState {
         } else {
             false
         }
+    }
+
+    /// Progres target sesi fokus harian (`0.0..=1.0`). Target 0 menghasilkan `0.0`.
+    pub fn daily_progress(&self, target: u32) -> f32 {
+        if target == 0 {
+            return 0.0;
+        }
+        (self.sessions_today as f32 / target as f32).clamp(0.0, 1.0)
     }
 
     /// Total sesi fokus selesai dalam jendela 7 hari terakhir (termasuk hari ini).
@@ -918,5 +1096,257 @@ mod tests {
         p_sat.toggle_run();
         assert!(p_sat.advance(2_000));
         assert_eq!(p_sat.sessions_today, u32::MAX);
+    }
+
+    #[test]
+    fn pomodoro_legacy_json_migration() {
+        let legacy = r#"{
+            "mode": "Focus",
+            "running": false,
+            "remaining_secs": 1200,
+            "sessions_today": 2,
+            "last_date": "2026-12-19",
+            "history": [["2026-12-18", 3]]
+        }"#;
+        let p: PomodoroState = serde_json::from_str(legacy).unwrap();
+        assert_eq!(p.mode, PomodoroMode::Focus);
+        assert!(!p.running);
+        assert_eq!(p.remaining_secs, 1200);
+        assert_eq!(p.sessions_today, 2);
+        assert_eq!(p.last_date, "2026-12-19");
+        assert_eq!(p.history, vec![("2026-12-18".to_string(), 3)]);
+        assert!(p.linked_task_id.is_none());
+        assert!(p.linked_task_title.is_none());
+        assert_eq!(p.focus_secs_today, 0);
+        assert!(p.task_summaries_today.is_empty());
+        assert!(p.focus_history.is_empty());
+        assert_eq!(p.prompt, PomodoroPrompt::None);
+        assert!(!p.current_session_counted);
+
+        let empty: PomodoroState = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, PomodoroState::default());
+
+        let raw = serde_json::to_string(&p).unwrap();
+        assert!(!raw.contains("linked_task_id"));
+        assert!(!raw.contains("linked_task_title"));
+    }
+
+    #[test]
+    fn pomodoro_task_link_and_unlinked_crediting() {
+        let mut p = PomodoroState::default();
+        p.set_mode_with(PomodoroMode::Focus, 1, 1); // 60s
+        p.link_task("t-1", "Write core tests");
+        p.toggle_run();
+        assert!(!p.advance(25));
+        assert_eq!(p.focus_secs_today, 25);
+        assert_eq!(p.task_summaries_today.len(), 1);
+        assert_eq!(
+            p.task_summaries_today[0],
+            FocusTaskSummary {
+                task_id: Some("t-1".into()),
+                task_title: "Write core tests".into(),
+                sessions: 0,
+                focus_secs: 25,
+            }
+        );
+
+        // Overshoot capped at remaining_secs (35s)
+        assert!(p.advance(500));
+        assert_eq!(p.focus_secs_today, 60);
+        assert_eq!(p.sessions_today, 1);
+        assert_eq!(p.task_summaries_today[0].focus_secs, 60);
+        assert_eq!(p.task_summaries_today[0].sessions, 1);
+
+        // Unlinked session credits task_id: None entry
+        p.unlink_task();
+        p.set_mode_with(PomodoroMode::Focus, 1, 1);
+        p.toggle_run();
+        assert!(p.advance(60));
+        assert_eq!(p.focus_secs_today, 120);
+        assert_eq!(p.sessions_today, 2);
+        assert_eq!(p.task_summaries_today.len(), 2);
+        assert_eq!(p.task_summaries_today[1].task_id, None);
+        assert_eq!(p.task_summaries_today[1].task_title, "");
+        assert_eq!(p.task_summaries_today[1].focus_secs, 60);
+        assert_eq!(p.task_summaries_today[1].sessions, 1);
+    }
+
+    #[test]
+    fn pomodoro_pause_and_break_credit_zero_focus_secs() {
+        let mut p = PomodoroState::default();
+        p.link_task("t-1", "Deep work");
+        p.set_mode_with(PomodoroMode::Focus, 25, 5);
+        // Paused focus credits 0
+        assert!(!p.advance(300));
+        assert_eq!(p.focus_secs_today, 0);
+        assert!(p.task_summaries_today.is_empty());
+
+        // Running ShortBreak and LongBreak credit 0
+        for break_mode in [PomodoroMode::ShortBreak, PomodoroMode::LongBreak] {
+            p.set_mode_with(break_mode, 25, 5);
+            p.toggle_run();
+            assert!(p.advance(2_000));
+            assert_eq!(p.focus_secs_today, 0);
+            assert!(p.task_summaries_today.is_empty());
+            assert_eq!(p.sessions_today, 0);
+            assert_eq!(p.prompt, PomodoroPrompt::None);
+        }
+    }
+
+    #[test]
+    fn pomodoro_midnight_rollover_archives_focus_history_and_keeps_link() {
+        let mut p = PomodoroState::default();
+        p.last_date = "2026-12-10".into();
+        p.link_task("t-keep", "Ongoing task");
+        for day in 11..=18 {
+            p.sessions_today = day - 10;
+            p.focus_secs_today = (day - 10) as u64 * 1500;
+            p.task_summaries_today.push(FocusTaskSummary {
+                task_id: Some("t-keep".into()),
+                task_title: "Ongoing task".into(),
+                sessions: p.sessions_today,
+                focus_secs: p.focus_secs_today,
+            });
+            assert!(p.check_daily_reset(&format!("2026-12-{day:02}")));
+            assert_eq!(p.sessions_today, 0);
+            assert_eq!(p.focus_secs_today, 0);
+            assert!(p.task_summaries_today.is_empty());
+            assert_eq!(p.linked_task_id.as_deref(), Some("t-keep"));
+            assert_eq!(p.linked_task_title.as_deref(), Some("Ongoing task"));
+        }
+        assert_eq!(p.history.len(), 7);
+        assert_eq!(p.focus_history.len(), 7);
+        assert_eq!(p.focus_history[0], ("2026-12-11".to_string(), 2 * 1500));
+        assert_eq!(p.focus_history[6], ("2026-12-17".to_string(), 8 * 1500));
+
+        assert_eq!(p.daily_progress(0), 0.0);
+        p.sessions_today = 2;
+        assert!((p.daily_progress(4) - 0.5).abs() < f32::EPSILON);
+        p.sessions_today = 9;
+        assert_eq!(p.daily_progress(4), 1.0);
+    }
+
+    #[test]
+    fn pomodoro_offer_break_short_and_long_on_fourth_session() {
+        let mut p = PomodoroState::default();
+        for session in 1..=4 {
+            p.set_mode_with(PomodoroMode::Focus, 1, 5);
+            assert_eq!(p.prompt, PomodoroPrompt::None);
+            assert!(!p.current_session_counted);
+            p.toggle_run();
+            assert!(p.advance(60));
+            assert_eq!(p.sessions_today, session);
+            assert!(p.current_session_counted);
+            let expected = if session % 4 == 0 {
+                PomodoroMode::LongBreak
+            } else {
+                PomodoroMode::ShortBreak
+            };
+            assert_eq!(p.prompt, PomodoroPrompt::OfferBreak { suggested: expected });
+
+            if session == 2 {
+                p.dismiss_prompt();
+                assert_eq!(p.prompt, PomodoroPrompt::None);
+            } else {
+                p.accept_break(1, 5);
+                assert_eq!(p.mode, expected);
+                assert!(p.running);
+                assert_eq!(p.prompt, PomodoroPrompt::None);
+                assert!(!p.current_session_counted);
+                assert_eq!(p.remaining_secs, expected.duration_secs_custom(1, 5));
+            }
+        }
+    }
+
+    #[test]
+    fn pomodoro_confirm_sleep_resume_apply_and_dismiss() {
+        let mut p = PomodoroState::default();
+        p.link_task("t-sleep", "Reading docs");
+        p.set_mode_with(PomodoroMode::Focus, 25, 5); // 1500s
+        p.toggle_run();
+        assert!(!p.advance(100));
+        assert_eq!(p.remaining_secs, 1400);
+
+        // enter_sleep_confirm stops without advancing or counting
+        p.enter_sleep_confirm(600);
+        assert!(!p.running);
+        assert_eq!(p.remaining_secs, 1400);
+        assert_eq!(p.focus_secs_today, 100);
+        assert_eq!(p.sessions_today, 0);
+        assert_eq!(
+            p.prompt,
+            PomodoroPrompt::ConfirmResume {
+                elapsed_secs: 600,
+                captured_remaining: 1400,
+            }
+        );
+
+        // resume discards sleep gap
+        p.confirm_sleep_resume();
+        assert!(p.running);
+        assert_eq!(p.remaining_secs, 1400);
+        assert_eq!(p.focus_secs_today, 100);
+        assert_eq!(p.prompt, PomodoroPrompt::None);
+
+        // apply applies elapsed once
+        p.enter_sleep_confirm(500);
+        assert!(!p.confirm_sleep_apply_elapsed());
+        assert!(p.running);
+        assert_eq!(p.remaining_secs, 900);
+        assert_eq!(p.focus_secs_today, 600);
+        assert_eq!(p.prompt, PomodoroPrompt::None);
+
+        // dismiss clears prompt without auto-resuming
+        p.enter_sleep_confirm(SLEEP_GAP_THRESHOLD_SECS);
+        p.dismiss_prompt();
+        assert!(!p.running);
+        assert_eq!(p.remaining_secs, 900);
+        assert_eq!(p.prompt, PomodoroPrompt::None);
+        assert!(!p.confirm_sleep_apply_elapsed());
+
+        // apply completing a session counts once and offers break
+        p.toggle_run();
+        p.enter_sleep_confirm(2_000);
+        assert!(p.confirm_sleep_apply_elapsed());
+        assert!(!p.running);
+        assert_eq!(p.remaining_secs, 0);
+        assert_eq!(p.sessions_today, 1);
+        assert_eq!(p.focus_secs_today, 1500);
+        assert_eq!(
+            p.prompt,
+            PomodoroPrompt::OfferBreak {
+                suggested: PomodoroMode::ShortBreak
+            }
+        );
+    }
+
+    #[test]
+    fn pomodoro_no_double_count_across_serde_roundtrip() {
+        let mut p = PomodoroState::default();
+        p.link_task("t-rt", "Refactor");
+        p.set_mode_with(PomodoroMode::Focus, 1, 5);
+        p.toggle_run();
+        assert!(p.advance(60));
+        assert_eq!(p.sessions_today, 1);
+        assert!(p.current_session_counted);
+
+        let raw = serde_json::to_string(&p).unwrap();
+        let mut back: PomodoroState = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back, p);
+        assert!(!back.advance(60));
+        assert_eq!(back.sessions_today, 1);
+        assert_eq!(back.task_summaries_today[0].sessions, 1);
+
+        // Even if resumed right before 0 with current_session_counted already true
+        back.remaining_secs = 1;
+        back.running = true;
+        assert!(back.advance(5));
+        assert_eq!(back.sessions_today, 1);
+        assert_eq!(back.task_summaries_today[0].sessions, 1);
+
+        // reset clears prompt and current_session_counted
+        back.reset_with(1, 5);
+        assert_eq!(back.prompt, PomodoroPrompt::None);
+        assert!(!back.current_session_counted);
     }
 }

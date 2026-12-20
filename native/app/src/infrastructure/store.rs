@@ -91,12 +91,15 @@ pub(crate) fn wipe_in(dir: &std::path::Path) {
     for nama in [
         "settings.json",
         "tasks.json",
+        "reminder_history.json",
         "chat.json",
         "pomodoro.json",
         "notes.json",
         "water.json",
         "settings-export.json",
         "theme-preset.json",
+        "lyric_prefs.json",
+        "calendar_reminders.json",
         "secret.bin",
     ] {
         let _ = std::fs::remove_file(dir.join(nama));
@@ -124,12 +127,15 @@ mod tests {
         for nama in [
             "settings.json",
             "tasks.json",
+            "reminder_history.json",
             "chat.json",
             "pomodoro.json",
             "notes.json",
             "water.json",
             "settings-export.json",
             "theme-preset.json",
+            "lyric_prefs.json",
+            "calendar_reminders.json",
             "secret.bin",
         ] {
             std::fs::write(tmp.join(nama), b"{}").unwrap();
@@ -141,12 +147,15 @@ mod tests {
         for nama in [
             "settings.json",
             "tasks.json",
+            "reminder_history.json",
             "chat.json",
             "pomodoro.json",
             "notes.json",
             "water.json",
             "settings-export.json",
             "theme-preset.json",
+            "lyric_prefs.json",
+            "calendar_reminders.json",
             "secret.bin",
         ] {
             assert!(!tmp.join(nama).exists(), "{nama} harus terhapus");

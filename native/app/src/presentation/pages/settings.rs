@@ -240,6 +240,33 @@ impl Noktah {
                         .color(Color32::from_rgb(239, 68, 68)),
                     );
                 }
+                widgets::card_divider(ui);
+                widgets::row_desc(
+                    ui,
+                    i18n::t(lang, "settings.calendar_reminder"),
+                    i18n::t(lang, "settings.calendar_reminder_desc"),
+                    &theme,
+                    |ui| {
+                        let off_label = i18n::t(lang, "settings.calendar_reminder_off");
+                        for (label, minutes) in [
+                            (off_label, 0u32),
+                            ("5m", 5),
+                            ("10m", 10),
+                            ("15m", 15),
+                        ] {
+                            if widgets::chip_button(
+                                ui,
+                                label,
+                                self.settings.calendar_reminder_minutes == minutes,
+                                &theme,
+                            ) && self.settings.calendar_reminder_minutes != minutes
+                            {
+                                self.settings.calendar_reminder_minutes = minutes;
+                                self.touch_settings();
+                            }
+                        }
+                    },
+                );
             }
         });
 
@@ -759,6 +786,131 @@ impl Noktah {
         // duplikat yang membingungkan, jadi dihapus.
         ui.add_space(style::S2);
         self.draw_mini_row_settings(ui, lang, &theme);
+
+        // Kartu ringkas preferensi lirik khusus lagu yang sedang diputar (#51).
+        // Ditempatkan setelah `draw_mini_row_settings` agar posisi kontrol #31
+        // tidak bergeser saat lagu mulai/berhenti diputar.
+        ui.add_space(style::S2);
+        widgets::section(ui, i18n::t(lang, "music.offset_track_override"), &theme);
+        widgets::card_group(ui, |ui| {
+            let has_track = self.current_track_key().is_some();
+            if !has_track {
+                ui.label(style::cap(i18n::t(lang, "music.no_active_track"), theme.dim));
+            } else {
+                let prefs = self.current_track_prefs().cloned().unwrap_or_default();
+                let eff_offset = self.effective_lyric_offset_ms();
+                let offset_status = if prefs.offset_ms.is_some() {
+                    i18n::t(lang, "music.offset_track_override")
+                } else {
+                    i18n::t(lang, "music.offset_using_global")
+                };
+                let track_desc = format!(
+                    "{} — {} ({})",
+                    noktah_core::lyric_prefs::format_offset_ms(eff_offset),
+                    self.media.title,
+                    offset_status
+                );
+                widgets::row_desc(
+                    ui,
+                    i18n::t(lang, "music.offset"),
+                    &track_desc,
+                    &theme,
+                    |ui| {
+                        if prefs.offset_ms.is_some()
+                            && widgets::chip_button(
+                                ui,
+                                i18n::t(lang, "music.offset_reset"),
+                                false,
+                                &theme,
+                            )
+                        {
+                            self.reset_track_offset_ms();
+                        }
+                        if widgets::chip_button(ui, "+100ms", false, &theme) {
+                            self.set_track_offset_ms(eff_offset + 100);
+                        }
+                        if widgets::chip_button(ui, "−100ms", false, &theme) {
+                            self.set_track_offset_ms(eff_offset - 100);
+                        }
+                    },
+                );
+                widgets::card_divider(ui);
+                widgets::row_desc(
+                    ui,
+                    i18n::t(lang, "music.source"),
+                    prefs.source.label(lang),
+                    &theme,
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for src in noktah_core::lyric_prefs::LyricSource::ALL {
+                                if widgets::chip_button(
+                                    ui,
+                                    src.label(lang),
+                                    prefs.source == src,
+                                    &theme,
+                                ) {
+                                    self.set_track_lyric_source(src);
+                                }
+                            }
+                            if prefs.has_override()
+                                && widgets::chip_button(
+                                    ui,
+                                    i18n::t(lang, "settings.lyric_track_override_reset"),
+                                    false,
+                                    &theme,
+                                )
+                            {
+                                self.clear_track_lyric_override();
+                            }
+                        });
+                    },
+                );
+                widgets::card_divider(ui);
+                widgets::row_desc(
+                    ui,
+                    i18n::t(lang, "music.lrc_import"),
+                    prefs
+                        .local_lrc_path
+                        .as_deref()
+                        .unwrap_or_else(|| i18n::t(lang, "music.lrc_path_hint")),
+                    &theme,
+                    |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.local_lrc_path_input)
+                                .id(egui::Id::new("settings_local_lrc_path_input"))
+                                .hint_text(i18n::t(lang, "music.lrc_path_hint"))
+                                .desired_width(145.0),
+                        );
+                        if widgets::chip_button(
+                            ui,
+                            i18n::t(lang, "music.lrc_import"),
+                            false,
+                            &theme,
+                        ) {
+                            let trimmed = self.local_lrc_path_input.trim().to_string();
+                            if !trimmed.is_empty() {
+                                let _ = self.import_local_lrc_from_path(
+                                    std::path::Path::new(&trimmed),
+                                );
+                            }
+                        }
+                    },
+                );
+                widgets::card_divider(ui);
+                let mut allow_remote = prefs.allow_local_remote_enrich;
+                widgets::row_desc(
+                    ui,
+                    i18n::t(lang, "music.local_remote_enrich"),
+                    i18n::t(lang, "music.local_remote_enrich_desc"),
+                    &theme,
+                    |ui| {
+                        if widgets::toggle(ui, &mut allow_remote, &theme) {
+                            self.set_local_remote_enrich(allow_remote);
+                        }
+                    },
+                );
+            }
+        });
     }
 
     /// Menu Pengaturan Baris Compact / Minimized Notch (pilihan elemen yang tampil saat notch tertutup)
@@ -1108,6 +1260,26 @@ impl Noktah {
                 ));
             });
             widgets::card_divider(ui);
+            widgets::row(ui, i18n::t(lang, "focus.target"), &theme, |ui| {
+                let mut target = self.settings.daily_focus_target as f32;
+                ui.spacing_mut().slider_width = 150.0;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut target, 1.0..=20.0)
+                            .step_by(1.0)
+                            .show_value(false),
+                    )
+                    .changed()
+                {
+                    self.settings.daily_focus_target = target.round().clamp(1.0, 20.0) as u32;
+                    self.touch_settings();
+                }
+                ui.label(style::cap(
+                    format!("{}", self.settings.daily_focus_target),
+                    theme.faint,
+                ));
+            });
+            widgets::card_divider(ui);
             widgets::row_desc(
                 ui,
                 i18n::t(lang, "settings.focus_dnd"),
@@ -1123,20 +1295,46 @@ impl Noktah {
 
         widgets::section(ui, i18n::t(lang, "settings.section_activity"), &theme);
         widgets::card_group(ui, |ui| {
+            let focus_mins = self.pomodoro.focus_secs_today / 60;
+            let target = self.settings.daily_focus_target.max(1);
             let summary = if lang == noktah_core::Lang::Id {
                 format!(
-                    "{} sesi selesai hari ini · {} sesi dalam 7 hari terakhir",
+                    "{}/{} sesi hari ini · {} mnt fokus · {} sesi dalam 7 hari terakhir",
                     self.pomodoro.sessions_today,
+                    target,
+                    focus_mins,
                     self.pomodoro.weekly_total()
                 )
             } else {
                 format!(
-                    "{} sessions completed today · {} in last 7 days",
+                    "{}/{} sessions today · {}m focus · {} in last 7 days",
                     self.pomodoro.sessions_today,
+                    target,
+                    focus_mins,
                     self.pomodoro.weekly_total()
                 )
             };
             ui.label(style::cap(summary, theme.ink));
+            if !self.pomodoro.task_summaries_today.is_empty() {
+                widgets::card_divider(ui);
+                for entry in &self.pomodoro.task_summaries_today {
+                    let title = if entry.task_title.trim().is_empty() {
+                        i18n::t(lang, "focus.task_none")
+                    } else {
+                        entry.task_title.as_str()
+                    };
+                    let mins = entry.focus_secs / 60;
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Label::new(style::cap(title, theme.dim)).truncate());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(style::cap(
+                                format!("{}x · {}m", entry.sessions, mins),
+                                theme.faint,
+                            ));
+                        });
+                    });
+                }
+            }
         });
     }
 

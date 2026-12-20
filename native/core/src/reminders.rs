@@ -4,6 +4,74 @@
 //! selesai, punya waktu, dan belum pernah berbunyi.
 
 use crate::model::Todo;
+use serde::{Deserialize, Serialize};
+
+/// Batas maksimum entri riwayat pengingat yang disimpan secara lokal.
+pub const MAX_REMINDER_HISTORY: usize = 50;
+
+/// Hasil akhir atau kejadian pada satu siklus pengingat tugas.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ReminderOutcome {
+    #[default]
+    Triggered,
+    Snoozed,
+    Done,
+    MissedDnd,
+}
+
+/// Satu catatan riwayat pengingat yang disimpan di `reminder_history.json`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ReminderHistoryEntry {
+    pub task_id: String,
+    pub text: String,
+    pub due_at: i64,
+    pub triggered_at: i64,
+    #[serde(default)]
+    pub outcome: ReminderOutcome,
+}
+
+/// Menyisipkan entri riwayat terbaru di urutan paling depan dan membatasi ukuran ke `cap`.
+pub fn push_history(
+    history: &mut Vec<ReminderHistoryEntry>,
+    entry: ReminderHistoryEntry,
+    cap: usize,
+) {
+    if cap == 0 {
+        history.clear();
+        return;
+    }
+    history.insert(0, entry);
+    if history.len() > cap {
+        history.truncate(cap);
+    }
+}
+
+/// Menunda pengingat untuk tepat satu tugas terbuka sebanyak `minutes` menit dari `now_ms`.
+///
+/// Mengembalikan `false` jika tugas tidak ditemukan atau sudah selesai.
+pub fn snooze_task(todos: &mut [Todo], task_id: &str, minutes: i64, now_ms: i64) -> bool {
+    let Some(task) = todos.iter_mut().find(|t| t.id == task_id && !t.done) else {
+        return false;
+    };
+    let delta_ms = minutes.saturating_mul(60_000);
+    task.due_at = Some(now_ms.saturating_add(delta_ms));
+    task.notified_at = None;
+    true
+}
+
+/// Menandai tepat satu tugas sebagai selesai berdasarkan `task_id`.
+///
+/// Mengembalikan `false` jika tugas tidak ditemukan atau sudah selesai.
+pub fn complete_task(todos: &mut [Todo], task_id: &str) -> bool {
+    let Some(task) = todos.iter_mut().find(|t| t.id == task_id) else {
+        return false;
+    };
+    if task.done {
+        return false;
+    }
+    task.done = true;
+    true
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DueReminder {
@@ -267,5 +335,98 @@ mod tests {
         assert!(!has_pending_reminder(&todos[3]));
         assert!(!has_pending_reminder(&todos[4]));
         assert!(!has_pending_reminder(&todos[5]));
+    }
+
+    #[test]
+    fn snooze_task_hanya_mengubah_task_id_terbuka() {
+        let mut todos = vec![
+            tugas("a", Some(1_000), false, Some(1_500)),
+            tugas("b", Some(2_000), false, Some(2_500)),
+            tugas("done", Some(3_000), true, Some(3_500)),
+        ];
+
+        assert!(snooze_task(&mut todos, "a", 10, 10_000));
+        assert_eq!(todos[0].due_at, Some(10_000 + 10 * 60_000));
+        assert_eq!(todos[0].notified_at, None);
+
+        // Task lain tidak ikut berubah.
+        assert_eq!(todos[1].due_at, Some(2_000));
+        assert_eq!(todos[1].notified_at, Some(2_500));
+
+        // Task selesai dan ID tidak dikenal ditolak tanpa mutasi.
+        assert!(!snooze_task(&mut todos, "done", 5, 10_000));
+        assert_eq!(todos[2].due_at, Some(3_000));
+        assert_eq!(todos[2].notified_at, Some(3_500));
+        assert!(!snooze_task(&mut todos, "missing", 5, 10_000));
+    }
+
+    #[test]
+    fn complete_task_hanya_menandai_id_yang_diminta() {
+        let mut todos = vec![
+            tugas("a", Some(1_000), false, None),
+            tugas("b", Some(2_000), false, None),
+        ];
+
+        assert!(complete_task(&mut todos, "b"));
+        assert!(!todos[0].done);
+        assert!(todos[1].done);
+
+        // Mengulang pada tugas yang sudah selesai atau ID hilang mengembalikan false.
+        assert!(!complete_task(&mut todos, "b"));
+        assert!(!complete_task(&mut todos, "tidak-ada"));
+    }
+
+    #[test]
+    fn push_history_terbaru_di_depan_dan_dibatasi_cap() {
+        let mut history = Vec::new();
+        for i in 0..60i64 {
+            push_history(
+                &mut history,
+                ReminderHistoryEntry {
+                    task_id: format!("t{i}"),
+                    text: format!("Task {i}"),
+                    due_at: i * 1_000,
+                    triggered_at: i * 1_000 + 500,
+                    outcome: ReminderOutcome::Triggered,
+                },
+                MAX_REMINDER_HISTORY,
+            );
+        }
+
+        assert_eq!(history.len(), MAX_REMINDER_HISTORY);
+        assert_eq!(history[0].task_id, "t59");
+        assert_eq!(history[MAX_REMINDER_HISTORY - 1].task_id, "t10");
+
+        push_history(
+            &mut history,
+            ReminderHistoryEntry {
+                task_id: "zero".into(),
+                text: "Zero".into(),
+                due_at: 0,
+                triggered_at: 0,
+                outcome: ReminderOutcome::Done,
+            },
+            0,
+        );
+        assert!(history.is_empty());
+    }
+
+    #[test]
+    fn reminder_history_entry_serde_dan_default_outcome() {
+        let entry = ReminderHistoryEntry {
+            task_id: "t1".into(),
+            text: "Standup".into(),
+            due_at: 100_000,
+            triggered_at: 101_000,
+            outcome: ReminderOutcome::MissedDnd,
+        };
+        let raw = serde_json::to_string(&entry).expect("serialize");
+        let back: ReminderHistoryEntry = serde_json::from_str(&raw).expect("deserialize");
+        assert_eq!(back, entry);
+
+        // Backward-compatibility: field outcome yang hilang memakai default Triggered.
+        let legacy = r#"{"task_id":"t2","text":"Legacy","due_at":1,"triggered_at":2}"#;
+        let parsed: ReminderHistoryEntry = serde_json::from_str(legacy).expect("legacy parse");
+        assert_eq!(parsed.outcome, ReminderOutcome::Triggered);
     }
 }
