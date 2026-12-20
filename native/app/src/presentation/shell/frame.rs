@@ -371,22 +371,13 @@ impl Noktah {
         if pomo_elapsed >= Duration::from_secs(1) {
             let secs = pomo_elapsed.as_secs();
             self.last_pomodoro_tick += Duration::from_secs(secs);
-            if self.pomodoro.running {
-                let mut completed = false;
-                for _ in 0..secs.min(3600) {
-                    if self.pomodoro.tick() {
-                        completed = true;
-                        break;
-                    }
-                }
-                if completed {
-                    let msg = match self.pomodoro.mode {
-                        PomodoroMode::Focus => self.tr("focus.done_work"),
-                        _ => self.tr("focus.done_break"),
-                    };
-                    self.banner = Some((msg.to_string(), Instant::now()));
-                    self.save_pomodoro();
-                }
+            if self.pomodoro.running && self.pomodoro.advance(secs) {
+                let msg = match self.pomodoro.mode {
+                    PomodoroMode::Focus => self.tr("focus.done_work"),
+                    _ => self.tr("focus.done_break"),
+                };
+                self.banner = Some((msg.to_string(), Instant::now()));
+                self.save_pomodoro();
             }
         }
 
@@ -1176,5 +1167,137 @@ mod tests {
             app.pomodoro.remaining_secs <= 115,
             "tick multi-detik harus memajukan timer sebesar detik yang berlalu, bukan hanya 1 detik"
         );
+    }
+
+    #[test]
+    fn pomodoro_frame_gap_melebihi_satu_jam_akurat() {
+        let Some(backdated) = Instant::now().checked_sub(Duration::from_secs(4_200)) else {
+            return;
+        };
+        let ctx = egui::Context::default();
+        let hover = Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        app.settings.glass_effect = GlassEffect::Off;
+        app.settings.calendar_enabled = false;
+        app.settings.audio_hud_enabled = false;
+
+        app.pomodoro.set_mode_with(PomodoroMode::Focus, 90, 15);
+        app.pomodoro.toggle_run();
+        app.last_pomodoro_tick = backdated;
+
+        let _ = ctx.run(Default::default(), |ctx| {
+            app.update_frame(ctx);
+        });
+
+        assert!(
+            app.pomodoro.remaining_secs <= 1_200 && app.pomodoro.remaining_secs >= 1_195,
+            "sisa waktu setelah jeda 4200s pada sesi 5400s harus ~1200s, aktual {}",
+            app.pomodoro.remaining_secs
+        );
+        assert!(app.pomodoro.running);
+        assert!(app.banner.is_none());
+        assert_eq!(app.pomodoro.sessions_today, 0);
+    }
+
+    #[test]
+    fn pomodoro_frame_gap_melebihi_durasi_selesai_sekali_dan_matikan_dnd() {
+        let Some(backdated) = Instant::now().checked_sub(Duration::from_secs(5_500)) else {
+            return;
+        };
+        let ctx = egui::Context::default();
+        let hover = Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        app.settings.glass_effect = GlassEffect::Off;
+        app.settings.calendar_enabled = false;
+        app.settings.audio_hud_enabled = false;
+        app.settings.focus_dnd = true;
+
+        app.pomodoro.set_mode_with(PomodoroMode::Focus, 90, 15);
+        app.pomodoro.toggle_run();
+        assert!(app.is_focus_dnd_active());
+        app.last_pomodoro_tick = backdated;
+
+        let _ = ctx.run(Default::default(), |ctx| {
+            app.update_frame(ctx);
+        });
+
+        assert_eq!(app.pomodoro.remaining_secs, 0);
+        assert!(!app.pomodoro.running);
+        assert_eq!(app.pomodoro.sessions_today, 1);
+        assert!(app.banner.is_some());
+        assert!(!app.is_focus_dnd_active());
+
+        // Frame kedua dengan jeda besar lagi tidak boleh menggandakan sessions_today
+        app.last_pomodoro_tick = backdated;
+        let _ = ctx.run(Default::default(), |ctx| {
+            app.update_frame(ctx);
+        });
+        assert_eq!(app.pomodoro.sessions_today, 1);
+    }
+
+    #[test]
+    fn pomodoro_frame_gap_saat_paused_tetap_stabil() {
+        let Some(backdated) = Instant::now().checked_sub(Duration::from_secs(4_200)) else {
+            return;
+        };
+        let ctx = egui::Context::default();
+        let hover = Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        app.settings.glass_effect = GlassEffect::Off;
+        app.settings.calendar_enabled = false;
+        app.settings.audio_hud_enabled = false;
+
+        app.pomodoro.set_mode_with(PomodoroMode::Focus, 90, 15);
+        assert!(!app.pomodoro.running);
+        app.last_pomodoro_tick = backdated;
+
+        let _ = ctx.run(Default::default(), |ctx| {
+            app.update_frame(ctx);
+        });
+
+        assert_eq!(app.pomodoro.remaining_secs, 5_400);
+        assert!(!app.pomodoro.running);
+        assert_eq!(app.pomodoro.sessions_today, 0);
+        assert!(app.banner.is_none());
+        assert!(
+            app.last_pomodoro_tick.elapsed() < Duration::from_secs(5),
+            "last_pomodoro_tick harus tetap dimajukan saat pause agar resume tidak melompat mundur"
+        );
+    }
+
+    #[test]
+    fn pomodoro_frame_gap_nol_dan_3600_detik() {
+        let Some(backdated_3600) = Instant::now().checked_sub(Duration::from_secs(3_600)) else {
+            return;
+        };
+        let ctx = egui::Context::default();
+        let hover = Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        app.settings.glass_effect = GlassEffect::Off;
+        app.settings.calendar_enabled = false;
+        app.settings.audio_hud_enabled = false;
+
+        // Gap ~0s: tidak mengurangi waktu secara signifikan
+        app.pomodoro.set_mode_with(PomodoroMode::Focus, 90, 15);
+        app.pomodoro.toggle_run();
+        app.last_pomodoro_tick = Instant::now();
+        let _ = ctx.run(Default::default(), |ctx| {
+            app.update_frame(ctx);
+        });
+        assert_eq!(app.pomodoro.remaining_secs, 5_400);
+        assert!(app.pomodoro.running);
+
+        // Gap 3_600s: sisa ~1_800s
+        app.last_pomodoro_tick = backdated_3600;
+        let _ = ctx.run(Default::default(), |ctx| {
+            app.update_frame(ctx);
+        });
+        assert!(
+            app.pomodoro.remaining_secs <= 1_800 && app.pomodoro.remaining_secs >= 1_795,
+            "sisa waktu setelah jeda 3600s pada sesi 5400s harus ~1800s, aktual {}",
+            app.pomodoro.remaining_secs
+        );
+        assert!(app.pomodoro.running);
+        assert!(app.banner.is_none());
     }
 }

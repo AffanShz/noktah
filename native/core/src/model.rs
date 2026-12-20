@@ -217,18 +217,26 @@ impl PomodoroState {
         self.remaining_secs = self.mode.duration_secs_custom(focus_m, break_m);
     }
 
-    pub fn tick(&mut self) -> bool {
-        if self.running && self.remaining_secs > 0 {
-            self.remaining_secs -= 1;
-            if self.remaining_secs == 0 {
-                self.running = false;
-                if self.mode == PomodoroMode::Focus {
-                    self.sessions_today += 1;
-                }
-                return true; // Completed
+    /// Majukan timer sebesar `elapsed_secs` dengan pengurangan terbatas.
+    /// Mengembalikan `true` hanya saat sesi selesai pada pemanggilan ini.
+    pub fn advance(&mut self, elapsed_secs: u64) -> bool {
+        if !self.running || self.remaining_secs == 0 || elapsed_secs == 0 {
+            return false;
+        }
+        let step = elapsed_secs.min(u32::MAX as u64) as u32;
+        self.remaining_secs = self.remaining_secs.saturating_sub(step);
+        if self.remaining_secs == 0 {
+            self.running = false;
+            if self.mode == PomodoroMode::Focus {
+                self.sessions_today = self.sessions_today.saturating_add(1);
             }
+            return true; // Completed
         }
         false
+    }
+
+    pub fn tick(&mut self) -> bool {
+        self.advance(1)
     }
 
     /// Reset counter sesi harian saat tanggal kalender berganti sambil
@@ -833,5 +841,82 @@ mod tests {
             ..Default::default()
         };
         assert!(non_tile.into_custom_tile(500).is_none());
+    }
+
+    #[test]
+    fn pomodoro_advance_long_gaps_and_edge_cases() {
+        // advance(0) pada sesi berjalan: tidak berubah, kembalikan false
+        let mut p = PomodoroState::default();
+        p.set_mode_with(PomodoroMode::Focus, 90, 15);
+        p.toggle_run();
+        assert_eq!(p.remaining_secs, 5_400);
+        assert!(!p.advance(0));
+        assert_eq!(p.remaining_secs, 5_400);
+        assert!(p.running);
+        assert_eq!(p.sessions_today, 0);
+
+        // advance(3_600) pada sesi fokus 90 menit (5_400s) -> sisa 1_800s
+        assert!(!p.advance(3_600));
+        assert_eq!(p.remaining_secs, 1_800);
+        assert!(p.running);
+        assert_eq!(p.sessions_today, 0);
+
+        // advance(4_200) pada sesi fokus 90 menit baru (5_400s) -> sisa 1_200s
+        let mut p_long = PomodoroState::default();
+        p_long.set_mode_with(PomodoroMode::Focus, 90, 15);
+        p_long.toggle_run();
+        assert!(!p_long.advance(4_200));
+        assert_eq!(p_long.remaining_secs, 1_200);
+        assert!(p_long.running);
+        assert_eq!(p_long.sessions_today, 0);
+
+        // advance(6_000) (> durasi) pada sesi fokus -> selesai sekali, sessions_today == 1
+        assert!(p_long.advance(6_000));
+        assert_eq!(p_long.remaining_secs, 0);
+        assert!(!p_long.running);
+        assert_eq!(p_long.sessions_today, 1);
+
+        // Pemanggilan advance berulang setelah selesai tidak menambah sessions_today
+        assert!(!p_long.advance(1_000));
+        assert_eq!(p_long.remaining_secs, 0);
+        assert!(!p_long.running);
+        assert_eq!(p_long.sessions_today, 1);
+
+        // ShortBreak & LongBreak tidak menambah sessions_today saat selesai
+        for break_mode in [PomodoroMode::ShortBreak, PomodoroMode::LongBreak] {
+            let mut pb = PomodoroState::default();
+            pb.sessions_today = 2;
+            pb.set_mode_with(break_mode, 90, 15);
+            pb.toggle_run();
+            assert!(pb.advance(6_000));
+            assert_eq!(pb.remaining_secs, 0);
+            assert!(!pb.running);
+            assert_eq!(pb.sessions_today, 2);
+        }
+
+        // advance(u64::MAX) tidak overflow/panic dan saturasi ke 0
+        let mut p_max = PomodoroState::default();
+        p_max.set_mode_with(PomodoroMode::Focus, 90, 15);
+        p_max.toggle_run();
+        assert!(p_max.advance(u64::MAX));
+        assert_eq!(p_max.remaining_secs, 0);
+        assert!(!p_max.running);
+        assert_eq!(p_max.sessions_today, 1);
+
+        // State paused: advance(4_200) tidak mengubah remaining_secs dan kembalikan false
+        let mut p_paused = PomodoroState::default();
+        p_paused.set_mode_with(PomodoroMode::Focus, 90, 15);
+        assert!(!p_paused.running);
+        assert!(!p_paused.advance(4_200));
+        assert_eq!(p_paused.remaining_secs, 5_400);
+        assert_eq!(p_paused.sessions_today, 0);
+
+        // sessions_today saturasi di u32::MAX (tidak overflow)
+        let mut p_sat = PomodoroState::default();
+        p_sat.sessions_today = u32::MAX;
+        p_sat.set_mode_with(PomodoroMode::Focus, 25, 5);
+        p_sat.toggle_run();
+        assert!(p_sat.advance(2_000));
+        assert_eq!(p_sat.sessions_today, u32::MAX);
     }
 }
