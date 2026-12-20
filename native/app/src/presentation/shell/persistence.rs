@@ -136,6 +136,11 @@ impl Noktah {
         self.lyric_prefs_save_at = None;
     }
 
+    pub fn save_calendar_reminders(&mut self) {
+        let copy = self.calendar_reminders.clone();
+        self.save_json_async(crate::application::ports::files::CALENDAR_REMINDERS, &copy);
+    }
+
     #[allow(dead_code)]
     pub fn touch_lyric_prefs(&mut self) {
         self.persist_gen = self.persist_gen.wrapping_add(1);
@@ -373,6 +378,72 @@ impl Noktah {
                     crate::infrastructure::logger::info("reminders", "Task reminder triggered");
                     break;
                 }
+            }
+        }
+    }
+
+    pub fn check_calendar_reminders(&mut self, now_sec: i64) {
+        if !self.settings.calendar_enabled
+            || self.settings.calendar_reminder_minutes == 0
+            || self.is_focus_dnd_active()
+        {
+            return;
+        }
+
+        if self
+            .active_calendar_reminder
+            .as_ref()
+            .is_some_and(|(_, _, shown_at)| shown_at.elapsed().as_secs_f32() >= 4.0)
+        {
+            self.active_calendar_reminder = None;
+        }
+
+        self.calendar_reminder_queue.retain(|(key, _)| {
+            !self.calendar_reminders.notified.contains_key(key)
+                && self
+                    .calendar_events
+                    .iter()
+                    .any(|ev| ev.occurrence_key() == *key && now_sec < ev.end_or_default())
+        });
+
+        let active_key = self
+            .active_calendar_reminder
+            .as_ref()
+            .map(|(k, _, _)| k.as_str());
+        for ev in noktah_core::due_calendar_reminders(
+            &self.calendar_events,
+            &self.calendar_reminders,
+            now_sec,
+            self.settings.calendar_reminder_minutes,
+        ) {
+            let key = ev.occurrence_key();
+            if active_key != Some(key.as_str())
+                && !self.calendar_reminder_queue.iter().any(|(k, _)| k == &key)
+            {
+                let title = if ev.summary.is_empty() {
+                    self.tr("calendar.untitled")
+                } else {
+                    ev.summary.as_str()
+                };
+                let label = format!("{} ({})", title, ev.relative_time_label(now_sec, self.lang));
+                self.calendar_reminder_queue.push_back((key, label));
+            }
+        }
+
+        let task_reminder_showing = self
+            .active_reminder
+            .as_ref()
+            .is_some_and(|r| r.shown_at.elapsed().as_secs_f32() < 4.0);
+        if !task_reminder_showing && self.active_calendar_reminder.is_none() {
+            while let Some((key, label)) = self.calendar_reminder_queue.pop_front() {
+                if self.calendar_reminders.notified.contains_key(&key) {
+                    continue;
+                }
+                self.calendar_reminders.notified.insert(key.clone(), now_sec);
+                self.calendar_reminders.prune(now_sec, 7 * 86_400);
+                self.active_calendar_reminder = Some((key, label, Instant::now()));
+                self.save_calendar_reminders();
+                break;
             }
         }
     }
@@ -761,5 +832,171 @@ mod reminder_tests {
 
         // Even if queue or overdue task references a summarized item, do not spin at 16ms.
         assert!(app.next_wake(5_000) > Duration::from_millis(16));
+    }
+}
+
+#[cfg(test)]
+mod calendar_reminder_tests {
+    use super::*;
+    use crate::infrastructure::platform::Hover;
+    use eframe::egui;
+    use noktah_core::model::PomodoroMode;
+    use noktah_core::CalendarEvent;
+
+    fn new_test_app() -> Noktah {
+        let ctx = egui::Context::default();
+        let hover = Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover, &ctx);
+        app.settings.calendar_enabled = true;
+        app.settings.calendar_reminder_minutes = 5;
+        app
+    }
+
+    fn make_event(uid: &str, summary: &str, start_sec: i64, end_sec: i64) -> CalendarEvent {
+        CalendarEvent {
+            uid: uid.into(),
+            summary: summary.into(),
+            description: None,
+            location: None,
+            start_timestamp: start_sec,
+            end_timestamp: Some(end_sec),
+            all_day: false,
+            recurrence_unsupported: false,
+            recurrence_id: None,
+            meeting_url: None,
+        }
+    }
+
+    #[test]
+    fn closely_spaced_meetings_queued_sequentially_without_overwrite() {
+        let mut app = new_test_app();
+        let now = 10_000;
+        let ev1 = make_event("m1", "Standup", now + 180, now + 1_800);
+        let ev2 = make_event("m2", "Design Review", now + 240, now + 2_400);
+        app.calendar_events = vec![ev1.clone(), ev2.clone()];
+
+        app.check_calendar_reminders(now);
+        let title = app.tr("calendar.reminder_title");
+        let banner1 = app.effective_banner().expect("first meeting banner");
+        assert!(banner1.starts_with(&format!("{title}: Standup")));
+        assert!(banner1.ends_with("(+1)"));
+        assert!(app.calendar_reminders.notified.contains_key(&ev1.occurrence_key()));
+        assert!(!app.calendar_reminders.notified.contains_key(&ev2.occurrence_key()));
+        assert_eq!(app.calendar_reminder_queue.len(), 1);
+
+        // Calling again while first is active must not overwrite or mark second notified.
+        app.check_calendar_reminders(now + 1);
+        assert_eq!(
+            app.active_calendar_reminder.as_ref().map(|(k, _, _)| k.as_str()),
+            Some(ev1.occurrence_key().as_str())
+        );
+        assert!(!app.calendar_reminders.notified.contains_key(&ev2.occurrence_key()));
+
+        // Expire first and confirm second promotes cleanly without (+N).
+        if let Some((_, _, shown_at)) = app.active_calendar_reminder.as_mut() {
+            *shown_at = Instant::now()
+                .checked_sub(Duration::from_secs(5))
+                .expect("Instant supports subtracting 5s");
+        }
+        app.check_calendar_reminders(now + 5);
+        let banner2 = app.effective_banner().expect("second meeting banner");
+        assert!(banner2.starts_with(&format!("{title}: Design Review")));
+        assert!(!banner2.contains("(+"));
+        assert!(app.calendar_reminders.notified.contains_key(&ev2.occurrence_key()));
+        assert!(app.calendar_reminder_queue.is_empty());
+
+        app.dismiss_active_calendar_reminder();
+        app.check_calendar_reminders(now + 6);
+        assert!(app.active_calendar_reminder.is_none());
+        assert!(app.effective_banner().is_none());
+    }
+
+    #[test]
+    fn dnd_holds_calendar_reminders_and_skips_ended_events() {
+        let mut app = new_test_app();
+        app.settings.focus_dnd = true;
+        app.pomodoro.running = true;
+        app.pomodoro.mode = PomodoroMode::Focus;
+
+        let now = 20_000;
+        let ended_during_dnd = make_event("short", "Quick Sync", now + 60, now + 300);
+        let still_active = make_event("long", "Deep Dive", now + 120, now + 3_600);
+        app.calendar_events = vec![ended_during_dnd.clone(), still_active.clone()];
+
+        // During DND: nothing shown, nothing queued, nothing marked notified.
+        app.check_calendar_reminders(now);
+        assert!(app.active_calendar_reminder.is_none());
+        assert!(app.calendar_reminder_queue.is_empty());
+        assert!(app.calendar_reminders.notified.is_empty());
+
+        // End DND after short meeting ended but while long meeting is still ongoing.
+        app.pomodoro.running = false;
+        app.check_calendar_reminders(now + 600);
+        assert!(!app
+            .calendar_reminders
+            .notified
+            .contains_key(&ended_during_dnd.occurrence_key()));
+        assert!(app
+            .calendar_reminders
+            .notified
+            .contains_key(&still_active.occurrence_key()));
+        let banner = app.effective_banner().expect("ongoing event banner");
+        assert!(banner.contains("Deep Dive"));
+        assert!(!banner.contains("Quick Sync"));
+    }
+
+    #[test]
+    fn calendar_reminders_restart_round_trip_reschedule_and_cancel() {
+        let mut app = new_test_app();
+        let now = 30_000;
+        let ev = make_event("recurring-1", "Sync", now + 180, now + 1_800);
+        app.calendar_events = vec![ev.clone()];
+
+        app.check_calendar_reminders(now);
+        assert!(app.calendar_reminders.notified.contains_key(&ev.occurrence_key()));
+
+        // Persist and reload calendar_reminders.json into a fresh instance.
+        let json = serde_json::to_string(&app.calendar_reminders).expect("serialize");
+        let mut reloaded = new_test_app();
+        reloaded.calendar_reminders = serde_json::from_str(&json).expect("deserialize");
+        reloaded.calendar_events = vec![ev.clone()];
+
+        // Same occurrence must not re-fire.
+        reloaded.check_calendar_reminders(now + 30);
+        assert!(reloaded.active_calendar_reminder.is_none());
+
+        // Rescheduled occurrence (new start_timestamp) MUST fire.
+        let rescheduled = make_event("recurring-1", "Sync", now + 240, now + 2_000);
+        reloaded.calendar_events = vec![rescheduled.clone()];
+        reloaded.check_calendar_reminders(now + 35);
+        assert_eq!(
+            reloaded.active_calendar_reminder.as_ref().map(|(k, _, _)| k.as_str()),
+            Some(rescheduled.occurrence_key().as_str())
+        );
+
+        // Cancelled event removed from calendar_events must not fire.
+        reloaded.dismiss_active_calendar_reminder();
+        let cancelled = make_event("cancelled-1", "Cancelled", now + 200, now + 1_000);
+        reloaded.calendar_reminder_queue.push_back((
+            cancelled.occurrence_key(),
+            "Cancelled (in 3 min)".into(),
+        ));
+        reloaded.calendar_events.clear();
+        reloaded.check_calendar_reminders(now + 40);
+        assert!(reloaded.active_calendar_reminder.is_none());
+        assert!(reloaded.calendar_reminder_queue.is_empty());
+    }
+
+    #[test]
+    fn zero_lead_minutes_disables_calendar_reminders() {
+        let mut app = new_test_app();
+        app.settings.calendar_reminder_minutes = 0;
+        let now = 40_000;
+        app.calendar_events = vec![make_event("m1", "Standup", now + 60, now + 1_800)];
+
+        app.check_calendar_reminders(now);
+        assert!(app.active_calendar_reminder.is_none());
+        assert!(app.calendar_reminder_queue.is_empty());
+        assert!(app.calendar_reminders.notified.is_empty());
     }
 }

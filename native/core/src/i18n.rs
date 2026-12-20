@@ -52,6 +52,8 @@ pub const STRINGS: &[(&str, &str, &str)] = &[
     ("calendar.untitled", "Acara Tanpa Judul", "Untitled Event"),
     ("calendar.ongoing", "Sedang berlangsung", "Ongoing"),
     ("calendar.ended", "Selesai", "Ended"),
+    ("calendar.join", "Gabung", "Join"),
+    ("calendar.reminder_title", "Rapat", "Meeting"),
     //
     // Kuota Antigravity di Beranda. Kunci berakhiran `.err.` adalah **kunci
     // sebab**, bukan kalimat siap pakai: lapisan data (`quota.rs`) tidak tahu
@@ -375,6 +377,9 @@ pub const STRINGS: &[(&str, &str, &str)] = &[
     ("settings.monitor_mode", "Penempatan Layar", "Screen Placement"),
     ("settings.calendar_enabled", "Kalender .ics Lokal", "Local .ics Calendar"),
     ("settings.calendar_enabled_desc", "Tampilkan agenda rapat lokal dari berkas .ics di halaman Home", "Show local meeting agenda from .ics file on Home page"),
+    ("settings.calendar_reminder", "Pengingat rapat", "Meeting reminder"),
+    ("settings.calendar_reminder_desc", "Menit sebelum rapat dimulai (Mati untuk nonaktif)", "Minutes before meeting starts (Off to disable)"),
+    ("settings.calendar_reminder_off", "Mati", "Off"),
     ("settings.file_shelf", "Rak Berkas (Drop Shelf)", "File Drop Shelf"),
     ("settings.file_shelf_desc", "Tampung berkas sementara saat di-drag ke area notch", "Hold temporary files when dragged onto the notch"),
     ("settings.audio_hud", "HUD Perangkat Audio", "Audio Device HUD"),

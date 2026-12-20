@@ -240,6 +240,33 @@ impl Noktah {
                         .color(Color32::from_rgb(239, 68, 68)),
                     );
                 }
+                widgets::card_divider(ui);
+                widgets::row_desc(
+                    ui,
+                    i18n::t(lang, "settings.calendar_reminder"),
+                    i18n::t(lang, "settings.calendar_reminder_desc"),
+                    &theme,
+                    |ui| {
+                        let off_label = i18n::t(lang, "settings.calendar_reminder_off");
+                        for (label, minutes) in [
+                            (off_label, 0u32),
+                            ("5m", 5),
+                            ("10m", 10),
+                            ("15m", 15),
+                        ] {
+                            if widgets::chip_button(
+                                ui,
+                                label,
+                                self.settings.calendar_reminder_minutes == minutes,
+                                &theme,
+                            ) && self.settings.calendar_reminder_minutes != minutes
+                            {
+                                self.settings.calendar_reminder_minutes = minutes;
+                                self.touch_settings();
+                            }
+                        }
+                    },
+                );
             }
         });
 

@@ -230,6 +230,9 @@ pub struct Noktah {
     pub last_calendar_check: Instant,
     pub(crate) calendar_worker: crate::infrastructure::calendar_worker::CalendarHandle,
     pub(crate) calendar_debounce_at: Option<Instant>,
+    pub calendar_reminders: noktah_core::CalendarReminderState,
+    pub calendar_reminder_queue: VecDeque<(String, String)>,
+    pub active_calendar_reminder: Option<(String, String, Instant)>,
     pub file_shelf: Vec<crate::presentation::widgets::ShelfFile>,
     pub last_audio_dev_name: Option<String>,
     pub custom_tiles: noktah_core::TileStore,
@@ -709,24 +712,47 @@ impl Noktah {
         }
     }
 
-    /// Banner efektif untuk ditampilkan: memprioritaskan pengingat aktif
-    /// agar toast lain yang tidak terkait tidak menimpanya.
+    /// Teks banner pengingat rapat kalender aktif jika masih dalam jendela tampil `< 4.0s`,
+    /// dilengkapi sufiks `(+N)` bila masih ada pengingat rapat lain yang mengantre.
+    pub fn active_calendar_reminder_banner(&self) -> Option<String> {
+        let (_, msg, shown_at) = self.active_calendar_reminder.as_ref()?;
+        if shown_at.elapsed().as_secs_f32() >= 4.0 {
+            return None;
+        }
+        let base = format!("{}: {}", self.tr("calendar.reminder_title"), msg);
+        if self.calendar_reminder_queue.is_empty() {
+            Some(base)
+        } else {
+            Some(format!("{} (+{})", base, self.calendar_reminder_queue.len()))
+        }
+    }
+
+    /// Banner efektif untuk ditampilkan: memprioritaskan pengingat tugas aktif,
+    /// lalu pengingat rapat kalender aktif, agar toast lain tidak menimpanya.
     pub fn effective_banner(&self) -> Option<String> {
-        self.active_reminder_banner().or_else(|| {
-            self.banner.as_ref().and_then(|(msg, at)| {
-                if at.elapsed().as_secs_f32() < 4.0 {
-                    Some(msg.clone())
-                } else {
-                    None
-                }
+        self.active_reminder_banner()
+            .or_else(|| self.active_calendar_reminder_banner())
+            .or_else(|| {
+                self.banner.as_ref().and_then(|(msg, at)| {
+                    if at.elapsed().as_secs_f32() < 4.0 {
+                        Some(msg.clone())
+                    } else {
+                        None
+                    }
+                })
             })
-        })
     }
 
     /// Menutup pengingat aktif sehingga item antrean berikutnya segera dipromosikan
     /// pada pemanggilan `check_reminders` berikutnya.
     pub fn dismiss_active_reminder(&mut self) {
         self.active_reminder = None;
+    }
+
+    /// Menutup pengingat rapat kalender aktif sehingga item antrean berikutnya
+    /// segera dipromosikan pada pemanggilan `check_calendar_reminders` berikutnya.
+    pub fn dismiss_active_calendar_reminder(&mut self) {
+        self.active_calendar_reminder = None;
     }
 
     /// Menyelesaikan permintaan izin terdepan pada antrean FIFO dan mempromosikan
@@ -792,6 +818,8 @@ impl Noktah {
             self.calendar_error = None;
             self.calendar_path = self.settings.calendar_ics_path.clone();
             self.calendar_debounce_at = None;
+            self.calendar_reminder_queue.clear();
+            self.active_calendar_reminder = None;
         } else if old_enabled && new_path == old_path {
             self.calendar_path = self.settings.calendar_ics_path.clone();
         } else {
@@ -824,6 +852,9 @@ impl Noktah {
         let pomodoro: PomodoroState = store::load("pomodoro.json");
         let lyric_prefs: LyricPrefsStore =
             store::load(crate::application::ports::files::LYRIC_PREFS);
+        let mut calendar_reminders: noktah_core::CalendarReminderState =
+            store::load(crate::application::ports::files::CALENDAR_REMINDERS);
+        calendar_reminders.prune(chrono::Local::now().timestamp(), 7 * 86_400);
         let (is_charging, battery_pct) = crate::infrastructure::os::power_status();
         let pill_w = settings.mini_width(false, false);
         let lyrics_enabled = settings.lyrics_enabled;
@@ -977,6 +1008,9 @@ impl Noktah {
                 .unwrap_or_else(Instant::now),
             calendar_worker: crate::infrastructure::calendar_worker::spawn(ctx.clone()),
             calendar_debounce_at: None,
+            calendar_reminders,
+            calendar_reminder_queue: VecDeque::new(),
+            active_calendar_reminder: None,
             file_shelf: Vec::new(),
             last_audio_dev_name: None,
             custom_tiles: noktah_core::TileStore::default(),
@@ -1137,6 +1171,9 @@ impl Noktah {
                 .unwrap_or_else(Instant::now),
             calendar_worker: crate::infrastructure::calendar_worker::CalendarHandle::dummy(),
             calendar_debounce_at: None,
+            calendar_reminders: noktah_core::CalendarReminderState::default(),
+            calendar_reminder_queue: VecDeque::new(),
+            active_calendar_reminder: None,
             file_shelf: Vec::new(),
             last_audio_dev_name: None,
             custom_tiles: noktah_core::TileStore::default(),

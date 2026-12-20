@@ -149,18 +149,29 @@ impl Noktah {
             .as_ref()
             .map(|r| r.shown_at.elapsed().as_secs_f32() < 4.0)
             .unwrap_or(false);
+        let active_calendar_reminder_showing = self
+            .active_calendar_reminder
+            .as_ref()
+            .map(|(_, _, at)| at.elapsed().as_secs_f32() < 4.0)
+            .unwrap_or(false);
         let banner_showing = self
             .banner
             .as_ref()
             .map(|(_, at)| at.elapsed().as_secs_f32() < 4.0)
             .unwrap_or(false);
-        if active_reminder_showing || banner_showing {
+        if active_reminder_showing || active_calendar_reminder_showing || banner_showing {
             return Duration::from_millis(32);
         }
-        if !active_reminder_showing
+        if (!active_reminder_showing
             && !self.reminder_queue.is_empty()
             && self.pending_dnd_summary.is_empty()
-            && !self.is_focus_dnd_active()
+            && !self.is_focus_dnd_active())
+            || (!active_reminder_showing
+                && !active_calendar_reminder_showing
+                && !self.calendar_reminder_queue.is_empty()
+                && self.settings.calendar_enabled
+                && self.settings.calendar_reminder_minutes > 0
+                && !self.is_focus_dnd_active())
         {
             return Duration::from_millis(16);
         }
@@ -251,6 +262,19 @@ impl Noktah {
                     }
                 } else if !self.pending_dnd_summary.contains(&next.task.id) {
                     tunggu = Duration::from_millis(16);
+                }
+            }
+            if self.settings.calendar_enabled && self.settings.calendar_reminder_minutes > 0 {
+                if let Some(wait_ms) = noktah_core::next_calendar_reminder_wait_ms(
+                    &self.calendar_events,
+                    &self.calendar_reminders,
+                    now_ms / 1_000,
+                    self.settings.calendar_reminder_minutes,
+                ) {
+                    let d = Duration::from_millis(wait_ms.max(16));
+                    if d < tunggu {
+                        tunggu = d;
+                    }
                 }
             }
         }
@@ -886,6 +910,7 @@ impl Noktah {
         }
 
         self.check_reminders(now_ms);
+        self.check_calendar_reminders(chrono::Local::now().timestamp());
         self.flush_saves(now);
         if self.banner.as_ref().map(|(_, at)| at.elapsed().as_secs_f32() >= 4.0).unwrap_or(false) {
             self.banner = None;

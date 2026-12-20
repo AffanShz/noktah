@@ -231,6 +231,8 @@ impl Noktah {
         let day_pct = format::day_progress_pct(now_local.hour(), now_local.minute());
         let teks_x = art_rect.right() + style::S2;
         let teks_w = (rect.right() - TRIO_W - style::S2 - teks_x).max(40.0);
+        let mut cal_meeting_url: Option<String> = None;
+        let mut cal_domain: Option<String> = None;
         let (judul, sub, ketiga) = if ada {
             let judul = if self.media.title.is_empty() {
                 self.tr("music.untitled").to_string()
@@ -273,6 +275,14 @@ impl Noktah {
                     } else {
                         &first.summary
                     };
+                    let valid_url = first
+                        .meeting_url
+                        .as_deref()
+                        .and_then(noktah_core::validate_https_meeting_url);
+                    cal_domain = valid_url
+                        .as_deref()
+                        .and_then(noktah_core::meeting_url_domain);
+                    cal_meeting_url = valid_url;
                     cal_sub = Some(format!(
                         "📅 {} ({})",
                         title,
@@ -360,11 +370,85 @@ impl Noktah {
 
         // Klik di mana saja pada area lagu membuka halaman Musik — jalur
         // pintas ke lirik tanpa tombol tambahan yang memakan lebar.
+        // Area tombol Gabung/Join rapat dikecualikan agar tidak membuka Musik.
+        let join_rect = cal_meeting_url.as_ref().map(|_| {
+            let label = self.tr("calendar.join");
+            let font = egui::FontId::proportional(style::T_MICRO);
+            let galley = ui
+                .painter()
+                .layout_no_wrap(label.to_string(), font, theme.ink);
+            let chip_w = (galley.size().x + 14.0).min(teks_w);
+            let chip_h = 18.0;
+            let chip_y = (atas + 47.0).min(rect.bottom() - chip_h - 3.0);
+            Rect::from_min_size(egui::pos2(teks_x, chip_y), egui::vec2(chip_w, chip_h))
+        });
+
         let klik = Rect::from_min_max(art_rect.min, egui::pos2(trio.left() - style::S2, rect.bottom()));
-        if ui
-            .interact(klik, egui::Id::new("home_buka_musik"), Sense::click())
-            .clicked()
-        {
+        let klik_resp = ui.interact(klik, egui::Id::new("home_buka_musik"), Sense::click());
+
+        let mut join_clicked = false;
+        if let (Some(url), Some(jr)) = (cal_meeting_url.as_deref(), join_rect) {
+            let join_resp =
+                ui.interact(jr, egui::Id::new("home_calendar_join"), Sense::click());
+            let fill_alpha = if join_resp.hovered() { 96 } else { 56 };
+            ui.painter().rect_filled(
+                jr,
+                Rounding::same(style::R_CONTROL),
+                Color32::from_rgba_unmultiplied(
+                    theme.accent.r(),
+                    theme.accent.g(),
+                    theme.accent.b(),
+                    fill_alpha,
+                ),
+            );
+            ui.painter().rect_stroke(
+                jr,
+                Rounding::same(style::R_CONTROL),
+                Stroke::new(
+                    0.8,
+                    Color32::from_rgba_unmultiplied(
+                        theme.accent.r(),
+                        theme.accent.g(),
+                        theme.accent.b(),
+                        140,
+                    ),
+                ),
+            );
+            ui.painter().text(
+                jr.center(),
+                egui::Align2::CENTER_CENTER,
+                self.tr("calendar.join"),
+                egui::FontId::proportional(style::T_MICRO),
+                theme.ink,
+            );
+            if join_resp.clicked() {
+                join_clicked = true;
+                if let Some(safe_url) = noktah_core::validate_https_meeting_url(url) {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(&safe_url));
+                }
+            }
+            if let Some(domain) = cal_domain.as_deref() {
+                let dom_x = jr.right() + style::S1;
+                let dom_w = (teks_x + teks_w - dom_x).max(0.0);
+                if dom_w > 16.0 {
+                    let dom_txt = widgets::ellipsis_sized(ui, domain, dom_w, style::T_MICRO);
+                    ui.painter().text(
+                        egui::pos2(dom_x, jr.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        dom_txt,
+                        egui::FontId::proportional(style::T_MICRO),
+                        theme.faint,
+                    );
+                }
+            }
+        }
+
+        let pointer_on_join = join_rect.is_some_and(|jr| {
+            klik_resp
+                .interact_pointer_pos()
+                .is_some_and(|pos| jr.contains(pos))
+        });
+        if !join_clicked && !pointer_on_join && klik_resp.clicked() {
             self.current_page = NotchPage::Music;
         }
 
