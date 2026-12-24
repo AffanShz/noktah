@@ -373,6 +373,7 @@ impl Noktah {
                                     egui::FontId::proportional(style::T_TITLE_LG),
                                     theme.ink,
                                     meta_w,
+                                    self.reduce_motion,
                                 );
                                 let artis = widgets::ellipsis_sized(ui, &self.media.artist, meta_w, style::T_SUBTITLE);
                                 ui.label(style::subtitle(artis, theme.dim));

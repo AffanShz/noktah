@@ -409,6 +409,7 @@ mod tests {
                 font.clone(),
                 color,
                 200.0,
+                false,
             );
             assert_eq!(resp_short.rect.width(), 200.0);
 
@@ -419,6 +420,7 @@ mod tests {
                 font,
                 color,
                 100.0,
+                false,
             );
             assert_eq!(resp_long.rect.width(), 100.0);
         });

@@ -304,7 +304,17 @@ impl Noktah {
 
         // ---- Kolom input (`.field` 32 px, radius 14) ----
         const FIELD_H: f32 = 32.0;
+        let show_shelf = self.settings.file_shelf_enabled && !self.file_shelf.is_empty();
+        let prev_gap_y = ui.spacing().item_spacing.y;
+        if show_shelf {
+            // Jaga total tinggi rak + jarak atas/bawah <= 24 px (2 + 20 + 2)
+            // supaya minimal satu baris tugas penuh (30 px) muat di atas y=132.
+            ui.spacing_mut().item_spacing.y = 2.0;
+        }
         let (rect, _) = ui.allocate_exact_size(egui::vec2(area.width(), FIELD_H), Sense::hover());
+        if show_shelf {
+            ui.spacing_mut().item_spacing.y = prev_gap_y;
+        }
         ui.painter()
             .rect_filled(rect, Rounding::same(style::R_CONTROL), theme.surface);
 
@@ -345,12 +355,20 @@ impl Noktah {
             }
         }
 
-        if self.settings.file_shelf_enabled && !self.file_shelf.is_empty() {
-            widgets::render_drop_shelf(ui, &mut self.file_shelf, &theme, theme.accent);
-            ui.add_space(4.0);
+        if show_shelf {
+            let prev_gap_y = ui.spacing().item_spacing.y;
+            ui.spacing_mut().item_spacing.y = 2.0;
+            widgets::render_drop_shelf(
+                ui,
+                &mut self.file_shelf,
+                &theme,
+                theme.accent,
+                self.lang,
+            );
+            ui.spacing_mut().item_spacing.y = prev_gap_y;
+        } else {
+            ui.add_space(style::S1);
         }
-
-        ui.add_space(style::S1);
 
         // ---- Daftar (`.tlist li` 30 px, garis bawah 0.5) ----
         let list_h = (area.bottom() - ui.cursor().top()).max(0.0);

@@ -40,6 +40,8 @@ mod layout_test;
 
 #[cfg(test)]
 mod page_fit_test;
+#[cfg(test)]
+mod shelf_fit_test;
 
 use eframe::egui;
 use eframe::glow::HasContext;
