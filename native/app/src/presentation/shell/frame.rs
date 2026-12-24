@@ -63,7 +63,11 @@ impl Noktah {
         if banner_active {
             340.0
         } else if peek && media_in_mini {
-            self.settings.mini_width(true, true)
+            if self.settings.mini_lyrics && self.has_lyrics() {
+                self.settings.mini_width(true, true)
+            } else {
+                crate::presentation::mini::PEEK_NO_LYRICS_W
+            }
         } else if media_in_mini {
             self.settings.mini_width(true, self.has_lyrics())
         } else if self.agent.active && self.settings.mini_agent {
@@ -127,6 +131,41 @@ impl Noktah {
     /// Selama bentuk masih bergerak, hasilnya nol: frame berikutnya diminta
     /// secepat vsync, bukan lewat timer.
     pub(crate) fn next_wake(&self, now_ms: i64) -> Duration {
+        let hover_wake = if !self.suppress_hover && !self.hovered {
+            self.hover_since.map(|since| {
+                let jeda = self.hover_delay();
+                jeda.saturating_sub(since.elapsed())
+                    .max(Duration::from_millis(1))
+            })
+        } else {
+            None
+        };
+        let wake = self.next_wake_base(now_ms);
+        match hover_wake {
+            Some(hw) => wake.min(hw),
+            None => wake,
+        }
+    }
+
+    /// Jeda sebelum hover membuka panel. Saat geser notch aktif jedanya minimal
+    /// `HOVER_DELAY_GESER_MS`, supaya pengguna sempat menekan lalu menyeret pill.
+    pub(crate) fn hover_delay(&self) -> Duration {
+        const HOVER_DELAY_GESER_MS: u32 = 450;
+        let ms = if self.settings.notch_move_enabled {
+            self.settings.hover_delay_ms.max(HOVER_DELAY_GESER_MS)
+        } else {
+            self.settings.hover_delay_ms
+        };
+        Duration::from_millis(ms as u64)
+    }
+
+    fn next_wake_base(&self, now_ms: i64) -> Duration {
+        if !matches!(
+            self.notch_drag,
+            crate::infrastructure::platform::NotchDragPhase::Idle
+        ) {
+            return Duration::ZERO;
+        }
         if !self.open.settled()
             || !self.open_h.settled()
             || !self.pill.settled()
@@ -134,6 +173,7 @@ impl Noktah {
             || !self.scrubber_expand.settled()
             || !self.dock_open.settled()
             || !self.lyrics_anim.settled()
+            || !self.lyrics_full_anim.settled()
             || self.lyric_line_animating()
         {
             return Duration::ZERO;
@@ -189,19 +229,30 @@ impl Noktah {
         }
         // Maskot idle atau agent aktif butuh ~30 fps untuk breathing & gaze tracking,
         // namun hanya saat maskot terlihat atau saat menunggu persetujuan izin.
+        // Saat reduce_motion aktif, lewati jadwal 16/32 ms untuk gerak maskot;
+        // timer teks ToolRunning tetap disegarkan tiap 500 ms.
         if let noktah_core::model::AgentStatus::AwaitingApproval(_) = self.agent.status {
-            return Duration::from_millis(16); // 60fps untuk bouncy mascot hop
+            if !self.reduce_motion {
+                return Duration::from_millis(16); // 60fps untuk bouncy mascot hop
+            }
         }
         if self.mascot_visible() && (!self.show_media_in_mini() || self.agent.active) {
             if let noktah_core::model::AgentStatus::ToolRunning { .. } = self.agent.status {
-                return Duration::from_millis(32); // 30fps untuk animasi komet & timer
+                return if self.reduce_motion {
+                    Duration::from_millis(500) // timer teks agent tetap jalan
+                } else {
+                    Duration::from_millis(32) // 30fps untuk animasi komet & timer
+                };
             }
-            if self.mascot.is_sleeping {
-                return Duration::from_millis(500);
+            if !self.reduce_motion {
+                if self.mascot.is_sleeping {
+                    return Duration::from_millis(500);
+                }
+                return Duration::from_millis(32); // 30fps untuk breathing & gaze tracking mascot
             }
-            return Duration::from_millis(32); // 30fps untuk breathing & gaze tracking mascot
         }
-        if (self.mascot_visible() || self.agent.active)
+        if !self.reduce_motion
+            && (self.mascot_visible() || self.agent.active)
             && (self.mascot.dizzy_timer > 0.0 || !self.mascot.squish.settled())
         {
             return Duration::from_millis(16);
@@ -516,6 +567,7 @@ impl Noktah {
         } else {
             MORPH_MINIMAL_OUT
         });
+        self.mascot.reduce_motion = self.reduce_motion;
         if self.reduce_motion {
             self.minimal_mix.snap();
         } else {
@@ -562,18 +614,102 @@ impl Noktah {
             self.dock_hover_since = None;
         }
 
+        // Mesin seret mendatar pill tertutup: membaca kursor layar fisik agar
+        // pergerakan jendela tidak menimbulkan umpan balik/getar.
+        let pill_closed = self.open.target == 0.0 && self.open.pos < 0.05;
+        let egui_pressed = ctx.input(|i| i.pointer.primary_pressed());
+        let egui_down = ctx.input(|i| i.pointer.primary_down());
+        let primary_down = if cfg!(windows) {
+            crate::infrastructure::platform::is_left_mouse_down()
+        } else {
+            egui_down
+        };
+        let drag_active_before = !matches!(
+            self.notch_drag,
+            crate::infrastructure::platform::NotchDragPhase::Idle
+        );
+        let need_drag_step = drag_active_before
+            || (self.settings.notch_move_enabled
+                && pill_closed
+                && self.pending_permissions.is_empty()
+                && !fs_suppressed
+                && inside
+                && egui_pressed);
+        let drag_out = if need_drag_step {
+            let drag_pill_w = self.pill.pos.clamp(0.0, layout::PILL_MAX);
+            let content_w = crate::infrastructure::platform::notch_content_width(drag_pill_w);
+            let metrics = crate::infrastructure::platform::window_drag_metrics(&self.hover);
+            let (fallback_cx, fallback_wx) = match self.notch_drag {
+                crate::infrastructure::platform::NotchDragPhase::Pressed {
+                    start_cursor_x,
+                    start_window_x,
+                }
+                | crate::infrastructure::platform::NotchDragPhase::Dragging {
+                    start_cursor_x,
+                    start_window_x,
+                    ..
+                } => (start_cursor_x, start_window_x),
+                crate::infrastructure::platform::NotchDragPhase::Idle => (0, 0),
+            };
+            let drag_input = crate::infrastructure::platform::DragInput {
+                enabled: self.settings.notch_move_enabled,
+                pill_closed,
+                has_pending_perm: !self.pending_permissions.is_empty(),
+                fs_suppressed,
+                inside_pill: inside,
+                primary_pressed: egui_pressed,
+                primary_down,
+                cursor_screen_x: metrics.map(|m| m.cursor_screen_x).unwrap_or(fallback_cx),
+                window_x: metrics.map(|m| m.window_x).unwrap_or(fallback_wx),
+                window_width: metrics
+                    .map(|m| m.window_width)
+                    .unwrap_or(layout::WINDOW_W.round() as i32),
+                work_left: metrics.map(|m| m.work_left).unwrap_or(0),
+                work_right: metrics
+                    .map(|m| m.work_right)
+                    .unwrap_or(layout::WINDOW_W.round() as i32),
+                content_logical_w: content_w,
+                dpi: metrics.map(|m| m.dpi).unwrap_or(96),
+                current_offset: self.settings.effective_notch_offset(),
+            };
+            let (next_phase, out) =
+                crate::infrastructure::platform::step_notch_drag(self.notch_drag, drag_input);
+            self.notch_drag = next_phase;
+            out
+        } else {
+            crate::infrastructure::platform::DragOutput::default()
+        };
+        // Pelepasan tombol dibaca langsung dari Win32, bisa satu frame lebih awal
+        // dari event egui. Tahan supresi sampai egui juga melihat pelepasannya,
+        // supaya seret tidak berakhir sebagai klik pada maskot atau tombol musik.
+        let egui_released = ctx.input(|i| i.pointer.primary_released());
+        self.drag_suppress_click = drag_out.suppress_click
+            || (self.drag_suppress_click && (egui_down || egui_released));
+        crate::infrastructure::platform::set_drag_monitor_lock(&self.hover, drag_out.hold_active);
+        if let Some(off) = drag_out.commit_offset {
+            self.settings.notch_offset = off;
+            self.touch_settings();
+        }
+        if drag_out.show_drag_cursor {
+            ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+
         // Hover intent: panel tidak membuka begitu kursor menyentuh. Ia
         // menunggu kursor diam selama `hover_delay_ms` — jalan kaki yang
         // sekadar lewat di atas notch tidak lagi membukanya.
-        if !inside {
+        if !inside && !drag_out.hold_active {
             self.suppress_hover = false;
+        }
+        if drag_out.suppress_hover_after {
+            self.suppress_hover = true;
+            self.hover_since = None;
         }
         let can_hover = !self.suppress_hover;
 
         let mut berubah = false;
-        if inside && !self.hovered && can_hover {
+        if inside && !self.hovered && can_hover && !drag_out.block_hover {
             let since = *self.hover_since.get_or_insert(Instant::now());
-            let jeda = Duration::from_millis(self.settings.hover_delay_ms as u64);
+            let jeda = self.hover_delay();
             if since.elapsed() >= jeda {
                 self.hover_since = None;
                 berubah = true;
@@ -582,14 +718,24 @@ impl Noktah {
             if !inside {
                 self.hover_since = None;
             }
-            if !inside && self.hovered {
+            if !inside && self.hovered && !drag_out.hold_active {
                 berubah = true;
             }
         }
 
         // Tarik event IPC lebih awal agar PermissionRequest atau tile --pin-mini
         // langsung mengupdate target bentuk dan pending permissions di frame yang sama
-        self.poll_ipc();
+        let permission_opened = self.poll_ipc();
+        if !self.pending_permissions.is_empty()
+            && !matches!(
+                self.notch_drag,
+                crate::infrastructure::platform::NotchDragPhase::Idle
+            )
+        {
+            self.notch_drag = crate::infrastructure::platform::NotchDragPhase::Idle;
+            self.hover.dragging.store(false, Ordering::Relaxed);
+            crate::infrastructure::platform::set_drag_monitor_lock(&self.hover, false);
+        }
 
         // Guard anti-stuck: jika cursor di luar dan tidak ada antrean approval,
         // panel wajib menutup kembali ke minimize.
@@ -671,7 +817,7 @@ impl Noktah {
         // Saat idle, aplikasi tidur sampai 500 ms. Tanpa ini, frame pertama
         // animasi sudah melompat 50 ms ke depan — bentuknya "meletus" alih-alih
         // mulai dari diam.
-        let anim_dt = if berubah { 0.0 } else { dt };
+        let anim_dt = if berubah || permission_opened { 0.0 } else { dt };
 
         // Lebar pill ikut dianimasikan: isinya berubah saat lagu mulai/berhenti,
         // dan lompatan 193 → 489 px itu yang paling terasa kasar.
@@ -706,6 +852,13 @@ impl Noktah {
             0.0
         };
 
+        self.lyrics_full_anim.target =
+            if self.settings.lyrics_full && self.lyrics_anim.target > 0.5 {
+                1.0
+            } else {
+                0.0
+            };
+
         // Pegas posisi baris lirik HANYA dimajukan `draw_page_music` — sengaja
         // hanya di satu tempat, supaya tidak mungkin maju dua kali dalam satu
         // frame. Karena itu ia tidak boleh dihitung "bergerak" di halaman lain:
@@ -720,6 +873,7 @@ impl Noktah {
             self.scrubber_expand.snap();
             self.dock_open.snap();
             self.lyrics_anim.snap();
+            self.lyrics_full_anim.snap();
             self.mascot.squish.snap();
         } else {
             self.open.step(anim_dt);
@@ -728,6 +882,7 @@ impl Noktah {
             self.scrubber_expand.step(anim_dt);
             self.dock_open.step(anim_dt);
             self.lyrics_anim.step(anim_dt);
+            self.lyrics_full_anim.step(anim_dt);
         }
 
         // Bentuk yang BENAR-BENAR digambar frame ini. Region jendela dan uji
@@ -762,6 +917,30 @@ impl Noktah {
             noktah_core::MonitorMode::Index(idx) => 2 + idx,
         };
         self.hover.monitor_mode.store(mode_val, Ordering::Relaxed);
+        // Pakai lebar yang SEDANG dianimasikan, bukan tujuannya: di tepi layar
+        // jendela harus bergeser seiring pill melebar, bukan melompat duluan.
+        let pill_target_w = self.pill.pos.clamp(0.0, layout::PILL_MAX);
+        self.hover
+            .pill_target_w
+            .store(pill_target_w.to_bits(), Ordering::Relaxed);
+        let effective_offset = drag_out
+            .live_offset
+            .unwrap_or_else(|| self.settings.effective_notch_offset());
+        self.hover
+            .notch_offset
+            .store(effective_offset.to_bits(), Ordering::Relaxed);
+        // Selama UI memindahkan jendela sendiri, pemantau tidak ikut campur.
+        let ui_pegang_posisi = drag_out.hold_active
+            || drag_out.live_offset.is_some()
+            || (effective_offset != 0.0 && !self.pill.settled());
+        self.hover.dragging.store(ui_pegang_posisi, Ordering::Relaxed);
+        if ui_pegang_posisi {
+            crate::infrastructure::platform::apply_window_offset(
+                &self.hover,
+                effective_offset,
+                pill_target_w,
+            );
+        }
         self.hover.ears.store(self.settings.ears, Ordering::Relaxed);
         self.hover.open_w.store(open_w.to_bits(), Ordering::Relaxed);
         self.hover.open_h.store(open_h.to_bits(), Ordering::Relaxed);
@@ -793,7 +972,7 @@ impl Noktah {
             let (mx, my) = self.hover.get();
             crate::infrastructure::platform::set_click_through(
                 &self.hover,
-                !current_outer.contains(egui::pos2(mx, my)),
+                !drag_out.hold_active && !current_outer.contains(egui::pos2(mx, my)),
             );
         }
 
@@ -809,7 +988,12 @@ impl Noktah {
             || !self.scrubber_expand.settled()
             || !self.dock_open.settled()
             || !self.lyrics_anim.settled()
+            || !self.lyrics_full_anim.settled()
             || !self.mascot.squish.settled()
+            || !matches!(
+                self.notch_drag,
+                crate::infrastructure::platform::NotchDragPhase::Idle
+            )
             || music_lirik_bergerak
             // Sneak peek menahan pill melebar; setelah lewat, pill menyusut
             // lagi — itu masih gerak, jadi jangan tidur sebelum selesai.

@@ -509,30 +509,43 @@ impl Noktah {
                         ui.ctx().request_repaint();
                     }
 
+                    let effective_banner = self.effective_banner();
+                    let peek = self.peek_until.map(|t| Instant::now() < t).unwrap_or(false);
                     // Klik pada badge maskot atau kontrol media mini saat baris minimized
-                    if mini_alpha > 0.5 && ui.input(|i| i.pointer.primary_clicked()) {
+                    if mini_alpha > 0.5
+                        && !self.drag_suppress_click
+                        && ui.input(|i| i.pointer.primary_clicked())
+                    {
                         if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-                            let badge_center = egui::pos2(outer_rect.left() + 32.0, outer_rect.center().y);
-                            let badge_rect = Rect::from_center_size(badge_center, egui::vec2(28.0, 28.0));
-                            if badge_rect.contains(pos) {
-                                self.mascot.trigger_squish(self.anim.elapsed().as_secs_f32());
-                                ui.ctx().request_repaint();
-                            } else if let Some((play_r, next_r)) = mini::mini_control_rects(
+                            let mascot_rect = mini::mini_mascot_rect(
                                 outer_rect,
                                 &self.settings,
                                 self.show_media_in_mini(),
                                 self.has_lyrics(),
-                            ) {
-                                if play_r.contains(pos) {
-                                    self.media_cmd(crate::infrastructure::music::Cmd::PlayPause);
-                                } else if next_r.contains(pos) {
-                                    self.media_cmd(crate::infrastructure::music::Cmd::Next);
+                                self.agent.active,
+                                effective_banner.is_some(),
+                                peek,
+                            );
+                            if mascot_rect.is_some_and(|r| r.contains(pos)) {
+                                self.mascot.trigger_squish(self.anim.elapsed().as_secs_f32());
+                                ui.ctx().request_repaint();
+                            } else if effective_banner.is_none() {
+                                if let Some((play_r, next_r)) = mini::mini_control_rects(
+                                    outer_rect,
+                                    &self.settings,
+                                    self.show_media_in_mini(),
+                                    self.has_lyrics(),
+                                ) {
+                                    if play_r.contains(pos) {
+                                        self.media_cmd(crate::infrastructure::music::Cmd::PlayPause);
+                                    } else if next_r.contains(pos) {
+                                        self.media_cmd(crate::infrastructure::music::Cmd::Next);
+                                    }
                                 }
                             }
                         }
                     }
 
-                    let effective_banner = self.effective_banner();
                     let mini_ctx = mini::MiniCtx {
                         theme: &self.theme.with_opacity_multiplier(mini_alpha),
                         settings: &self.settings,
@@ -579,6 +592,7 @@ impl Noktah {
                         } else {
                             None
                         },
+                        peek,
                     };
                     // Klip aura dilonggarkan 6 px ke bawah saja (rect tata
                     // letak tetap sama supaya isi baris tidak bergeser).

@@ -37,6 +37,8 @@ use crate::presentation::{icons::Icon, style, theme, widgets};
 use chrono::Timelike;
 use eframe::egui::{self, Color32, Rect, Rounding, Sense, Stroke};
 use noktah_core::format;
+use noktah_core::model::PomodoroMode;
+use noktah_core::HomeWidget;
 
 /* --------------------------------------------------------------- ukuran */
 
@@ -129,50 +131,70 @@ impl Noktah {
             Sense::hover(),
         );
 
-        // ---- Kanan: dua cincin kuota + tombol segarkan ----
-        let kanan = Rect::from_min_size(
-            egui::pos2(row.right() - INSET - KANAN_W, row.top()),
-            egui::vec2(KANAN_W, row.height()),
-        );
-        let rings = Rect::from_min_size(kanan.min, egui::vec2(RINGS_W, kanan.height()));
-        self.draw_home_quota(ui, rings);
+        let widget = self.settings.home_widget;
+        let show_right = widget != HomeWidget::None;
 
-        // ---- Tombol segarkan ----
-        // Dulu tombol ini tinggal di header halaman ("Refresh"), lalu sempat
-        // jadi area klik tak terlihat di atas cincin. Yang ini terlihat:
-        // ikon busur-panah, sebaris dengan cincinnya.
-        let tombol = Rect::from_center_size(
-            egui::pos2(kanan.right() - REFRESH / 2.0, row.center().y),
-            egui::vec2(REFRESH, REFRESH),
-        );
-        let mut ui_t = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(tombol)
-                .layout(egui::Layout::top_down(egui::Align::Center)),
-        );
-        if widgets::icon_button(&mut ui_t, Icon::Refresh, REFRESH, false, &theme) {
-            self.refresh_quota();
-        }
+        let player = if show_right {
+            // ---- Kanan: widget pilihan (lebar tetap KANAN_W) ----
+            let kanan = Rect::from_min_size(
+                egui::pos2(row.right() - INSET - KANAN_W, row.top()),
+                egui::vec2(KANAN_W, row.height()),
+            );
 
-        // ---- Kiri: mini player ----
-        let player = Rect::from_min_max(
-            egui::pos2(row.left() + INSET, row.top()),
-            egui::pos2(kanan.left() - SEP_GAP * 2.0, row.bottom()),
-        );
+            match widget {
+                HomeWidget::Quota | HomeWidget::Unknown => {
+                    let rings = Rect::from_min_size(kanan.min, egui::vec2(RINGS_W, kanan.height()));
+                    self.draw_home_quota(ui, rings);
 
-        // ---- Garis pemisah ----
-        // Berdiri di tengah celah antara trio transport dan cincin terdekat:
-        // `SEP_GAP` ke kiri, `SEP_GAP` ke kanan. Tingginya mengikuti blok
-        // kuota (bukan seluruh baris) supaya tidak menjulur melewati isi.
-        let sep_x = kanan.left() - SEP_GAP;
-        let tengah = row.center().y;
-        ui.painter().line_segment(
-            [
-                egui::pos2(sep_x, tengah - KUOTA_H / 2.0),
-                egui::pos2(sep_x, tengah + KUOTA_H / 2.0),
-            ],
-            Stroke::new(1.0, theme.stroke),
-        );
+                    // ---- Tombol segarkan ----
+                    // Dulu tombol ini tinggal di header halaman ("Refresh"), lalu sempat
+                    // jadi area klik tak terlihat di atas cincin. Yang ini terlihat:
+                    // ikon busur-panah, sebaris dengan cincinnya.
+                    let tombol = Rect::from_center_size(
+                        egui::pos2(kanan.right() - REFRESH / 2.0, row.center().y),
+                        egui::vec2(REFRESH, REFRESH),
+                    );
+                    let mut ui_t = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(tombol)
+                            .layout(egui::Layout::top_down(egui::Align::Center)),
+                    );
+                    if widgets::icon_button(&mut ui_t, Icon::Refresh, REFRESH, false, &theme) {
+                        self.refresh_quota();
+                    }
+                }
+                HomeWidget::Tasks => self.draw_home_tasks(ui, kanan),
+                HomeWidget::Focus => self.draw_home_focus(ui, kanan),
+                HomeWidget::System => self.draw_home_system(ui, kanan),
+                HomeWidget::None => unreachable!(),
+            }
+
+            // ---- Garis pemisah ----
+            // Berdiri di tengah celah antara trio transport dan blok kanan:
+            // `SEP_GAP` ke kiri, `SEP_GAP` ke kanan. Tingginya mengikuti blok
+            // kuota (bukan seluruh baris) supaya tidak menjulur melewati isi.
+            let sep_x = kanan.left() - SEP_GAP;
+            let tengah = row.center().y;
+            ui.painter().line_segment(
+                [
+                    egui::pos2(sep_x, tengah - KUOTA_H / 2.0),
+                    egui::pos2(sep_x, tengah + KUOTA_H / 2.0),
+                ],
+                Stroke::new(1.0, theme.stroke),
+            );
+
+            Rect::from_min_max(
+                egui::pos2(row.left() + INSET, row.top()),
+                egui::pos2(kanan.left() - SEP_GAP * 2.0, row.bottom()),
+            )
+        } else {
+            // Tanpa blok kanan maupun garis pemisah: pemutar memakai seluruh
+            // lebar isi dengan jarak `INSET` di kiri dan kanan.
+            Rect::from_min_max(
+                egui::pos2(row.left() + INSET, row.top()),
+                egui::pos2(row.right() - INSET, row.bottom()),
+            )
+        };
 
         self.draw_home_player(ui, player);
     }
@@ -588,6 +610,271 @@ impl Noktah {
             theme.faint,
         );
     }
+
+    /* ------------------------------------------------------------ tugas */
+
+    /// Ringkasan tugas belum selesai (1–2 judul teratas) atau pesan kosong.
+    fn draw_home_tasks(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let theme = self.theme;
+        let open_titles: Vec<String> = self
+            .todos
+            .iter()
+            .filter(|t| !t.done)
+            .take(2)
+            .map(|t| t.text.clone())
+            .collect();
+        let open_count = self.todo_open_count();
+
+        if open_count > 0 {
+            let line_h = TEKS + style::S1;
+            let block_h = line_h + style::S1 + open_titles.len() as f32 * line_h;
+            let top_y = rect.top() + ((rect.height() - block_h) * 0.5).max(0.0);
+
+            let count_txt = format!("{open_count} {}", self.tr("tasks.left"));
+            let count_txt = widgets::ellipsis_sized(ui, &count_txt, rect.width(), style::T_SUBTITLE);
+            ui.painter().text(
+                egui::pos2(rect.left(), top_y),
+                egui::Align2::LEFT_TOP,
+                count_txt,
+                egui::FontId::proportional(style::T_SUBTITLE),
+                theme.ink,
+            );
+
+            let dot_r = 2.5;
+            let dot_space = dot_r * 2.0 + style::S2;
+            let text_w = (rect.width() - dot_space).max(20.0);
+            for (i, title) in open_titles.iter().enumerate() {
+                let row_y = top_y + line_h + style::S1 + i as f32 * line_h;
+                let dot_color = if i == 0 { theme.accent } else { theme.faint };
+                ui.painter().circle_filled(
+                    egui::pos2(rect.left() + dot_r, row_y + TEKS * 0.5),
+                    dot_r,
+                    dot_color,
+                );
+                let disp = widgets::ellipsis_sized(ui, title, text_w, style::T_CAPTION);
+                ui.painter().text(
+                    egui::pos2(rect.left() + dot_space, row_y),
+                    egui::Align2::LEFT_TOP,
+                    disp,
+                    egui::FontId::proportional(style::T_CAPTION),
+                    if i == 0 { theme.ink } else { theme.dim },
+                );
+            }
+        } else {
+            let header_txt =
+                widgets::ellipsis_sized(ui, self.tr("tasks.title"), rect.width(), style::T_MICRO);
+            let empty_key = if self.todos.is_empty() {
+                "tasks.empty_title"
+            } else {
+                "tasks.all_done_today"
+            };
+            let empty_txt =
+                widgets::ellipsis_sized(ui, self.tr(empty_key), rect.width(), style::T_CAPTION);
+            let block_h = TEKS + style::S1 + TEKS;
+            let top_y = rect.top() + ((rect.height() - block_h) * 0.5).max(0.0);
+            ui.painter().text(
+                egui::pos2(rect.center().x, top_y),
+                egui::Align2::CENTER_TOP,
+                header_txt,
+                egui::FontId::proportional(style::T_MICRO),
+                theme.faint,
+            );
+            ui.painter().text(
+                egui::pos2(rect.center().x, top_y + TEKS + style::S1),
+                egui::Align2::CENTER_TOP,
+                empty_txt,
+                egui::FontId::proportional(style::T_CAPTION),
+                theme.dim,
+            );
+        }
+
+        let resp = ui
+            .interact(rect, egui::Id::new("home_buka_tasks"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if resp.clicked() {
+            self.current_page = NotchPage::Tasks;
+        }
+    }
+
+    /* ------------------------------------------------------------ fokus */
+
+    /// Cincin progres Pomodoro (mm:ss), label mode, dan tombol Mulai/Jeda.
+    fn draw_home_focus(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let theme = self.theme;
+        let rem = self.pomodoro.remaining_secs;
+        let total = self
+            .pomodoro
+            .mode
+            .duration_secs_custom(self.settings.focus_minutes, self.settings.break_minutes)
+            .max(1);
+        let frac = 1.0 - (rem as f32 / total as f32).clamp(0.0, 1.0);
+
+        let cy = rect.center().y;
+        let center = egui::pos2(rect.left() + RING / 2.0, cy);
+        let r = (RING - TEBAL) / 2.0;
+
+        ui.painter().circle_stroke(
+            center,
+            r,
+            Stroke::new(TEBAL, Color32::from_white_alpha(TRACK_A)),
+        );
+        let base_col = match self.pomodoro.mode {
+            PomodoroMode::Focus => theme.accent,
+            _ => Color32::from_rgb(0x4C, 0xD9, 0x64),
+        };
+        gambar_busur_bergradasi(
+            ui,
+            center,
+            r,
+            frac,
+            theme::lighten(base_col, 0.14),
+            base_col,
+        );
+
+        let sisa = format!("{:02}:{:02}", rem / 60, rem % 60);
+        ui.painter().text(
+            center,
+            egui::Align2::CENTER_CENTER,
+            sisa,
+            egui::FontId::monospace(style::T_MICRO),
+            theme.ink,
+        );
+
+        let side_x = rect.left() + RING + style::S2;
+        let side_w = (rect.right() - side_x).max(40.0);
+        let mode_key = match self.pomodoro.mode {
+            PomodoroMode::Focus => "focus.seg_focus",
+            PomodoroMode::ShortBreak => "focus.break_short",
+            PomodoroMode::LongBreak => "focus.break_long",
+        };
+        let mode_txt = widgets::ellipsis_sized(ui, self.tr(mode_key), side_w, style::T_CAPTION);
+
+        let btn_label = if self.pomodoro.running {
+            self.tr("focus.pause")
+        } else {
+            self.tr("focus.start")
+        };
+        let btn_font = egui::FontId::proportional(style::T_CAPTION);
+        let btn_galley = ui
+            .painter()
+            .layout_no_wrap(btn_label.to_string(), btn_font, theme.on_accent);
+        let btn_w = (btn_galley.size().x + style::S3 * 2.0).clamp(52.0, side_w);
+        let btn_h = BTN;
+
+        let side_h = TEKS + style::S2 + btn_h;
+        let side_top = cy - side_h * 0.5;
+        ui.painter().text(
+            egui::pos2(side_x + side_w * 0.5, side_top),
+            egui::Align2::CENTER_TOP,
+            mode_txt,
+            egui::FontId::proportional(style::T_CAPTION),
+            theme.dim,
+        );
+
+        let btn_rect = Rect::from_min_size(
+            egui::pos2(side_x + (side_w - btn_w) * 0.5, side_top + TEKS + style::S2),
+            egui::vec2(btn_w, btn_h),
+        );
+
+        // Area klik luar didaftarkan lebih dulu supaya tombol di atasnya menang hit-test.
+        let klik_resp = ui
+            .interact(rect, egui::Id::new("home_buka_pomodoro"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let btn_resp = ui
+            .interact(btn_rect, egui::Id::new("home_focus_toggle"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+        let fill = if btn_resp.hovered() {
+            theme.rim
+        } else {
+            theme.accent
+        };
+        let scale = if btn_resp.is_pointer_button_down_on() {
+            0.95
+        } else {
+            1.0
+        };
+        let draw_btn = Rect::from_center_size(btn_rect.center(), btn_rect.size() * scale);
+        ui.painter()
+            .rect_filled(draw_btn, Rounding::same(style::R_CONTROL), fill);
+        ui.painter().galley(
+            egui::pos2(
+                draw_btn.center().x - btn_galley.size().x * 0.5,
+                draw_btn.center().y - btn_galley.size().y * 0.5,
+            ),
+            btn_galley,
+            theme.on_accent,
+        );
+
+        let pointer_on_btn = klik_resp
+            .interact_pointer_pos()
+            .is_some_and(|p| btn_rect.contains(p));
+        if btn_resp.clicked() {
+            if !self.toggle_pomodoro_run() {
+                self.current_page = NotchPage::Pomodoro;
+            }
+        } else if !pointer_on_btn && klik_resp.clicked() {
+            self.current_page = NotchPage::Pomodoro;
+        }
+    }
+
+    /* ----------------------------------------------------------- sistem */
+
+    /// Dua cincin pemakaian CPU dan RAM berdampingan dengan gaya cincin kuota.
+    fn draw_home_system(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let theme = self.theme;
+        let cpu_frac = (self.sys.cpu / 100.0).clamp(0.0, 1.0);
+        let ram_frac = self.sys.ram_fraction().clamp(0.0, 1.0);
+
+        let rings_left = rect.left() + (rect.width() - RINGS_W) * 0.5;
+        let block_h = RING + style::S1 + TEKS;
+        let top_y = rect.top() + ((rect.height() - block_h) * 0.5).max(0.0);
+        let cy = top_y + RING / 2.0;
+        let label_y = top_y + RING + style::S1;
+        let r = (RING - TEBAL) / 2.0;
+
+        for (i, (label, frac)) in [
+            (self.tr("system.cpu"), cpu_frac),
+            (self.tr("system.ram"), ram_frac),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cx = rings_left + RING / 2.0 + i as f32 * (RING + style::S2);
+            let center = egui::pos2(cx, cy);
+
+            ui.painter().circle_stroke(
+                center,
+                r,
+                Stroke::new(TEBAL, Color32::from_white_alpha(TRACK_A)),
+            );
+
+            let (awal, akhir) = warna_cincin_pemakaian(&theme, frac);
+            gambar_busur_bergradasi(ui, center, r, frac, awal, akhir);
+
+            ui.painter().text(
+                center,
+                egui::Align2::CENTER_CENTER,
+                format!("{:.0}%", frac * 100.0),
+                egui::FontId::proportional(style::T_SUBTITLE),
+                theme.ink,
+            );
+            ui.painter().text(
+                egui::pos2(cx, label_y),
+                egui::Align2::CENTER_TOP,
+                label,
+                egui::FontId::proportional(style::T_MICRO),
+                theme.faint,
+            );
+        }
+
+        let resp = ui
+            .interact(rect, egui::Id::new("home_buka_system"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if resp.clicked() {
+            self.current_page = NotchPage::System;
+        }
+    }
 }
 
 /* ------------------------------------------------------------ cincin */
@@ -617,6 +904,14 @@ pub(crate) fn warna_cincin(t: &Theme, frac: f32) -> (Color32, Color32) {
     // warna yang sama. Lebih dari ~0.2 membuat kuning kehilangan identitasnya
     // dan tampak putih.
     (theme::lighten(pekat, 0.14), pekat)
+}
+
+/// Warna cincin untuk metrik pemakaian (CPU/RAM): rendah = aksen, tinggi =
+/// amber/merah — kebalikan dari `warna_cincin` kuota yang memerah saat sisa
+/// rendah.
+pub(crate) fn warna_cincin_pemakaian(t: &Theme, usage_frac: f32) -> (Color32, Color32) {
+    let usage = usage_frac.clamp(0.0, 1.0);
+    warna_cincin(t, 1.0 - usage)
 }
 
 /// Jumlah potongan busur. Cukup banyak agar gradasinya tidak terlihat

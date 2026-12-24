@@ -91,6 +91,64 @@ pub(crate) const LYRIC_ROW_GAP: f32 = 4.0;
 /// Tinggi baris header chip tetap di atas area gulir lirik (offset, sematan, R/T).
 pub(crate) const LYRIC_HEADER_H: f32 = 22.0;
 
+/// Ukuran tombol toggle mode lirik penuh di header lirik (>= 20x20).
+const LYRIC_HEADER_TOGGLE_SIZE: f32 = 22.0;
+
+/// Gambar tombol ikon bulat untuk toggle mode lirik penuh dengan tooltip & fade.
+#[allow(clippy::too_many_arguments)]
+fn draw_lyrics_full_toggle(
+    ui: &mut egui::Ui,
+    id: Id,
+    rect: Rect,
+    icon: Icon,
+    active: bool,
+    alpha: f32,
+    tip: &str,
+    theme: &crate::presentation::theme::Theme,
+) -> bool {
+    // Tombol yang nyaris tak terlihat selama transisi tidak boleh menelan klik.
+    let sense = if alpha >= 0.5 { Sense::click() } else { Sense::hover() };
+    let resp = ui.interact(rect, id, sense);
+    let hover = resp.hovered();
+    let pressed = resp.is_pointer_button_down_on();
+    let size = rect.width().min(rect.height());
+    let d = if pressed { size * 0.90 } else { size };
+
+    let mul_alpha = |c: Color32| {
+        Color32::from_rgba_unmultiplied(
+            c.r(),
+            c.g(),
+            c.b(),
+            ((c.a() as f32) * alpha.clamp(0.0, 1.0)).round() as u8,
+        )
+    };
+
+    let bg = if active {
+        mul_alpha(theme.accent_soft)
+    } else if hover {
+        mul_alpha(theme.surface)
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg.a() > 0 {
+        ui.painter().circle_filled(rect.center(), d / 2.0, bg);
+    }
+
+    let fg = mul_alpha(if active { theme.accent } else { theme.ink });
+    let glyph_d = (d * 0.50).round();
+    crate::presentation::icons::draw(
+        ui.painter(),
+        icon,
+        crate::presentation::icons::square_rect(rect.center(), glyph_d),
+        fg,
+        1.7,
+    );
+
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip)
+        .clicked()
+}
+
 /// Pusat vertikal tiap baris lirik dari tinggi galley slot-nya.
 ///
 /// Murni (tanpa egui) supaya produksi dan tes memakai model yang SAMA, bukan
@@ -272,6 +330,7 @@ impl Noktah {
             }
         }
         let mut seek: Option<i64> = None;
+        let mut toggle_lyrics_full = false;
         let mut toggle_romaji = false;
         let mut toggle_translate = false;
         let mut toggle_menu = false;
@@ -289,7 +348,8 @@ impl Noktah {
         let lang = self.lang;
         let mut lyrics_area_opt: Option<Rect> = None;
 
-        // Buka-tutup kolom lirik dengan animasi pegas yang smooth:
+        // Buka-tutup kolom lirik & transisi mode lirik penuh dengan pegas:
+        // `lyrics_full_anim` di-step oleh `frame.rs` — jangan panggil `step()` di sini.
         let gap_max = style::S3;
         let can_show_lyrics = self.can_show_lyrics_panel(area.width());
         self.lyrics_anim.target = if self.settings.lyrics_enabled && can_show_lyrics { 1.0 } else { 0.0 };
@@ -304,299 +364,348 @@ impl Noktah {
             ui.ctx().request_repaint();
         }
 
-        let col_left_w = if can_show_lyrics {
+        let target_full = if self.settings.lyrics_full && self.settings.lyrics_enabled && can_show_lyrics {
+            1.0
+        } else {
+            0.0
+        };
+        let t_full = if can_show_lyrics && t_lyr > 0.01 {
+            if self.reduce_motion {
+                target_full
+            } else {
+                self.lyrics_full_anim.pos.clamp(0.0, 1.0)
+            }
+        } else {
+            0.0
+        };
+        if !self.lyrics_full_anim.settled() {
+            ui.ctx().request_repaint();
+        }
+
+        let base_left_w = if can_show_lyrics {
             egui::lerp(area.width()..=192.0, t_lyr)
         } else {
             area.width()
         };
-        let gap = if can_show_lyrics { gap_max * t_lyr } else { 0.0 };
-        let col_right_w = (area.width() - col_left_w - gap).max(0.0);
+        let base_gap = if can_show_lyrics { gap_max * t_lyr } else { 0.0 };
+        let col_left_w = base_left_w * (1.0 - t_full);
+        let gap = base_gap * (1.0 - t_full);
+        let left_alpha = (1.0 - t_full).clamp(0.0, 1.0);
+        let draw_left = col_left_w > 1.0 && left_alpha > 0.01;
+        let draw_gap = draw_left && gap > 0.5 && t_lyr > 0.01;
+        let left_used_w = if draw_left { col_left_w } else { 0.0 };
+        let gap_used = if draw_gap { gap } else { 0.0 };
+        let col_right_w = (area.width() - left_used_w - gap_used).max(0.0);
+        let lyrics_full_tip = if self.settings.lyrics_enabled && self.settings.lyrics_full {
+            noktah_core::i18n::t(lang, "music.lyrics_with_player")
+        } else {
+            noktah_core::i18n::t(lang, "music.lyrics_only")
+        };
 
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
 
             // ---- Kiri: sampul, judul, scrubber, transport ----
-            const ART: f32 = 44.0;
-            const SCRUBBER: f32 = 12.0;
-            const PLAY: f32 = 36.0;
-            const TOTAL_H: f32 = ART + SCRUBBER + PLAY; // 92.0 px
-            const IB: f32 = 28.0;
-            let gap_y = ((body_h - TOTAL_H) / 2.0).clamp(4.0, 10.0);
+            // Pertahankan lebar layout `base_left_w` (192 px saat lirik terbuka) lalu
+            // potong dengan clip & fade agar teks tidak membungkus ulang saat transisi.
+            if draw_left {
+                const ART: f32 = 44.0;
+                const SCRUBBER: f32 = 12.0;
+                const PLAY: f32 = 36.0;
+                const TOTAL_H: f32 = ART + SCRUBBER + PLAY; // 92.0 px
+                const IB: f32 = 28.0;
+                let gap_y = ((body_h - TOTAL_H) / 2.0).clamp(4.0, 10.0);
 
-            ui.allocate_ui_with_layout(
-                egui::vec2(col_left_w, body_h),
-                egui::Layout::top_down(egui::Align::LEFT),
-                |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
+                let (left_slot, _) =
+                    ui.allocate_exact_size(egui::vec2(col_left_w, body_h), Sense::hover());
+                let left_layout_rect =
+                    Rect::from_min_size(left_slot.min, egui::vec2(base_left_w, body_h));
+                let mut left_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(left_layout_rect)
+                        .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                );
+                left_ui.set_clip_rect(left_slot.intersect(ui.clip_rect()));
+                left_ui.multiply_opacity(left_alpha);
+                left_ui.spacing_mut().item_spacing.y = 0.0;
 
-                    // Sampul 44 px, radius 10.
-                    const ART_R: f32 = 10.0;
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = style::S2;
-                        if let Some(tex) = &self.art {
-                            let img = egui::Image::new(tex)
-                                .fit_to_exact_size(egui::vec2(ART, ART))
-                                .rounding(Rounding::same(ART_R));
-                            let resp = ui.add(img);
-                            ui.painter().rect_stroke(
-                                resp.rect,
-                                Rounding::same(ART_R),
-                                Stroke::new(0.5, Color32::from_white_alpha(64)),
-                            );
-                        } else {
-                            let (kotak, _) =
-                                ui.allocate_exact_size(egui::vec2(ART, ART), Sense::hover());
-                            ui.painter().rect_filled(
-                                kotak,
-                                Rounding::same(ART_R),
-                                Color32::from_white_alpha(31),
-                            );
-                            widgets::glyph(
-                                ui.painter(),
-                                Icon::Music,
-                                Rect::from_center_size(kotak.center(), egui::vec2(22.0, 22.0)),
-                                Color32::from_white_alpha(235),
-                                1.7,
-                            );
-                        }
-
-                        let meta_w = (col_left_w - ART - style::S2).max(40.0);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(meta_w, ART),
-                            egui::Layout::top_down(egui::Align::LEFT),
-                            |ui| {
-                                ui.spacing_mut().item_spacing.y = 1.0;
-                                ui.add_space(style::S1);
-                                widgets::marquee_title(
-                                    ui,
-                                    &self.media.title,
-                                    egui::FontId::proportional(style::T_TITLE_LG),
-                                    theme.ink,
-                                    meta_w,
-                                );
-                                let artis = widgets::ellipsis_sized(ui, &self.media.artist, meta_w, style::T_SUBTITLE);
-                                ui.label(style::subtitle(artis, theme.dim));
-                            },
+                // Sampul 44 px, radius 10.
+                const ART_R: f32 = 10.0;
+                left_ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = style::S2;
+                    if let Some(tex) = &self.art {
+                        let img = egui::Image::new(tex)
+                            .fit_to_exact_size(egui::vec2(ART, ART))
+                            .rounding(Rounding::same(ART_R));
+                        let resp = ui.add(img);
+                        ui.painter().rect_stroke(
+                            resp.rect,
+                            Rounding::same(ART_R),
+                            Stroke::new(0.5, Color32::from_white_alpha(64)),
                         );
-                    });
-
-                    ui.add_space(gap_y);
-
-                    // ---- Scrubber ----
-                    let dur_s = (self.media.duration_ms as f32 / 1000.0).max(1.0);
-                    // Saat seek belum dikonfirmasi SMTC, tahan thumb di target
-                    // supaya tidak memantul ke posisi lama (siklus ≤ 500 ms).
-                    let pos_disp = if let Some((t, _)) = self.seek_at {
-                        (t as f32 / 1000.0).clamp(0.0, dur_s)
                     } else {
-                        (self.media.position_ms as f32 / 1000.0).clamp(0.0, dur_s)
-                    };
-                    let mut pos_s = pos_disp;
-                    let elapsed = format::mmss(pos_s as i64);
-                    let remain = format::mmss((dur_s - pos_s).max(0.0) as i64);
-
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = style::S1;
-                        ui.add_sized(
-                            egui::vec2(32.0, 12.0),
-                            egui::Label::new(style::micro_mono(elapsed.clone(), theme.dim)),
+                        let (kotak, _) =
+                            ui.allocate_exact_size(egui::vec2(ART, ART), Sense::hover());
+                        ui.painter().rect_filled(
+                            kotak,
+                            Rounding::same(ART_R),
+                            Color32::from_white_alpha(31),
                         );
-
-                        let track_w =
-                            (col_left_w - 32.0 * 2.0 - style::S1 * 2.0).max(40.0);
-                        let (jalur_rect, resp) = ui.allocate_exact_size(
-                            egui::vec2(track_w, 12.0),
-                            Sense::click_and_drag(),
+                        widgets::glyph(
+                            ui.painter(),
+                            Icon::Music,
+                            Rect::from_center_size(kotak.center(), egui::vec2(22.0, 22.0)),
+                            Color32::from_white_alpha(235),
+                            1.7,
                         );
+                    }
 
-                        let hover = resp.hovered() || resp.dragged();
-                        let jalur_h = if hover { 5.0 } else { 3.5 };
-                        let jalur = Rect::from_center_size(
-                            jalur_rect.center(),
-                            egui::vec2(jalur_rect.width(), jalur_h),
-                        );
+                    let meta_w = (base_left_w - ART - style::S2).max(40.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(meta_w, ART),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.add_space(style::S1);
+                            widgets::marquee_title(
+                                ui,
+                                &self.media.title,
+                                egui::FontId::proportional(style::T_TITLE_LG),
+                                theme.ink,
+                                meta_w,
+                                self.reduce_motion,
+                            );
+                            let artis = widgets::ellipsis_sized(ui, &self.media.artist, meta_w, style::T_SUBTITLE);
+                            ui.label(style::subtitle(artis, theme.dim));
+                        },
+                    );
+                });
 
-                        let can_seek = self.media.active && self.media.duration_ms > 0;
-                        let drag_id = Id::new("music_scrubber_drag_pos");
-                        if can_seek && (resp.dragged() || resp.clicked()) {
-                            if let Some(p) = resp.interact_pointer_pos() {
-                                let f = ((p.x - jalur.left()) / jalur.width()).clamp(0.0, 1.0);
-                                pos_s = f * dur_s;
-                                ui.data_mut(|d| d.insert_temp(drag_id, pos_s));
-                                self.lyric_manual_at = std::time::Instant::now();
-                            }
-                        } else if can_seek && resp.drag_stopped() {
-                            if let Some(p) = resp.interact_pointer_pos() {
-                                let f = ((p.x - jalur.left()) / jalur.width()).clamp(0.0, 1.0);
-                                pos_s = f * dur_s;
-                            } else if let Some(saved) = ui.data(|d| d.get_temp::<f32>(drag_id)) {
-                                pos_s = saved.clamp(0.0, dur_s);
-                            }
-                        }
-                        if can_seek && (resp.drag_stopped() || resp.clicked()) {
-                            // Klik langsung DAN lepas drag sama-sama melompat ke
-                            // posisi kursor. Ditahan di `seek_at` supaya thumb
-                            // tidak memantul balik sebelum SMTC mengonfirmasi.
-                            let target_ms = (pos_s * 1000.0) as i64;
-                            self.seek_at = Some((target_ms, std::time::Instant::now()));
-                            self.media_cmd(crate::infrastructure::music::Cmd::Seek(
-                                target_ms,
-                            ));
+                left_ui.add_space(gap_y);
+
+                // ---- Scrubber ----
+                let dur_s = (self.media.duration_ms as f32 / 1000.0).max(1.0);
+                // Saat seek belum dikonfirmasi SMTC, tahan thumb di target
+                // supaya tidak memantul ke posisi lama (siklus ≤ 500 ms).
+                let pos_disp = if let Some((t, _)) = self.seek_at {
+                    (t as f32 / 1000.0).clamp(0.0, dur_s)
+                } else {
+                    (self.media.position_ms as f32 / 1000.0).clamp(0.0, dur_s)
+                };
+                let mut pos_s = pos_disp;
+                let elapsed = format::mmss(pos_s as i64);
+                let remain = format::mmss((dur_s - pos_s).max(0.0) as i64);
+
+                left_ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = style::S1;
+                    ui.add_sized(
+                        egui::vec2(32.0, 12.0),
+                        egui::Label::new(style::micro_mono(elapsed.clone(), theme.dim)),
+                    );
+
+                    let track_w =
+                        (base_left_w - 32.0 * 2.0 - style::S1 * 2.0).max(40.0);
+                    let (jalur_rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(track_w, 12.0),
+                        Sense::click_and_drag(),
+                    );
+
+                    let hover = resp.hovered() || resp.dragged();
+                    let jalur_h = if hover { 5.0 } else { 3.5 };
+                    let jalur = Rect::from_center_size(
+                        jalur_rect.center(),
+                        egui::vec2(jalur_rect.width(), jalur_h),
+                    );
+
+                    let can_seek = self.media.active && self.media.duration_ms > 0;
+                    let drag_id = Id::new("music_scrubber_drag_pos");
+                    if can_seek && (resp.dragged() || resp.clicked()) {
+                        if let Some(p) = resp.interact_pointer_pos() {
+                            let f = ((p.x - jalur.left()) / jalur.width()).clamp(0.0, 1.0);
+                            pos_s = f * dur_s;
+                            ui.data_mut(|d| d.insert_temp(drag_id, pos_s));
                             self.lyric_manual_at = std::time::Instant::now();
                         }
-
-                        let frac = (pos_s / dur_s).clamp(0.0, 1.0);
-
-                        ui.painter().rect_filled(
-                            jalur,
-                            Rounding::same(jalur_h / 2.0),
-                            Color32::from_white_alpha(51),
-                        );
-                        ui.painter().rect_filled(
-                            Rect::from_min_size(
-                                jalur.min,
-                                egui::vec2(jalur.width() * frac, jalur.height()),
-                            ),
-                            Rounding::same(jalur_h / 2.0),
-                            Color32::from_white_alpha(230),
-                        );
-
-                        if hover {
-                            ui.painter().circle_filled(
-                                egui::pos2(jalur.left() + jalur.width() * frac, jalur.center().y),
-                                5.0,
-                                Color32::WHITE,
-                            );
-                        }
-
-                        ui.add_sized(
-                            egui::vec2(32.0, 12.0),
-                            egui::Label::new(style::micro_mono(
-                                format!("-{remain}"),
-                                theme.dim,
-                            )),
-                        );
-                    });
-
-                    ui.add_space(gap_y);
-
-                    // ---- Transport: 4 tombol lirik/playback + 1 tombol speaker ----
-                    // Meluncur mulus antara posisi closed (3-slot simetris) dan open (4-slot padat)
-                    let (baris, _) =
-                        ui.allocate_exact_size(egui::vec2(col_left_w, PLAY), Sense::hover());
-
-                    // 1. Lyrics (28.0 px) -> kiri tetap
-                    let lyr_rect = Rect::from_center_size(
-                        egui::pos2(baris.left() + 14.0, baris.center().y),
-                        egui::vec2(IB, IB),
-                    );
-                    let mut lyr_ui = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(lyr_rect)
-                            .layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)),
-                    );
-                    lyr_ui.spacing_mut().item_spacing.x = 0.0;
-                    let lyr_on = self.settings.lyrics_enabled;
-                    let lyr_icon = if lyr_on { Icon::LyricsOn } else { Icon::LyricsOff };
-                    if widgets::icon_button(&mut lyr_ui, lyr_icon, IB, lyr_on, &theme) {
-                        self.settings.lyrics_enabled = !lyr_on;
-                        self.touch_settings();
-                    }
-
-                    // 2. Trio tengah: Prev, Play, Next meluncur halus
-                    let closed_cx = col_left_w * 0.5;
-                    let prev_cx = egui::lerp((closed_cx - 48.0)..=66.0, t_lyr);
-                    let play_cx = egui::lerp(closed_cx..=122.0, t_lyr);
-                    let next_cx = egui::lerp((closed_cx + 48.0)..=178.0, t_lyr);
-
-                    // Prev (28.0 px)
-                    let prev_rect = Rect::from_center_size(
-                        egui::pos2(baris.left() + prev_cx, baris.center().y),
-                        egui::vec2(IB, IB),
-                    );
-                    let mut prev_ui = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(prev_rect)
-                            .layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)),
-                    );
-                    prev_ui.spacing_mut().item_spacing.x = 0.0;
-                    if widgets::icon_button(&mut prev_ui, Icon::Prev, IB, false, &theme) {
-                        self.media_cmd(crate::infrastructure::music::Cmd::Prev);
-                    }
-
-                    // Play (36.0 px)
-                    let play_rect = Rect::from_center_size(
-                        egui::pos2(baris.left() + play_cx, baris.center().y),
-                        egui::vec2(PLAY, PLAY),
-                    );
-                    let mut play_ui = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(play_rect)
-                            .layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)),
-                    );
-                    play_ui.spacing_mut().item_spacing.x = 0.0;
-                    let play_icon = if self.media.playing {
-                        Icon::Pause
-                    } else {
-                        Icon::Play
-                    };
-                    if widgets::play_button(&mut play_ui, play_icon, PLAY, &theme) {
-                        self.media_cmd(crate::infrastructure::music::Cmd::PlayPause);
-                    }
-
-                    // Next (28.0 px)
-                    let next_rect = Rect::from_center_size(
-                        egui::pos2(baris.left() + next_cx, baris.center().y),
-                        egui::vec2(IB, IB),
-                    );
-                    let mut next_ui = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(next_rect)
-                            .layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)),
-                    );
-                    next_ui.spacing_mut().item_spacing.x = 0.0;
-                    if widgets::icon_button(&mut next_ui, Icon::Next, IB, false, &theme) {
-                        self.media_cmd(crate::infrastructure::music::Cmd::Next);
-                    }
-
-                    // 3. Speaker (28.0 px) - memudar halus saat kolom lirik dibuka
-                    let speaker_alpha = (1.0 - t_lyr * 2.5).clamp(0.0, 1.0);
-                    if speaker_alpha > 0.01 {
-                        let spk_rect = Rect::from_center_size(
-                            egui::pos2(baris.left() + col_left_w - 14.0, baris.center().y),
-                            egui::vec2(IB, IB),
-                        );
-                        let mut spk_ui = ui.new_child(
-                            egui::UiBuilder::new()
-                                .max_rect(spk_rect)
-                                .layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)),
-                        );
-                        spk_ui.spacing_mut().item_spacing.x = 0.0;
-                        let mut spk_theme = theme;
-                        spk_theme.ink = Color32::from_rgba_unmultiplied(
-                            theme.ink.r(),
-                            theme.ink.g(),
-                            theme.ink.b(),
-                            ((theme.ink.a() as f32) * speaker_alpha) as u8,
-                        );
-                        spk_theme.surface = Color32::from_rgba_unmultiplied(
-                            theme.surface.r(),
-                            theme.surface.g(),
-                            theme.surface.b(),
-                            ((theme.surface.a() as f32) * speaker_alpha) as u8,
-                        );
-                        if widgets::icon_button(&mut spk_ui, Icon::Speaker, IB, false, &spk_theme) {
-                            crate::infrastructure::os::toggle_volume_mute();
+                    } else if can_seek && resp.drag_stopped() {
+                        if let Some(p) = resp.interact_pointer_pos() {
+                            let f = ((p.x - jalur.left()) / jalur.width()).clamp(0.0, 1.0);
+                            pos_s = f * dur_s;
+                        } else if let Some(saved) = ui.data(|d| d.get_temp::<f32>(drag_id)) {
+                            pos_s = saved.clamp(0.0, dur_s);
                         }
                     }
-                },
-            );
+                    if can_seek && (resp.drag_stopped() || resp.clicked()) {
+                        // Klik langsung DAN lepas drag sama-sama melompat ke
+                        // posisi kursor. Ditahan di `seek_at` supaya thumb
+                        // tidak memantul balik sebelum SMTC mengonfirmasi.
+                        let target_ms = (pos_s * 1000.0) as i64;
+                        self.seek_at = Some((target_ms, std::time::Instant::now()));
+                        self.media_cmd(crate::infrastructure::music::Cmd::Seek(
+                            target_ms,
+                        ));
+                        self.lyric_manual_at = std::time::Instant::now();
+                    }
+
+                    let frac = (pos_s / dur_s).clamp(0.0, 1.0);
+
+                    ui.painter().rect_filled(
+                        jalur,
+                        Rounding::same(jalur_h / 2.0),
+                        Color32::from_white_alpha(51),
+                    );
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(
+                            jalur.min,
+                            egui::vec2(jalur.width() * frac, jalur.height()),
+                        ),
+                        Rounding::same(jalur_h / 2.0),
+                        Color32::from_white_alpha(230),
+                    );
+
+                    if hover {
+                        ui.painter().circle_filled(
+                            egui::pos2(jalur.left() + jalur.width() * frac, jalur.center().y),
+                            5.0,
+                            Color32::WHITE,
+                        );
+                    }
+
+                    ui.add_sized(
+                        egui::vec2(32.0, 12.0),
+                        egui::Label::new(style::micro_mono(
+                            format!("-{remain}"),
+                            theme.dim,
+                        )),
+                    );
+                });
+
+                left_ui.add_space(gap_y);
+
+                // ---- Transport: 4 tombol lirik/playback + 1 tombol speaker ----
+                // Meluncur mulus antara posisi closed (3-slot simetris) dan open (4-slot padat)
+                let (baris, _) =
+                    left_ui.allocate_exact_size(egui::vec2(base_left_w, PLAY), Sense::hover());
+
+                // 1. Toggle lirik penuh (28.0 px) -> kiri tetap
+                let lyr_rect = Rect::from_center_size(
+                    egui::pos2(baris.left() + 14.0, baris.center().y),
+                    egui::vec2(IB, IB),
+                );
+                let lyr_on = self.settings.lyrics_enabled;
+                let lyr_icon = if lyr_on { Icon::LyricsOn } else { Icon::LyricsOff };
+                if draw_lyrics_full_toggle(
+                    &mut left_ui,
+                    Id::new("p_lyr_full_toggle_transport"),
+                    lyr_rect,
+                    lyr_icon,
+                    lyr_on && self.settings.lyrics_full,
+                    1.0,
+                    lyrics_full_tip,
+                    &theme,
+                ) {
+                    toggle_lyrics_full = true;
+                }
+
+                // 2. Trio tengah: Prev, Play, Next meluncur halus
+                let closed_cx = base_left_w * 0.5;
+                let prev_cx = egui::lerp((closed_cx - 48.0)..=66.0, t_lyr);
+                let play_cx = egui::lerp(closed_cx..=122.0, t_lyr);
+                let next_cx = egui::lerp((closed_cx + 48.0)..=178.0, t_lyr);
+
+                // Prev (28.0 px)
+                let prev_rect = Rect::from_center_size(
+                    egui::pos2(baris.left() + prev_cx, baris.center().y),
+                    egui::vec2(IB, IB),
+                );
+                let mut prev_ui = left_ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(prev_rect)
+                        .layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)),
+                );
+                prev_ui.spacing_mut().item_spacing.x = 0.0;
+                if widgets::icon_button(&mut prev_ui, Icon::Prev, IB, false, &theme) {
+                    self.media_cmd(crate::infrastructure::music::Cmd::Prev);
+                }
+
+                // Play (36.0 px)
+                let play_rect = Rect::from_center_size(
+                    egui::pos2(baris.left() + play_cx, baris.center().y),
+                    egui::vec2(PLAY, PLAY),
+                );
+                let mut play_ui = left_ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(play_rect)
+                        .layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)),
+                );
+                play_ui.spacing_mut().item_spacing.x = 0.0;
+                let play_icon = if self.media.playing {
+                    Icon::Pause
+                } else {
+                    Icon::Play
+                };
+                if widgets::play_button(&mut play_ui, play_icon, PLAY, &theme) {
+                    self.media_cmd(crate::infrastructure::music::Cmd::PlayPause);
+                }
+
+                // Next (28.0 px)
+                let next_rect = Rect::from_center_size(
+                    egui::pos2(baris.left() + next_cx, baris.center().y),
+                    egui::vec2(IB, IB),
+                );
+                let mut next_ui = left_ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(next_rect)
+                        .layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)),
+                );
+                next_ui.spacing_mut().item_spacing.x = 0.0;
+                if widgets::icon_button(&mut next_ui, Icon::Next, IB, false, &theme) {
+                    self.media_cmd(crate::infrastructure::music::Cmd::Next);
+                }
+
+                // 3. Speaker (28.0 px) - memudar halus saat kolom lirik dibuka
+                let speaker_alpha = (1.0 - t_lyr * 2.5).clamp(0.0, 1.0);
+                if speaker_alpha > 0.01 {
+                    let spk_rect = Rect::from_center_size(
+                        egui::pos2(baris.left() + base_left_w - 14.0, baris.center().y),
+                        egui::vec2(IB, IB),
+                    );
+                    let mut spk_ui = left_ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(spk_rect)
+                            .layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)),
+                    );
+                    spk_ui.spacing_mut().item_spacing.x = 0.0;
+                    let mut spk_theme = theme;
+                    spk_theme.ink = Color32::from_rgba_unmultiplied(
+                        theme.ink.r(),
+                        theme.ink.g(),
+                        theme.ink.b(),
+                        ((theme.ink.a() as f32) * speaker_alpha) as u8,
+                    );
+                    spk_theme.surface = Color32::from_rgba_unmultiplied(
+                        theme.surface.r(),
+                        theme.surface.g(),
+                        theme.surface.b(),
+                        ((theme.surface.a() as f32) * speaker_alpha) as u8,
+                    );
+                    if widgets::icon_button(&mut spk_ui, Icon::Speaker, IB, false, &spk_theme) {
+                        crate::infrastructure::os::toggle_volume_mute();
+                    }
+                }
+            }
+
+            // Kontrol pemutar yang memudar tidak boleh menerima klik: penghalang ini
+            // didaftarkan paling akhir sehingga menang atas semuanya.
+            if draw_left && left_alpha < 0.5 {
+                let kiri = Rect::from_min_size(area.min, egui::vec2(col_left_w, area.height()));
+                ui.interact(kiri, Id::new("p_lyr_full_blocker"), Sense::click_and_drag());
+            }
 
             // ---- Pemisah tipis ----
-            if col_right_w > 1.0 && t_lyr > 0.01 {
+            if draw_gap && col_right_w > 1.0 {
                 ui.add_space(gap * 0.5);
                 let div_x = ui.cursor().min.x;
-                let stroke_alpha = ((18.0 * t_lyr) as u8).clamp(0, 255);
+                let stroke_alpha = ((18.0 * t_lyr * left_alpha) as u8).clamp(0, 255);
                 ui.painter().line_segment(
                     [
                         egui::pos2(div_x, ui.cursor().min.y),
@@ -637,139 +746,192 @@ impl Noktah {
                     egui::vec2(col_right_w, scroll_h),
                 );
 
+                // Padding horizontal & ruang ikon semat hanya diaktifkan bertahap
+                // mengikuti `t_full` agar geometri mode split tetap persis sama.
+                let lyric_pad_x = style::S3 * t_full;
+                // Lebar bungkus teks memakai geometri TUJUAN, bukan lebar sesaat:
+                // baris hanya disusun ulang sekali saat toggle, tidak tiap frame,
+                // sehingga scroll tidak tersentak. Selisihnya ditutup clip.
+                let wrap_col_w = area.width() - (base_left_w + base_gap) * (1.0 - target_full);
+                let wrap_w = (wrap_col_w
+                    - style::S3 * target_full
+                    - egui::lerp(style::S2..=(style::S3 + 20.0), target_full))
+                .max(10.0);
+
                 {
+                    let (header_rect, _) = lyrics_ui.allocate_exact_size(
+                        egui::vec2(col_right_w, header_h),
+                        Sense::hover(),
+                    );
+                    let show_header_toggle = t_full > 0.01;
+                    let mut chips_left = header_rect.left();
+                    if show_header_toggle {
+                        let toggle_rect = Rect::from_min_size(
+                            egui::pos2(header_rect.left() + lyric_pad_x, header_rect.top()),
+                            egui::vec2(LYRIC_HEADER_TOGGLE_SIZE, header_h),
+                        );
+                        let mut hdr_toggle_ui = lyrics_ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(toggle_rect)
+                                .layout(egui::Layout::centered_and_justified(
+                                    egui::Direction::LeftToRight,
+                                )),
+                        );
+                        hdr_toggle_ui.set_clip_rect(toggle_rect.intersect(lyrics_ui.clip_rect()));
+                        if draw_lyrics_full_toggle(
+                            &mut hdr_toggle_ui,
+                            Id::new("p_lyr_full_toggle_header"),
+                            toggle_rect,
+                            Icon::LyricsOn,
+                            true,
+                            t_lyr * t_full,
+                            lyrics_full_tip,
+                            &theme,
+                        ) {
+                            toggle_lyrics_full = true;
+                        }
+                        chips_left = toggle_rect.right() + style::S1;
+                    }
+                    let chips_right = (header_rect.right() - lyric_pad_x).max(chips_left);
+                    let chips_rect = Rect::from_min_max(
+                        egui::pos2(chips_left, header_rect.top()),
+                        egui::pos2(chips_right, header_rect.bottom()),
+                    );
+                    let mut chips_ui = lyrics_ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(chips_rect)
+                            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                    );
+                    chips_ui.set_clip_rect(chips_rect.intersect(lyrics_ui.clip_rect()));
                     let offset_label = noktah_core::lyric_prefs::format_offset_ms(eff_offset_ms);
                     let menu_has_override = track_prefs.has_override();
-                    lyrics_ui.allocate_ui_with_layout(
-                        egui::vec2(col_right_w, header_h),
-                        egui::Layout::right_to_left(egui::Align::TOP),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            let mut draw_chip =
-                                |id_salt: &str, label: &str, width: f32, active: bool, highlight: bool, tip: &str| -> bool {
-                                    let (rect, _) = ui.allocate_exact_size(
-                                        egui::vec2(width, 18.0),
-                                        Sense::hover(),
-                                    );
-                                    let resp =
-                                        ui.interact(rect, Id::new(id_salt), Sense::click());
-                                    let bg = if active {
-                                        let c = theme.accent;
-                                        Color32::from_rgba_unmultiplied(
-                                            c.r(),
-                                            c.g(),
-                                            c.b(),
-                                            ((c.a() as f32) * t_lyr).round() as u8,
-                                        )
-                                    } else {
-                                        let a = if resp.hovered() { 34.0 } else { 18.0 };
-                                        Color32::from_rgba_unmultiplied(
-                                            theme.ink.r(),
-                                            theme.ink.g(),
-                                            theme.ink.b(),
-                                            (a * t_lyr).round() as u8,
-                                        )
-                                    };
-                                    let fg_base = if active {
-                                        crate::presentation::theme::on_color(theme.accent)
-                                    } else if highlight {
-                                        theme.accent
-                                    } else {
-                                        theme.dim
-                                    };
-                                    let fg = Color32::from_rgba_unmultiplied(
-                                        fg_base.r(),
-                                        fg_base.g(),
-                                        fg_base.b(),
-                                        ((fg_base.a() as f32) * t_lyr).round() as u8,
-                                    );
-                                    ui.painter().rect_filled(rect, Rounding::same(6.0), bg);
-                                    if !active {
-                                        let sc = if highlight { theme.accent } else { theme.ink };
-                                        let sa = if highlight { 120.0 } else { 28.0 };
-                                        ui.painter().rect_stroke(
-                                            rect,
-                                            Rounding::same(6.0),
-                                            Stroke::new(
-                                                0.5,
-                                                Color32::from_rgba_unmultiplied(
-                                                    sc.r(),
-                                                    sc.g(),
-                                                    sc.b(),
-                                                    (sa * t_lyr).round() as u8,
-                                                ),
-                                            ),
-                                        );
-                                    }
-                                    ui.painter().text(
-                                        rect.center(),
-                                        egui::Align2::CENTER_CENTER,
-                                        label,
-                                        egui::FontId::proportional(10.0),
-                                        fg,
-                                    );
-                                    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(tip)
-                                        .clicked()
-                                };
-
-                            // Chip offset/sumber (.lrc) popup trigger
-                            let ctrl_w = (offset_label.len() as f32 * 5.8 + 12.0).clamp(28.0, 58.0);
-                            if draw_chip(
-                                "p_lyr_controls",
-                                &offset_label,
-                                ctrl_w,
-                                self.music_menu_open,
-                                menu_has_override,
-                                noktah_core::i18n::t(lang, "music.controls_tip"),
-                            ) {
-                                toggle_menu = true;
-                            }
-
-                            // Chip sematan (tampil jika ada sematan atau drawer sedang terbuka)
-                            if pin_count > 0 || self.music_pins_open {
-                                let pin_label = if pin_count > 0 {
-                                    format!("P {pin_count}")
+                    {
+                        let ui = &mut chips_ui;
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let mut draw_chip =
+                            |id_salt: &str, label: &str, width: f32, active: bool, highlight: bool, tip: &str| -> bool {
+                                let (rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(width, 18.0),
+                                    Sense::hover(),
+                                );
+                                let resp =
+                                    ui.interact(rect, Id::new(id_salt), Sense::click());
+                                let bg = if active {
+                                    let c = theme.accent;
+                                    Color32::from_rgba_unmultiplied(
+                                        c.r(),
+                                        c.g(),
+                                        c.b(),
+                                        ((c.a() as f32) * t_lyr).round() as u8,
+                                    )
                                 } else {
-                                    "P".to_string()
+                                    let a = if resp.hovered() { 34.0 } else { 18.0 };
+                                    Color32::from_rgba_unmultiplied(
+                                        theme.ink.r(),
+                                        theme.ink.g(),
+                                        theme.ink.b(),
+                                        (a * t_lyr).round() as u8,
+                                    )
                                 };
-                                let pin_w = (pin_label.len() as f32 * 6.0 + 10.0).clamp(22.0, 44.0);
-                                if draw_chip(
-                                    "p_lyr_pins",
-                                    &pin_label,
-                                    pin_w,
-                                    self.music_pins_open,
-                                    pin_count > 0,
-                                    noktah_core::i18n::t(lang, "music.pins_title"),
-                                ) {
-                                    toggle_pins = true;
+                                let fg_base = if active {
+                                    crate::presentation::theme::on_color(theme.accent)
+                                } else if highlight {
+                                    theme.accent
+                                } else {
+                                    theme.dim
+                                };
+                                let fg = Color32::from_rgba_unmultiplied(
+                                    fg_base.r(),
+                                    fg_base.g(),
+                                    fg_base.b(),
+                                    ((fg_base.a() as f32) * t_lyr).round() as u8,
+                                );
+                                ui.painter().rect_filled(rect, Rounding::same(6.0), bg);
+                                if !active {
+                                    let sc = if highlight { theme.accent } else { theme.ink };
+                                    let sa = if highlight { 120.0 } else { 28.0 };
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        Rounding::same(6.0),
+                                        Stroke::new(
+                                            0.5,
+                                            Color32::from_rgba_unmultiplied(
+                                                sc.r(),
+                                                sc.g(),
+                                                sc.b(),
+                                                (sa * t_lyr).round() as u8,
+                                            ),
+                                        ),
+                                    );
                                 }
-                            }
+                                ui.painter().text(
+                                    rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    label,
+                                    egui::FontId::proportional(10.0),
+                                    fg,
+                                );
+                                resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(tip)
+                                    .clicked()
+                            };
 
-                            if show_rt_chips {
-                                if draw_chip(
-                                    "p_lyr_quick_t",
-                                    "T",
-                                    20.0,
-                                    self.settings.lyrics_translate,
-                                    false,
-                                    noktah_core::i18n::t(lang, "settings.lyrics_translate"),
-                                ) {
-                                    toggle_translate = true;
-                                }
-                                if draw_chip(
-                                    "p_lyr_quick_r",
-                                    "R",
-                                    20.0,
-                                    self.settings.lyrics_romaji,
-                                    false,
-                                    noktah_core::i18n::t(lang, "settings.lyrics_romaji"),
-                                ) {
-                                    toggle_romaji = true;
-                                }
+                        // Chip offset/sumber (.lrc) popup trigger
+                        let ctrl_w = (offset_label.len() as f32 * 5.8 + 12.0).clamp(28.0, 58.0);
+                        if draw_chip(
+                            "p_lyr_controls",
+                            &offset_label,
+                            ctrl_w,
+                            self.music_menu_open,
+                            menu_has_override,
+                            noktah_core::i18n::t(lang, "music.controls_tip"),
+                        ) {
+                            toggle_menu = true;
+                        }
+
+                        // Chip sematan (tampil jika ada sematan atau drawer sedang terbuka)
+                        if pin_count > 0 || self.music_pins_open {
+                            let pin_label = if pin_count > 0 {
+                                format!("P {pin_count}")
+                            } else {
+                                "P".to_string()
+                            };
+                            let pin_w = (pin_label.len() as f32 * 6.0 + 10.0).clamp(22.0, 44.0);
+                            if draw_chip(
+                                "p_lyr_pins",
+                                &pin_label,
+                                pin_w,
+                                self.music_pins_open,
+                                pin_count > 0,
+                                noktah_core::i18n::t(lang, "music.pins_title"),
+                            ) {
+                                toggle_pins = true;
                             }
-                        },
-                    );
+                        }
+
+                        if show_rt_chips {
+                            if draw_chip(
+                                "p_lyr_quick_t",
+                                "T",
+                                20.0,
+                                self.settings.lyrics_translate,
+                                false,
+                                noktah_core::i18n::t(lang, "settings.lyrics_translate"),
+                            ) {
+                                toggle_translate = true;
+                            }
+                            if draw_chip(
+                                "p_lyr_quick_r",
+                                "R",
+                                20.0,
+                                self.settings.lyrics_romaji,
+                                false,
+                                noktah_core::i18n::t(lang, "settings.lyrics_romaji"),
+                            ) {
+                                toggle_romaji = true;
+                            }
+                        }
+                    }
                 }
 
                 if self.lyrics.is_empty() {
@@ -777,12 +939,12 @@ impl Noktah {
                         ui.add_space((scroll_h * 0.22).max(4.0));
                         let (icon, msg) = match self.lyrics_status {
                             LyricsStatus::Searching => {
-                                (Icon::Sparkles, "Searching lyrics…")
+                                (Icon::Sparkles, noktah_core::i18n::t(lang, "music.searching"))
                             }
                             LyricsStatus::NotFound => {
-                                (Icon::Music, "No lyrics for this track")
+                                (Icon::Music, noktah_core::i18n::t(lang, "music.no_lyrics"))
                             }
-                            _ => (Icon::Music, "Start a track to see lyrics"),
+                            _ => (Icon::Music, noktah_core::i18n::t(lang, "music.lyrics_idle")),
                         };
                         let (g, _) = ui.allocate_exact_size(
                             egui::vec2(22.0, 22.0),
@@ -870,8 +1032,6 @@ impl Noktah {
                                 theme.dim.b(),
                                 sub_alpha,
                             );
-
-                            let wrap_w = (col_right_w - style::S2).max(10.0);
 
                             // GEOMETRI: diukur SELALU di `big_lyric_size` (`base + 2.5 px`). Tinggi slot
                             // tidak boleh menurun saat ukuran naik, jadi ini batas atas
@@ -974,13 +1134,14 @@ impl Noktah {
                             let stack_h = galley.size().y + sub_total_h;
                             let mut cy = row.top() + ((slot_h - stack_h) * 0.5).max(0.0);
                             let main_h = galley.size().y;
-                            ui.painter().galley(egui::pos2(row.left(), cy), galley, warna);
+                            let text_x = row.left() + lyric_pad_x;
+                            ui.painter().galley(egui::pos2(text_x, cy), galley, warna);
                             cy += main_h;
                             for sub_galley in sub_galleys {
                                 cy += LYRIC_SUB_GAP;
                                 let sh = sub_galley.size().y;
                                 ui.painter().galley(
-                                    egui::pos2(row.left(), cy),
+                                    egui::pos2(text_x, cy),
                                     sub_galley,
                                     sub_color,
                                 );
@@ -998,7 +1159,7 @@ impl Noktah {
                                     )
                                 });
                             let pin_rect = Rect::from_min_size(
-                                egui::pos2(row.right() - 16.0, row.top() + 2.0),
+                                egui::pos2(row.right() - lyric_pad_x - 16.0, row.top() + 2.0),
                                 egui::vec2(14.0, 14.0),
                             );
                             let pin_resp = if has_track && !self.music_menu_open && !self.music_pins_open {
@@ -1151,10 +1312,17 @@ impl Noktah {
         // Popup kontrol lirik (offset, sumber, impor .lrc lokal, privasi) & drawer sematan.
         // Digambar di `Order::Foreground` agar tidak menambah tinggi halaman (`CONTENT_BOTTOM = 132.0`).
         if let Some(lyrics_area) = lyrics_area_opt {
-            let popup_w = lyrics_area.width().clamp(210.0, 292.0);
+            const POPUP_MARGIN: f32 = 8.0;
+            const POPUP_STROKE: f32 = 0.75;
+            let max_popup_w = (area.width() - POPUP_STROKE * 2.0).max(120.0);
+            let popup_w = lyrics_area.width().clamp(210.0, 292.0).min(max_popup_w);
+            let inner_w = (popup_w - POPUP_MARGIN * 2.0).max(80.0);
             let popup_pos = egui::pos2(
-                (lyrics_area.right() - popup_w).max(area.left()),
-                lyrics_area.top() + 21.0,
+                (lyrics_area.right() - popup_w).clamp(
+                    area.left() + POPUP_STROKE,
+                    (area.right() - popup_w - POPUP_STROKE).max(area.left() + POPUP_STROKE),
+                ),
+                (lyrics_area.top() + 21.0).max(area.top() + POPUP_STROKE),
             );
             let popup_frame = egui::Frame::none()
                 .fill(Color32::from_rgba_unmultiplied(
@@ -1163,9 +1331,9 @@ impl Noktah {
                     theme.panel.b(),
                     245,
                 ))
-                .stroke(Stroke::new(0.75, Color32::from_white_alpha(38)))
+                .stroke(Stroke::new(POPUP_STROKE, Color32::from_white_alpha(38)))
                 .rounding(Rounding::same(10.0))
-                .inner_margin(egui::Margin::same(8.0));
+                .inner_margin(egui::Margin::same(POPUP_MARGIN));
 
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.music_menu_open = false;
@@ -1176,13 +1344,20 @@ impl Noktah {
                 egui::Area::new(Id::new("music_controls_popup"))
                     .order(egui::Order::Foreground)
                     .fixed_pos(popup_pos)
+                    .constrain(false)
                     .show(ui.ctx(), |ui| {
                         popup_frame.show(ui, |ui| {
-                            ui.set_width(popup_w - 16.0);
+                            ui.set_width(inner_w);
+                            ui.set_max_width(inner_w);
                             ui.spacing_mut().item_spacing.y = 4.0;
+                            // Sisakan margin bawah + stroke agar seluruh popup berhenti di <= area.bottom().
+                            let scroll_max_h =
+                                (area.bottom() - POPUP_STROKE - POPUP_MARGIN - ui.cursor().top())
+                                    .max(0.0);
                             egui::ScrollArea::vertical()
                                 .id_salt("music_controls_popup_scroll")
-                                .max_height(185.0)
+                                .min_scrolled_height(0.0)
+                                .max_height(scroll_max_h)
                                 .auto_shrink([false, true])
                                 .show(ui, |ui| {
                                     if !has_track {
@@ -1305,9 +1480,11 @@ impl Noktah {
                 egui::Area::new(Id::new("music_pins_drawer"))
                     .order(egui::Order::Foreground)
                     .fixed_pos(popup_pos)
+                    .constrain(false)
                     .show(ui.ctx(), |ui| {
                         popup_frame.show(ui, |ui| {
-                            ui.set_width(popup_w - 16.0);
+                            ui.set_width(inner_w);
+                            ui.set_max_width(inner_w);
                             ui.spacing_mut().item_spacing.y = 4.0;
                             ui.label(style::cap(
                                 noktah_core::i18n::t(lang, "music.pins_title"),
@@ -1319,9 +1496,16 @@ impl Noktah {
                                     theme.dim,
                                 ));
                             } else {
+                                // Hitung ruang gulir dari sisa aktual di bawah judul sampai area.bottom().
+                                let scroll_max_h = (area.bottom()
+                                    - POPUP_STROKE
+                                    - POPUP_MARGIN
+                                    - ui.cursor().top())
+                                .max(0.0);
                                 egui::ScrollArea::vertical()
                                     .id_salt("music_pins_drawer_scroll")
-                                    .max_height(145.0)
+                                    .min_scrolled_height(0.0)
+                                    .max_height(scroll_max_h)
                                     .auto_shrink([false, true])
                                     .show(ui, |ui| {
                                         for (p_idx, pin) in track_prefs.pinned.iter().enumerate() {
@@ -1334,69 +1518,105 @@ impl Noktah {
                                             let can_seek_pin = matched_idx
                                                 .and_then(|i| self.lyrics.get(i))
                                                 .is_some_and(|l| l.time >= 0.0);
+                                            let row_w = ui.available_width().min(inner_w);
+                                            // Gambar kanan-ke-kiri: tombol lepas, label sumber, lalu teks elipsis.
                                             ui.horizontal(|ui| {
+                                                ui.set_width(row_w);
                                                 ui.spacing_mut().item_spacing.x = 4.0;
-                                                let text_w = (popup_w - 76.0).max(80.0);
-                                                let disp = widgets::ellipsis_sized(
-                                                    ui,
-                                                    &pin.text,
-                                                    text_w,
-                                                    style::T_CAPTION,
-                                                );
-                                                let col = if can_seek_pin {
-                                                    theme.ink
-                                                } else {
-                                                    theme.dim
-                                                };
-                                                let label_resp = ui.add(
-                                                    egui::Label::new(style::cap(disp, col)).sense(
-                                                        if can_seek_pin {
-                                                            Sense::click()
-                                                        } else {
-                                                            Sense::hover()
-                                                        },
-                                                    ),
-                                                );
-                                                if can_seek_pin {
-                                                    if label_resp
-                                                        .on_hover_cursor(
-                                                            egui::CursorIcon::PointingHand,
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        if let Some(target_line) = matched_idx
-                                                            .and_then(|i| self.lyrics.get(i))
-                                                        {
-                                                            seek = Some(
-                                                                noktah_core::lrc::seek_target_ms(
-                                                                    target_line.time,
-                                                                    eff_offset_ms,
-                                                                ),
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        if widgets::chip_button(
+                                                            ui,
+                                                            noktah_core::i18n::t(
+                                                                lang,
+                                                                "music.unpin",
+                                                            ),
+                                                            false,
+                                                            &theme,
+                                                        ) {
+                                                            unpin_idx = Some(p_idx);
+                                                        }
+                                                        if !pin.source.is_empty() {
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    style::micro_mono(
+                                                                        pin.source.clone(),
+                                                                        theme.faint,
+                                                                    ),
+                                                                )
+                                                                .truncate(),
                                                             );
                                                         }
-                                                    }
-                                                } else {
-                                                    label_resp.on_hover_text(
-                                                        noktah_core::i18n::t(
-                                                            lang,
-                                                            "music.pin_unavailable",
-                                                        ),
-                                                    );
-                                                }
-                                                if !pin.source.is_empty() {
-                                                    ui.label(style::micro_mono(
-                                                        pin.source.clone(),
-                                                        theme.faint,
-                                                    ));
-                                                }
-                                                if widgets::chip_button(
-                                                    ui,
-                                                    noktah_core::i18n::t(lang, "music.unpin"),
-                                                    false,
-                                                    &theme,
-                                                ) {
-                                                    unpin_idx = Some(p_idx);
-                                                }
+                                                        let text_w = ui.available_width().max(0.0);
+                                                        if text_w > 0.0 {
+                                                            let disp = widgets::ellipsis_sized(
+                                                                ui,
+                                                                &pin.text,
+                                                                text_w,
+                                                                style::T_CAPTION,
+                                                            );
+                                                            let col = if can_seek_pin {
+                                                                theme.ink
+                                                            } else {
+                                                                theme.dim
+                                                            };
+                                                            let label_resp = ui
+                                                                .with_layout(
+                                                                    egui::Layout::left_to_right(
+                                                                        egui::Align::Center,
+                                                                    ),
+                                                                    |ui| {
+                                                                        ui.set_max_width(text_w);
+                                                                        ui.add(
+                                                                            egui::Label::new(
+                                                                                style::cap(
+                                                                                    disp, col,
+                                                                                ),
+                                                                            )
+                                                                            .truncate()
+                                                                            .sense(
+                                                                                if can_seek_pin {
+                                                                                    Sense::click()
+                                                                                } else {
+                                                                                    Sense::hover()
+                                                                                },
+                                                                            ),
+                                                                        )
+                                                                    },
+                                                                )
+                                                                .inner;
+                                                            if can_seek_pin {
+                                                                if label_resp
+                                                                    .on_hover_cursor(
+                                                                        egui::CursorIcon::PointingHand,
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    if let Some(target_line) =
+                                                                        matched_idx.and_then(|i| {
+                                                                            self.lyrics.get(i)
+                                                                        })
+                                                                    {
+                                                                        seek = Some(
+                                                                            noktah_core::lrc::seek_target_ms(
+                                                                                target_line.time,
+                                                                                eff_offset_ms,
+                                                                            ),
+                                                                        );
+                                                                    }
+                                                                }
+                                                            } else {
+                                                                label_resp.on_hover_text(
+                                                                    noktah_core::i18n::t(
+                                                                        lang,
+                                                                        "music.pin_unavailable",
+                                                                    ),
+                                                                );
+                                                            }
+                                                        }
+                                                    },
+                                                );
                                             });
                                         }
                                     });
@@ -1406,6 +1626,28 @@ impl Noktah {
             }
         }
 
+        if toggle_lyrics_full {
+            if !self.settings.lyrics_enabled {
+                self.settings.lyrics_enabled = true;
+                self.settings.lyrics_full = true;
+                self.touch_settings();
+                if self.media.active {
+                    let track = format!("{}|{}", self.media.title, self.media.artist);
+                    if self.lyrics_for != track || self.lyrics.is_empty() {
+                        self.lyrics_for = track.clone();
+                        self.lyrics_status = LyricsStatus::Searching;
+                        self.lyrics_provider.clear();
+                        self.lyrics_synced = false;
+                        let req = self.build_lyrics_request(track);
+                        let _ = self.lyrics_client.tx.send(req);
+                    }
+                }
+            } else {
+                self.settings.lyrics_full = !self.settings.lyrics_full;
+                self.touch_settings();
+            }
+            ui.ctx().request_repaint();
+        }
         if toggle_menu {
             self.music_menu_open = !self.music_menu_open;
             if self.music_menu_open {

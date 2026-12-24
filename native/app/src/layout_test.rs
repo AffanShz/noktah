@@ -409,6 +409,7 @@ mod tests {
                 font.clone(),
                 color,
                 200.0,
+                false,
             );
             assert_eq!(resp_short.rect.width(), 200.0);
 
@@ -419,6 +420,7 @@ mod tests {
                 font,
                 color,
                 100.0,
+                false,
             );
             assert_eq!(resp_long.rect.width(), 100.0);
         });
@@ -3060,6 +3062,7 @@ mod tests {
                         pending_approval_count: 0,
                         focus_dnd_rem: None,
                         custom_tile: None,
+                        peek: false,
                     };
                     mini::draw(&painter, pill_rect, &mini_ctx);
                 });
@@ -3655,6 +3658,7 @@ mod tests {
                         pending_approval_count: 0,
                         focus_dnd_rem: None,
                         custom_tile: None,
+                        peek: false,
                     };
                     mini::draw(&painter, pill_rect, &mini_ctx);
                 },
@@ -3998,6 +4002,7 @@ mod tests {
                         pending_approval_count: 0,
                         focus_dnd_rem: None,
                         custom_tile: None,
+                        peek: false,
                     };
                     mini::draw(&painter.with_clip_rect(pill), pill, &mctx);
                 },
