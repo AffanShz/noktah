@@ -778,12 +778,12 @@ impl Noktah {
                         ui.add_space((scroll_h * 0.22).max(4.0));
                         let (icon, msg) = match self.lyrics_status {
                             LyricsStatus::Searching => {
-                                (Icon::Sparkles, "Searching lyrics…")
+                                (Icon::Sparkles, noktah_core::i18n::t(lang, "music.searching"))
                             }
                             LyricsStatus::NotFound => {
-                                (Icon::Music, "No lyrics for this track")
+                                (Icon::Music, noktah_core::i18n::t(lang, "music.no_lyrics"))
                             }
-                            _ => (Icon::Music, "Start a track to see lyrics"),
+                            _ => (Icon::Music, noktah_core::i18n::t(lang, "music.lyrics_idle")),
                         };
                         let (g, _) = ui.allocate_exact_size(
                             egui::vec2(22.0, 22.0),
@@ -1152,10 +1152,17 @@ impl Noktah {
         // Popup kontrol lirik (offset, sumber, impor .lrc lokal, privasi) & drawer sematan.
         // Digambar di `Order::Foreground` agar tidak menambah tinggi halaman (`CONTENT_BOTTOM = 132.0`).
         if let Some(lyrics_area) = lyrics_area_opt {
-            let popup_w = lyrics_area.width().clamp(210.0, 292.0);
+            const POPUP_MARGIN: f32 = 8.0;
+            const POPUP_STROKE: f32 = 0.75;
+            let max_popup_w = (area.width() - POPUP_STROKE * 2.0).max(120.0);
+            let popup_w = lyrics_area.width().clamp(210.0, 292.0).min(max_popup_w);
+            let inner_w = (popup_w - POPUP_MARGIN * 2.0).max(80.0);
             let popup_pos = egui::pos2(
-                (lyrics_area.right() - popup_w).max(area.left()),
-                lyrics_area.top() + 21.0,
+                (lyrics_area.right() - popup_w).clamp(
+                    area.left() + POPUP_STROKE,
+                    (area.right() - popup_w - POPUP_STROKE).max(area.left() + POPUP_STROKE),
+                ),
+                (lyrics_area.top() + 21.0).max(area.top() + POPUP_STROKE),
             );
             let popup_frame = egui::Frame::none()
                 .fill(Color32::from_rgba_unmultiplied(
@@ -1164,9 +1171,9 @@ impl Noktah {
                     theme.panel.b(),
                     245,
                 ))
-                .stroke(Stroke::new(0.75, Color32::from_white_alpha(38)))
+                .stroke(Stroke::new(POPUP_STROKE, Color32::from_white_alpha(38)))
                 .rounding(Rounding::same(10.0))
-                .inner_margin(egui::Margin::same(8.0));
+                .inner_margin(egui::Margin::same(POPUP_MARGIN));
 
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.music_menu_open = false;
@@ -1177,13 +1184,20 @@ impl Noktah {
                 egui::Area::new(Id::new("music_controls_popup"))
                     .order(egui::Order::Foreground)
                     .fixed_pos(popup_pos)
+                    .constrain(false)
                     .show(ui.ctx(), |ui| {
                         popup_frame.show(ui, |ui| {
-                            ui.set_width(popup_w - 16.0);
+                            ui.set_width(inner_w);
+                            ui.set_max_width(inner_w);
                             ui.spacing_mut().item_spacing.y = 4.0;
+                            // Sisakan margin bawah + stroke agar seluruh popup berhenti di <= area.bottom().
+                            let scroll_max_h =
+                                (area.bottom() - POPUP_STROKE - POPUP_MARGIN - ui.cursor().top())
+                                    .max(0.0);
                             egui::ScrollArea::vertical()
                                 .id_salt("music_controls_popup_scroll")
-                                .max_height(185.0)
+                                .min_scrolled_height(0.0)
+                                .max_height(scroll_max_h)
                                 .auto_shrink([false, true])
                                 .show(ui, |ui| {
                                     if !has_track {
@@ -1306,9 +1320,11 @@ impl Noktah {
                 egui::Area::new(Id::new("music_pins_drawer"))
                     .order(egui::Order::Foreground)
                     .fixed_pos(popup_pos)
+                    .constrain(false)
                     .show(ui.ctx(), |ui| {
                         popup_frame.show(ui, |ui| {
-                            ui.set_width(popup_w - 16.0);
+                            ui.set_width(inner_w);
+                            ui.set_max_width(inner_w);
                             ui.spacing_mut().item_spacing.y = 4.0;
                             ui.label(style::cap(
                                 noktah_core::i18n::t(lang, "music.pins_title"),
@@ -1320,9 +1336,16 @@ impl Noktah {
                                     theme.dim,
                                 ));
                             } else {
+                                // Hitung ruang gulir dari sisa aktual di bawah judul sampai area.bottom().
+                                let scroll_max_h = (area.bottom()
+                                    - POPUP_STROKE
+                                    - POPUP_MARGIN
+                                    - ui.cursor().top())
+                                .max(0.0);
                                 egui::ScrollArea::vertical()
                                     .id_salt("music_pins_drawer_scroll")
-                                    .max_height(145.0)
+                                    .min_scrolled_height(0.0)
+                                    .max_height(scroll_max_h)
                                     .auto_shrink([false, true])
                                     .show(ui, |ui| {
                                         for (p_idx, pin) in track_prefs.pinned.iter().enumerate() {
@@ -1335,69 +1358,105 @@ impl Noktah {
                                             let can_seek_pin = matched_idx
                                                 .and_then(|i| self.lyrics.get(i))
                                                 .is_some_and(|l| l.time >= 0.0);
+                                            let row_w = ui.available_width().min(inner_w);
+                                            // Gambar kanan-ke-kiri: tombol lepas, label sumber, lalu teks elipsis.
                                             ui.horizontal(|ui| {
+                                                ui.set_width(row_w);
                                                 ui.spacing_mut().item_spacing.x = 4.0;
-                                                let text_w = (popup_w - 76.0).max(80.0);
-                                                let disp = widgets::ellipsis_sized(
-                                                    ui,
-                                                    &pin.text,
-                                                    text_w,
-                                                    style::T_CAPTION,
-                                                );
-                                                let col = if can_seek_pin {
-                                                    theme.ink
-                                                } else {
-                                                    theme.dim
-                                                };
-                                                let label_resp = ui.add(
-                                                    egui::Label::new(style::cap(disp, col)).sense(
-                                                        if can_seek_pin {
-                                                            Sense::click()
-                                                        } else {
-                                                            Sense::hover()
-                                                        },
-                                                    ),
-                                                );
-                                                if can_seek_pin {
-                                                    if label_resp
-                                                        .on_hover_cursor(
-                                                            egui::CursorIcon::PointingHand,
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        if let Some(target_line) = matched_idx
-                                                            .and_then(|i| self.lyrics.get(i))
-                                                        {
-                                                            seek = Some(
-                                                                noktah_core::lrc::seek_target_ms(
-                                                                    target_line.time,
-                                                                    eff_offset_ms,
-                                                                ),
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        if widgets::chip_button(
+                                                            ui,
+                                                            noktah_core::i18n::t(
+                                                                lang,
+                                                                "music.unpin",
+                                                            ),
+                                                            false,
+                                                            &theme,
+                                                        ) {
+                                                            unpin_idx = Some(p_idx);
+                                                        }
+                                                        if !pin.source.is_empty() {
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    style::micro_mono(
+                                                                        pin.source.clone(),
+                                                                        theme.faint,
+                                                                    ),
+                                                                )
+                                                                .truncate(),
                                                             );
                                                         }
-                                                    }
-                                                } else {
-                                                    label_resp.on_hover_text(
-                                                        noktah_core::i18n::t(
-                                                            lang,
-                                                            "music.pin_unavailable",
-                                                        ),
-                                                    );
-                                                }
-                                                if !pin.source.is_empty() {
-                                                    ui.label(style::micro_mono(
-                                                        pin.source.clone(),
-                                                        theme.faint,
-                                                    ));
-                                                }
-                                                if widgets::chip_button(
-                                                    ui,
-                                                    noktah_core::i18n::t(lang, "music.unpin"),
-                                                    false,
-                                                    &theme,
-                                                ) {
-                                                    unpin_idx = Some(p_idx);
-                                                }
+                                                        let text_w = ui.available_width().max(0.0);
+                                                        if text_w > 0.0 {
+                                                            let disp = widgets::ellipsis_sized(
+                                                                ui,
+                                                                &pin.text,
+                                                                text_w,
+                                                                style::T_CAPTION,
+                                                            );
+                                                            let col = if can_seek_pin {
+                                                                theme.ink
+                                                            } else {
+                                                                theme.dim
+                                                            };
+                                                            let label_resp = ui
+                                                                .with_layout(
+                                                                    egui::Layout::left_to_right(
+                                                                        egui::Align::Center,
+                                                                    ),
+                                                                    |ui| {
+                                                                        ui.set_max_width(text_w);
+                                                                        ui.add(
+                                                                            egui::Label::new(
+                                                                                style::cap(
+                                                                                    disp, col,
+                                                                                ),
+                                                                            )
+                                                                            .truncate()
+                                                                            .sense(
+                                                                                if can_seek_pin {
+                                                                                    Sense::click()
+                                                                                } else {
+                                                                                    Sense::hover()
+                                                                                },
+                                                                            ),
+                                                                        )
+                                                                    },
+                                                                )
+                                                                .inner;
+                                                            if can_seek_pin {
+                                                                if label_resp
+                                                                    .on_hover_cursor(
+                                                                        egui::CursorIcon::PointingHand,
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    if let Some(target_line) =
+                                                                        matched_idx.and_then(|i| {
+                                                                            self.lyrics.get(i)
+                                                                        })
+                                                                    {
+                                                                        seek = Some(
+                                                                            noktah_core::lrc::seek_target_ms(
+                                                                                target_line.time,
+                                                                                eff_offset_ms,
+                                                                            ),
+                                                                        );
+                                                                    }
+                                                                }
+                                                            } else {
+                                                                label_resp.on_hover_text(
+                                                                    noktah_core::i18n::t(
+                                                                        lang,
+                                                                        "music.pin_unavailable",
+                                                                    ),
+                                                                );
+                                                            }
+                                                        }
+                                                    },
+                                                );
                                             });
                                         }
                                     });

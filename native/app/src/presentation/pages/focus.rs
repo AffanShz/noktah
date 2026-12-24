@@ -96,12 +96,12 @@ impl Noktah {
         let target = self.settings.daily_focus_target.max(1);
         let focus_mins = self.pomodoro.focus_secs_today / 60;
 
-        let header_h = widgets::page_header(ui, "FOCUS", &theme, |ui| {
+        let header_h = widgets::page_header(ui, self.tr("focus.header"), &theme, |ui| {
             ui.spacing_mut().item_spacing.x = style::S1;
-            if compact_header_chip(ui, "Recap", self.focus_recap_mode, &theme) {
+            if compact_header_chip(ui, self.tr("focus.tab_recap"), self.focus_recap_mode, &theme) {
                 self.focus_recap_mode = true;
             }
-            if compact_header_chip(ui, "Timer", !self.focus_recap_mode, &theme) {
+            if compact_header_chip(ui, self.tr("focus.tab_timer"), !self.focus_recap_mode, &theme) {
                 self.focus_recap_mode = false;
             }
             ui.add_space(style::S1);
@@ -251,7 +251,12 @@ impl Noktah {
                                     }
                                     self.save_pomodoro();
                                 }
-                                if widgets::pill_button(ui, "Reset", false, &theme) {
+                                if widgets::pill_button(
+                                    ui,
+                                    self.tr("focus.reset"),
+                                    false,
+                                    &theme,
+                                ) {
                                     self.pomodoro.reset_with(
                                         self.settings.focus_minutes,
                                         self.settings.break_minutes,
@@ -262,16 +267,16 @@ impl Noktah {
                         }
                         PomodoroPrompt::None => {
                             let status = if rem == 0 {
-                                "Session complete"
+                                self.tr("focus.session_complete")
                             } else if self.pomodoro.running {
                                 match self.pomodoro.mode {
-                                    PomodoroMode::Focus => "Focusing",
-                                    _ => "On a break",
+                                    PomodoroMode::Focus => self.tr("focus.focusing"),
+                                    _ => self.tr("focus.on_break"),
                                 }
                             } else if rem < total {
-                                "Paused"
+                                self.tr("focus.paused")
                             } else {
-                                "Ready when you are"
+                                self.tr("focus.ready_when")
                             };
                             ui.label(
                                 egui::RichText::new(status)
@@ -283,9 +288,9 @@ impl Noktah {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = style::S2;
                                 let mode_label = match self.pomodoro.mode {
-                                    PomodoroMode::Focus => "Focus session",
-                                    PomodoroMode::ShortBreak => "Short break",
-                                    PomodoroMode::LongBreak => "Long break",
+                                    PomodoroMode::Focus => self.tr("focus.session_work"),
+                                    PomodoroMode::ShortBreak => self.tr("focus.break_short"),
+                                    PomodoroMode::LongBreak => self.tr("focus.break_long"),
                                 };
                                 ui.label(style::cap(mode_label, theme.dim));
 
@@ -321,9 +326,18 @@ impl Noktah {
                                 let seg_w = widgets::segmented(
                                     ui,
                                     &[
-                                        ("Focus", self.pomodoro.mode == PomodoroMode::Focus),
-                                        ("Short", self.pomodoro.mode == PomodoroMode::ShortBreak),
-                                        ("Long", self.pomodoro.mode == PomodoroMode::LongBreak),
+                                        (
+                                            self.tr("focus.seg_focus"),
+                                            self.pomodoro.mode == PomodoroMode::Focus,
+                                        ),
+                                        (
+                                            self.tr("focus.seg_short"),
+                                            self.pomodoro.mode == PomodoroMode::ShortBreak,
+                                        ),
+                                        (
+                                            self.tr("focus.seg_long"),
+                                            self.pomodoro.mode == PomodoroMode::LongBreak,
+                                        ),
                                     ],
                                     &theme,
                                 );
@@ -345,9 +359,9 @@ impl Noktah {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         let label = if self.pomodoro.running {
-                                            "Pause"
+                                            self.tr("focus.pause")
                                         } else {
-                                            "Start"
+                                            self.tr("focus.start")
                                         };
                                         if widgets::pill_button(ui, label, true, &theme) {
                                             if !self.pomodoro.running
@@ -362,7 +376,12 @@ impl Noktah {
                                             self.save_pomodoro();
                                         }
                                         ui.add_space(style::S2);
-                                        if widgets::pill_button(ui, "Reset", false, &theme) {
+                                        if widgets::pill_button(
+                                            ui,
+                                            self.tr("focus.reset"),
+                                            false,
+                                            &theme,
+                                        ) {
                                             self.pomodoro.reset_with(
                                                 self.settings.focus_minutes,
                                                 self.settings.break_minutes,
@@ -379,24 +398,91 @@ impl Noktah {
         });
 
         // Popup pemilih tugas fokus (Order::Foreground agar tidak terpotong clip panel).
+        // Diletakkan di samping chip (menghindari chip) agar punya tinggi penuh di dalam area.
         if picker_open && self.pomodoro.prompt == PomodoroPrompt::None {
             if let Some(anchor) = chip_rect {
-                let popup_pos = egui::pos2(
-                    (anchor.right() - 190.0).max(area.left()),
-                    anchor.bottom() + 4.0,
-                );
+                const POPUP_MARGIN: f32 = 6.0;
+                const POPUP_STROKE: f32 = 1.0;
+                const OUTER_PAD: f32 = (POPUP_MARGIN + POPUP_STROKE) * 2.0;
+                const GAP: f32 = 4.0;
+                const DESIRED_OUTER_W: f32 = 194.0;
+
+                let left_space = (anchor.left() - GAP - (area.left() + POPUP_STROKE)).max(0.0);
+                let right_space = ((area.right() - POPUP_STROKE) - (anchor.right() + GAP)).max(0.0);
+                let (popup_x, popup_y, outer_w, max_bottom) = if right_space >= DESIRED_OUTER_W {
+                    (
+                        anchor.right() + GAP,
+                        area.top() + POPUP_STROKE,
+                        DESIRED_OUTER_W,
+                        area.bottom() - POPUP_STROKE,
+                    )
+                } else if left_space >= DESIRED_OUTER_W {
+                    (
+                        anchor.left() - GAP - DESIRED_OUTER_W,
+                        area.top() + POPUP_STROKE,
+                        DESIRED_OUTER_W,
+                        area.bottom() - POPUP_STROKE,
+                    )
+                } else if left_space.max(right_space) >= 140.0 {
+                    if left_space >= right_space {
+                        let w = left_space.min(DESIRED_OUTER_W);
+                        (
+                            anchor.left() - GAP - w,
+                            area.top() + POPUP_STROKE,
+                            w,
+                            area.bottom() - POPUP_STROKE,
+                        )
+                    } else {
+                        let w = right_space.min(DESIRED_OUTER_W);
+                        (
+                            anchor.right() + GAP,
+                            area.top() + POPUP_STROKE,
+                            w,
+                            area.bottom() - POPUP_STROKE,
+                        )
+                    }
+                } else {
+                    let w = DESIRED_OUTER_W.min((area.width() - POPUP_STROKE * 2.0).max(80.0));
+                    let x = (anchor.right() - w).clamp(
+                        area.left() + POPUP_STROKE,
+                        (area.right() - w - POPUP_STROKE).max(area.left() + POPUP_STROKE),
+                    );
+                    let above_space = (anchor.top() - GAP - (area.top() + POPUP_STROKE)).max(0.0);
+                    let below_space =
+                        ((area.bottom() - POPUP_STROKE) - (anchor.bottom() + GAP)).max(0.0);
+                    if above_space >= below_space {
+                        (x, area.top() + POPUP_STROKE, w, anchor.top() - GAP)
+                    } else {
+                        (x, anchor.bottom() + GAP, w, area.bottom() - POPUP_STROKE)
+                    }
+                };
+                let inner_w = (outer_w - OUTER_PAD).max(60.0);
+                let popup_pos = egui::pos2(popup_x, popup_y);
+
                 let area_resp = egui::Area::new(egui::Id::new("focus_task_picker_area"))
                     .order(egui::Order::Foreground)
                     .fixed_pos(popup_pos)
+                    .constrain(false)
+                    .interactable(true)
                     .show(ui.ctx(), |ui| {
                         egui::Frame::none()
                             .fill(Color32::from_rgb(28, 29, 34))
                             .rounding(Rounding::same(style::R_SMALL))
-                            .stroke(egui::Stroke::new(1.0, Color32::from_white_alpha(28)))
-                            .inner_margin(egui::Margin::same(6.0))
+                            .stroke(egui::Stroke::new(
+                                POPUP_STROKE,
+                                Color32::from_white_alpha(28),
+                            ))
+                            .inner_margin(egui::Margin::same(POPUP_MARGIN))
                             .show(ui, |ui| {
-                                ui.set_width(180.0);
-                                ui.label(style::cap(self.tr("focus.task_picker"), theme.faint));
+                                ui.set_width(inner_w);
+                                ui.set_max_width(inner_w);
+                                ui.add(
+                                    egui::Label::new(style::cap(
+                                        self.tr("focus.task_picker"),
+                                        theme.faint,
+                                    ))
+                                    .truncate(),
+                                );
                                 ui.add_space(2.0);
                                 if self.pomodoro.linked_task_id.is_some()
                                     && ui
@@ -406,7 +492,7 @@ impl Noktah {
                                                 theme.accent,
                                             ))
                                             .fill(Color32::TRANSPARENT)
-                                            .min_size(egui::vec2(180.0, 20.0)),
+                                            .min_size(egui::vec2(inner_w, 20.0)),
                                         )
                                         .clicked()
                                 {
@@ -421,21 +507,51 @@ impl Noktah {
                                     .map(|t| (t.id.clone(), t.text.clone()))
                                     .collect();
                                 if open_todos.is_empty() {
-                                    ui.label(style::cap(self.tr("focus.task_empty"), theme.dim));
+                                    ui.add(
+                                        egui::Label::new(style::cap(
+                                            self.tr("focus.task_empty"),
+                                            theme.dim,
+                                        ))
+                                        .truncate(),
+                                    );
                                 } else {
+                                    let list_max_h =
+                                        (max_bottom - POPUP_MARGIN - ui.cursor().top()).max(0.0);
                                     egui::ScrollArea::vertical()
-                                        .max_height(110.0)
+                                        .id_salt("focus_task_picker_scroll")
+                                        .min_scrolled_height(0.0)
+                                        .max_height(list_max_h)
+                                        .auto_shrink([false, true])
                                         .show(ui, |ui| {
+                                            let pad_x = ui.spacing().button_padding.x * 2.0 + 2.0;
                                             for (id, text) in open_todos {
+                                                let row_w = ui.available_width().min(inner_w);
                                                 let selected = self
                                                     .pomodoro
                                                     .linked_task_id
                                                     .as_deref()
                                                     == Some(id.as_str());
-                                                if ui
-                                                    .selectable_label(selected, &text)
-                                                    .clicked()
-                                                {
+                                                let disp = widgets::ellipsis_sized(
+                                                    ui,
+                                                    &text,
+                                                    (row_w - pad_x).max(16.0),
+                                                    style::T_CAPTION,
+                                                );
+                                                let resp = ui.add_sized(
+                                                    [row_w, 18.0],
+                                                    egui::SelectableLabel::new(
+                                                        selected,
+                                                        style::cap(
+                                                            disp,
+                                                            if selected {
+                                                                theme.ink
+                                                            } else {
+                                                                theme.dim
+                                                            },
+                                                        ),
+                                                    ),
+                                                );
+                                                if resp.on_hover_text(&text).clicked() {
                                                     self.pomodoro.link_task(id, text);
                                                     self.save_pomodoro();
                                                     picker_open = false;
@@ -446,11 +562,12 @@ impl Noktah {
                             });
                     });
                 let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                let popup_hit_rect = area_resp.response.rect.expand(POPUP_STROKE);
                 let outside_click = ui.input(|i| i.pointer.any_click())
                     && ui.input(|i| {
                         i.pointer
                             .interact_pos()
-                            .map(|p| !area_resp.response.rect.contains(p) && !anchor.contains(p))
+                            .map(|p| !popup_hit_rect.contains(p) && !anchor.contains(p))
                             .unwrap_or(false)
                     });
                 if esc || outside_click {
@@ -516,21 +633,44 @@ impl Noktah {
                                 } else {
                                     entry.task_title.as_str()
                                 };
+                                let row_w = ui.available_width();
+                                let metric = format!(
+                                    "{}x • {}",
+                                    entry.sessions,
+                                    format_focus_duration(entry.focus_secs)
+                                );
+                                // Gambar kanan-ke-kiri agar metrik selalu terlihat dan judul terpotong di sisa lebar.
                                 ui.horizontal(|ui| {
-                                    ui.add(
-                                        egui::Label::new(style::cap(title, theme.ink)).truncate(),
-                                    );
+                                    ui.set_width(row_w);
+                                    ui.spacing_mut().item_spacing.x = style::S2;
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            ui.label(style::cap(
-                                                format!(
-                                                    "{}x • {}",
-                                                    entry.sessions,
-                                                    format_focus_duration(entry.focus_secs)
-                                                ),
-                                                theme.dim,
-                                            ));
+                                            ui.label(style::cap(metric, theme.dim));
+                                            let title_w = ui.available_width().max(0.0);
+                                            if title_w > 0.0 {
+                                                let disp = widgets::ellipsis_sized(
+                                                    ui,
+                                                    title,
+                                                    title_w,
+                                                    style::T_CAPTION,
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.set_max_width(title_w);
+                                                        ui.add(
+                                                            egui::Label::new(style::cap(
+                                                                disp, theme.ink,
+                                                            ))
+                                                            .truncate(),
+                                                        )
+                                                        .on_hover_text(title);
+                                                    },
+                                                );
+                                            }
                                         },
                                     );
                                 });
