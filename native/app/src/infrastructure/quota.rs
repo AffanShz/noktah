@@ -27,6 +27,8 @@
 
 use serde::Deserialize;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Satu jendela kuota. `sisa` 0..1 (1 = penuh).
@@ -622,10 +624,32 @@ fn fetch_partial() -> QuotaSnapshot {
 
 /* ------------------------------------------------------------- worker */
 
+/// Apakah pengambilan kuota harus aktif untuk pilihan widget Beranda ini.
+/// `Unknown` diperlakukan sama seperti `Quota` agar setelan lama/asing aman.
+pub fn is_active_for(widget: noktah_core::HomeWidget) -> bool {
+    matches!(
+        widget,
+        noktah_core::HomeWidget::Quota | noktah_core::HomeWidget::Unknown
+    )
+}
+
+/// Keputusan murni apakah worker kuota boleh melakukan fetch pada putaran ini.
+pub(crate) fn should_fetch(
+    active: bool,
+    dipaksa: bool,
+    terakhir_elapsed: Option<Duration>,
+) -> bool {
+    if !active {
+        return false;
+    }
+    dipaksa || terakhir_elapsed.map_or(true, |e| e > REFRESH)
+}
+
 /// Sisi UI dari worker kuota.
 pub struct QuotaHandle {
     pub rx: std::sync::mpsc::Receiver<QuotaSnapshot>,
     pub tx: std::sync::mpsc::Sender<()>,
+    pub active: Arc<AtomicBool>,
 }
 
 impl QuotaHandle {
@@ -633,7 +657,19 @@ impl QuotaHandle {
     pub fn dummy() -> Self {
         let (_, rx) = std::sync::mpsc::channel();
         let (tx, _) = std::sync::mpsc::channel();
-        Self { rx, tx }
+        Self {
+            rx,
+            tx,
+            active: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Relaxed)
+    }
+
+    pub fn set_active(&self, active: bool) {
+        self.active.store(active, Ordering::Relaxed);
     }
 }
 
@@ -646,16 +682,18 @@ const REFRESH: Duration = Duration::from_secs(180);
 /// Mengikuti pola worker cuaca: satu thread, kanal masuk untuk meminta
 /// penyegaran, kanal keluar untuk hasil. Kalau 9Router mati, worker tetap
 /// hidup dan mencoba lagi di putaran berikutnya.
-pub fn spawn(ctx: eframe::egui::Context) -> QuotaHandle {
+pub fn spawn(ctx: eframe::egui::Context, initial_active: bool) -> QuotaHandle {
     let (tx_out, rx_out) = std::sync::mpsc::channel();
     let (tx_req, rx_req) = std::sync::mpsc::channel::<()>();
+    let active = Arc::new(AtomicBool::new(initial_active));
+    let active_bg = Arc::clone(&active);
 
     let _ = std::thread::Builder::new()
         .name("noktah-quota".into())
         .stack_size(256 * 1024)
         .spawn(move || {
             let mut terakhir: Option<std::time::Instant> = None;
-            let mut dipaksa = true;
+            let mut dipaksa = initial_active;
 
             // Angka terakhir yang berhasil, dipakai sbg cadangan ketika 9Router
             // sedang gagal sesaat. Antigravity upstream kadang membalas
@@ -666,14 +704,23 @@ pub fn spawn(ctx: eframe::egui::Context) -> QuotaHandle {
             loop {
                 loop {
                     match rx_req.try_recv() {
-                        Ok(()) => dipaksa = true,
+                        Ok(()) => {
+                            // Baca flag per permintaan: UI bisa menyalakannya
+                            // tepat sebelum mengirim sinyal ini.
+                            if active_bg.load(Ordering::Relaxed) {
+                                dipaksa = true;
+                            }
+                        }
                         Err(std::sync::mpsc::TryRecvError::Empty) => break,
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
                     }
                 }
 
-                let perlu = dipaksa
-                    || terakhir.map_or(true, |t: std::time::Instant| t.elapsed() > REFRESH);
+                let perlu = should_fetch(
+                    active_bg.load(Ordering::Relaxed),
+                    dipaksa,
+                    terakhir.map(|t| t.elapsed()),
+                );
 
                 if perlu {
                     dipaksa = false;
@@ -704,7 +751,11 @@ pub fn spawn(ctx: eframe::egui::Context) -> QuotaHandle {
             }
         });
 
-    QuotaHandle { rx: rx_out, tx: tx_req }
+    QuotaHandle {
+        rx: rx_out,
+        tx: tx_req,
+        active,
+    }
 }
 
 #[cfg(test)]
@@ -894,6 +945,30 @@ mod tests {
     fn parse_local_quota_json_ignores_empty_payload() {
         assert!(parse_local_quota_json("{}", 1234).is_none());
         assert!(parse_local_quota_json("not json", 1234).is_none());
+    }
+
+    #[test]
+    fn should_fetch_menghormati_flag_aktif() {
+        use noktah_core::HomeWidget;
+        assert!(is_active_for(HomeWidget::Quota));
+        assert!(is_active_for(HomeWidget::Unknown));
+        assert!(!is_active_for(HomeWidget::Tasks));
+        assert!(!is_active_for(HomeWidget::Focus));
+        assert!(!is_active_for(HomeWidget::System));
+        assert!(!is_active_for(HomeWidget::None));
+
+        // Nonaktif: fetch pertama, paksa, maupun terjadwal semua ditahan.
+        assert!(!should_fetch(false, true, None));
+        assert!(!should_fetch(false, true, Some(REFRESH + Duration::from_secs(1))));
+        assert!(!should_fetch(false, false, None));
+        assert!(!should_fetch(false, false, Some(REFRESH + Duration::from_secs(10))));
+
+        // Aktif: fetch pertama, paksa, dan setelah melewati REFRESH diizinkan.
+        assert!(should_fetch(true, false, None));
+        assert!(should_fetch(true, true, Some(Duration::from_secs(1))));
+        assert!(!should_fetch(true, false, Some(Duration::from_secs(1))));
+        assert!(!should_fetch(true, false, Some(REFRESH)));
+        assert!(should_fetch(true, false, Some(REFRESH + Duration::from_secs(1))));
     }
 }
 

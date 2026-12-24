@@ -81,6 +81,24 @@ fn compact_link_chip(
 }
 
 impl Noktah {
+    /// Menjalankan atau menjeda timer Pomodoro dengan jalur logika bersama
+    /// untuk halaman Fokus dan widget Fokus di Beranda.
+    /// Mengembalikan `false` tanpa mengubah state bila ada prompt aktif.
+    pub(crate) fn toggle_pomodoro_run(&mut self) -> bool {
+        if self.pomodoro.prompt != PomodoroPrompt::None {
+            return false;
+        }
+        if !self.pomodoro.running && self.pomodoro.remaining_secs == 0 {
+            self.pomodoro.reset_with(
+                self.settings.focus_minutes,
+                self.settings.break_minutes,
+            );
+        }
+        self.pomodoro.toggle_run();
+        self.save_pomodoro();
+        true
+    }
+
     /// Halaman 4: Pomodoro Focus Timer Page.
     ///
     /// Strictly fits inside `CONTENT_BOTTOM = 132.0` (`89px` body budget).
@@ -364,16 +382,7 @@ impl Noktah {
                                             self.tr("focus.start")
                                         };
                                         if widgets::pill_button(ui, label, true, &theme) {
-                                            if !self.pomodoro.running
-                                                && self.pomodoro.remaining_secs == 0
-                                            {
-                                                self.pomodoro.reset_with(
-                                                    self.settings.focus_minutes,
-                                                    self.settings.break_minutes,
-                                                );
-                                            }
-                                            self.pomodoro.toggle_run();
-                                            self.save_pomodoro();
+                                            self.toggle_pomodoro_run();
                                         }
                                         ui.add_space(style::S2);
                                         if widgets::pill_button(

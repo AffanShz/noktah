@@ -843,6 +843,7 @@ impl Noktah {
         let force_anim = settings.force_animation;
         let settings_minimal = settings.minimal_notch;
         settings.sanitize();
+        let quota_active = crate::infrastructure::quota::is_active_for(settings.home_widget);
         let theme = Theme::from_settings(&settings);
         let lang = settings.language;
         let start_open = settings.start_expanded;
@@ -931,7 +932,7 @@ impl Noktah {
             weather_now: None,
             weather_city: String::new(),
             quota: None,
-            quota_worker: crate::infrastructure::quota::spawn(ctx.clone()),
+            quota_worker: crate::infrastructure::quota::spawn(ctx.clone(), quota_active),
             updater: crate::infrastructure::updater::spawn(ctx.clone()),
             update_status: crate::infrastructure::updater::UpdateStatus::Idle,
             reduce_motion: !crate::infrastructure::os::animations_enabled() && !force_anim,

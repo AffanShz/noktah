@@ -47,6 +47,8 @@ mod shelf_fit_test;
 #[cfg(test)]
 mod placement_test;
 #[cfg(test)]
+mod home_widget_test;
+#[cfg(test)]
 mod notch_move_test;
 
 use eframe::egui;
