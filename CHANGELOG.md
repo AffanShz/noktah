@@ -3,6 +3,25 @@
 Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/),
 versi mengikuti [SemVer](https://semver.org/lang/id/).
 
+## [2.4.0] - 2026-12-24
+
+### Ditambahkan
+- **Geser Notch** — seret notch tertutup ke kiri/kanan atau atur lewat slider; bawaan mati, posisi mengikuti lebar layar (PR #66).
+- **Isi Beranda Bisa Dipilih** — kuota token, tugas, timer fokus, CPU & RAM, atau tidak ada; kuota tidak diambil bila tidak tampil (PR #66).
+- **Lirik Satu Halaman** — tombol lirik berganti antara pemutar + lirik dan lirik saja (PR #66).
+
+### Diperbaiki
+- Popup lirik, pin, dan tugas fokus tidak lagi terpotong di bawah panel (PR #66).
+- Rak berkas menjadi satu baris sehingga daftar tugas tetap terlihat (PR #66).
+- Notch dipusatkan ulang saat resolusi, skala, atau monitor berubah (PR #66).
+- Notch membuka tepat waktu saat kursor diam, dan klik maskot tepat di gambarnya (PR #66).
+- Ganti lagu tanpa lirik menampilkan sampul, judul, dan artis (PR #66).
+- Maskot dan judul berjalan mengikuti setelan kurangi gerak Windows (PR #66).
+- Halaman Fokus, rak berkas, dan pesan lirik kosong mengikuti bahasa aplikasi (PR #66).
+
+### Perubahan Lain
+- Bump `chrono` 0.4.45 → 0.4.46 (PR #65).
+
 ## [2.3.0] - 2026-12-20
 
 ### Ditambahkan
