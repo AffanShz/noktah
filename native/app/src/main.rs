@@ -44,6 +44,10 @@ mod page_fit_test;
 mod popup_fit_test;
 #[cfg(test)]
 mod shelf_fit_test;
+#[cfg(test)]
+mod placement_test;
+#[cfg(test)]
+mod notch_move_test;
 
 use eframe::egui;
 use eframe::glow::HasContext;
@@ -134,7 +138,9 @@ fn main() -> eframe::Result<()> {
     // itu juga dipanggil harness test dan tidak boleh menyentuh registry pengguna.
     infrastructure::os::sync_autostart(settings.start_with_windows);
 
-    let x = infrastructure::platform::initial_position();
+    let init_offset = settings.effective_notch_offset();
+    let init_pill_w = settings.mini_width(false, false);
+    let x = infrastructure::platform::initial_position(init_offset, init_pill_w);
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([
@@ -170,7 +176,12 @@ fn main() -> eframe::Result<()> {
                 .map(|gl| unsafe { gl.get_parameter_string(eframe::glow::RENDERER) })
                 .unwrap_or_else(|| "tanpa GL".to_string());
 
-            let hover = infrastructure::platform::spawn_watcher(cc.egui_ctx.clone(), false);
+            let hover = infrastructure::platform::spawn_watcher(
+                cc.egui_ctx.clone(),
+                false,
+                init_offset,
+                init_pill_w,
+            );
             infrastructure::os::spawn_tray_and_hotkey(cc.egui_ctx.clone());
 
             Ok(Box::new(app::Noktah::new(renderer, hover, &cc.egui_ctx)))

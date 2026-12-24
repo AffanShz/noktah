@@ -19,7 +19,9 @@ use windows::Win32::Graphics::Gdi::{
     MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
 #[cfg(windows)]
-use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
+use windows::Win32::UI::HiDpi::{
+    GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, MDT_EFFECTIVE_DPI,
+};
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
@@ -197,6 +199,15 @@ pub struct Hover {
     pub fullscreen: AtomicBool,
     /// Mode penempatan monitor: 0 = Primary, 1 = CursorFollow, 2+ = Index.
     pub monitor_mode: AtomicU32,
+    /// Posisi mendatar efektif (-1..1) sebagai bit f32.
+    pub notch_offset: AtomicU32,
+    /// Lebar pill penuh yang sedang berlaku (logis, px) sebagai bit f32.
+    pub pill_target_w: AtomicU32,
+    /// true = pengguna sedang menekan atau menyeret pill mendatar.
+    pub dragging: AtomicBool,
+    /// Monitor yang dikunci selama seret (0 = tidak ada), supaya mode Ikuti
+    /// Kursor tidak berpindah layar di tengah gerakan.
+    pub drag_monitor: std::sync::atomic::AtomicIsize,
 }
 
 impl Hover {
@@ -222,6 +233,10 @@ impl Hover {
             dock_open: AtomicU32::new(0.0f32.to_bits()),
             fullscreen: AtomicBool::new(false),
             monitor_mode: AtomicU32::new(0),
+            notch_offset: AtomicU32::new(0.0f32.to_bits()),
+            pill_target_w: AtomicU32::new(180.0f32.to_bits()),
+            dragging: AtomicBool::new(false),
+            drag_monitor: std::sync::atomic::AtomicIsize::new(0),
         })
     }
 
@@ -292,18 +307,497 @@ mod tests {
     }
 }
 
-/// Tebakan awal posisi; angka pastinya ditentukan `center_window`.
+/// Ambang pergeseran mendatar (piksel logis) sebelum tekan tombol berubah jadi seret.
+pub const NOTCH_DRAG_THRESHOLD_LOGICAL: f32 = 5.0;
+/// Jarak ke tengah layar (piksel logis) tempat posisi notch langsung menempel ke 0.
+pub const NOTCH_CENTER_SNAP_LOGICAL: f32 = 12.0;
+
+#[inline]
+fn dpi_scale(dpi: u32) -> f32 {
+    let s = dpi as f32 / 96.0;
+    if s.is_finite() && s > 0.0 {
+        s
+    } else {
+        1.0
+    }
+}
+
+#[inline]
+fn clamp_notch_offset(offset: f32) -> f32 {
+    if offset.is_finite() {
+        offset.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Lebar konten logis yang tidak boleh keluar dari work area:
+/// maksimum antara panel terbuka (500 px) dan lebar pill penuh yang sedang berlaku.
+pub(crate) fn notch_content_width(pill_target_w: f32) -> f32 {
+    let pw = if pill_target_w.is_finite() {
+        pill_target_w.clamp(0.0, layout::PILL_MAX)
+    } else {
+        0.0
+    };
+    layout::OPEN_W.max(pw)
+}
+
+/// Ruang geser mendatar (setengah sisi) dalam piksel fisik monitor target.
+/// Bernilai 0 bila lebar konten melebihi atau sama dengan lebar work area.
+pub(crate) fn notch_travel_px(
+    work_left: i32,
+    work_right: i32,
+    content_logical_w: f32,
+    dpi: u32,
+) -> f32 {
+    let scale = dpi_scale(dpi);
+    let content_px = (content_logical_w.max(0.0) * scale).round();
+    let work_w = (work_right - work_left).max(0) as f32;
+    ((work_w - content_px) * 0.5).max(0.0)
+}
+
+/// Menghitung posisi X kiri jendela (piksel fisik) dari offset relatif (-1..1).
+/// Bagian transparan jendela boleh keluar layar, tetapi konten (panel/pill)
+/// selalu tertahan di dalam `[work_left, work_right]` bila work area cukup lebar.
+pub(crate) fn window_x_for_offset(
+    offset: f32,
+    work_left: i32,
+    work_right: i32,
+    window_width: i32,
+    content_logical_w: f32,
+    dpi: u32,
+) -> i32 {
+    let work_w = (work_right - work_left).max(0) as f32;
+    let work_center_x = work_left as f32 + work_w * 0.5;
+    let travel = notch_travel_px(work_left, work_right, content_logical_w, dpi);
+    let content_center_x = work_center_x + clamp_notch_offset(offset) * travel;
+    let raw_x = (content_center_x - window_width as f32 * 0.5).round() as i32;
+    let content_px = (content_logical_w.max(0.0) * dpi_scale(dpi)).round();
+    if work_w >= content_px {
+        // Pastikan tepi konten (bukan bagian transparan jendela) tidak keluar
+        // 1 px pun akibat pembulatan setengah piksel saat DPI ganjil (mis. 125%).
+        let min_x = (work_left as f32 - (window_width as f32 - content_px) * 0.5).ceil() as i32;
+        let max_x = (work_right as f32 - (window_width as f32 + content_px) * 0.5).floor() as i32;
+        if min_x <= max_x {
+            return raw_x.clamp(min_x, max_x);
+        }
+    }
+    raw_x
+}
+
+/// Kebalikan `window_x_for_offset`: mengubah posisi X kiri jendela (piksel fisik)
+/// menjadi offset relatif (-1..1) terhadap ruang geser monitor target.
+pub(crate) fn offset_from_window_x(
+    window_x: i32,
+    work_left: i32,
+    work_right: i32,
+    window_width: i32,
+    content_logical_w: f32,
+    dpi: u32,
+) -> f32 {
+    let travel = notch_travel_px(work_left, work_right, content_logical_w, dpi);
+    if travel <= 0.0 {
+        return 0.0;
+    }
+    let work_w = (work_right - work_left).max(0) as f32;
+    let work_center_x = work_left as f32 + work_w * 0.5;
+    let content_center_x = window_x as f32 + window_width as f32 * 0.5;
+    ((content_center_x - work_center_x) / travel).clamp(-1.0, 1.0)
+}
+
+/// Menarik offset ke tepat 0 bila jarak dari tengah kurang dari `NOTCH_CENTER_SNAP_LOGICAL` px.
+pub(crate) fn snap_notch_offset_center(
+    offset: f32,
+    work_left: i32,
+    work_right: i32,
+    content_logical_w: f32,
+    dpi: u32,
+) -> f32 {
+    let off = clamp_notch_offset(offset);
+    let travel = notch_travel_px(work_left, work_right, content_logical_w, dpi);
+    let snap_px = NOTCH_CENTER_SNAP_LOGICAL * dpi_scale(dpi);
+    if (off * travel).abs() < snap_px {
+        0.0
+    } else {
+        off
+    }
+}
+
+/// Fase mesin status seret mendatar pill tertutup.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum NotchDragPhase {
+    #[default]
+    Idle,
+    /// Tombol kiri sedang ditekan di atas pill, belum melewati ambang geser 5 px logis.
+    Pressed {
+        start_cursor_x: i32,
+        start_window_x: i32,
+    },
+    /// Sedang menyeret notch secara mendatar memakai selisih posisi kursor layar fisik.
+    Dragging {
+        start_cursor_x: i32,
+        start_window_x: i32,
+        current_offset: f32,
+    },
+}
+
+/// Masukan murni satu tick untuk mesin seret notch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DragInput {
+    pub enabled: bool,
+    pub pill_closed: bool,
+    pub has_pending_perm: bool,
+    pub fs_suppressed: bool,
+    pub inside_pill: bool,
+    pub primary_pressed: bool,
+    pub primary_down: bool,
+    pub cursor_screen_x: i32,
+    pub window_x: i32,
+    pub window_width: i32,
+    pub work_left: i32,
+    pub work_right: i32,
+    pub content_logical_w: f32,
+    pub dpi: u32,
+    pub current_offset: f32,
+}
+
+/// Keluaran murni satu tick dari mesin seret notch.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct DragOutput {
+    /// Offset baru yang langsung diterapkan ke jendela (saat menyeret atau membatalkan).
+    pub live_offset: Option<f32>,
+    /// Offset final untuk disimpan ke setelan sekali saja saat seret dilepas.
+    pub commit_offset: Option<f32>,
+    /// Tahan pembukaan panel akibat hover intent.
+    pub block_hover: bool,
+    /// Nonaktifkan klik-tembus dan pacu repaint cepat selama tombol ditekan/diseret.
+    pub hold_active: bool,
+    /// Set `suppress_hover = true` setelah seret selesai agar panel tak langsung terbuka.
+    pub suppress_hover_after: bool,
+    /// Abaikan klik biasa (`primary_clicked`) pada maskot/kontrol mini saat/sesudah seret.
+    pub suppress_click: bool,
+    /// Tampilkan kursor geser mendatar selama seret berlangsung.
+    pub show_drag_cursor: bool,
+}
+
+/// Langkah transisi murni mesin seret mendatar pill tertutup.
+pub(crate) fn step_notch_drag(phase: NotchDragPhase, input: DragInput) -> (NotchDragPhase, DragOutput) {
+    // Jika setelan dimatikan saat menyeret, batalkan tanpa menimpa notch_offset tersimpan
+    // dan kembalikan jendela ke tengah.
+    if !input.enabled {
+        return match phase {
+            NotchDragPhase::Dragging { .. } => (
+                NotchDragPhase::Idle,
+                DragOutput {
+                    live_offset: Some(0.0),
+                    suppress_click: true,
+                    ..Default::default()
+                },
+            ),
+            NotchDragPhase::Pressed { .. } | NotchDragPhase::Idle => {
+                (NotchDragPhase::Idle, DragOutput::default())
+            }
+        };
+    }
+
+    // Jika ada izin tertunda, fullscreen suppress, atau panel tiba-tiba terbuka, batalkan seret.
+    if input.has_pending_perm || input.fs_suppressed || !input.pill_closed {
+        return match phase {
+            NotchDragPhase::Dragging { .. } => (
+                NotchDragPhase::Idle,
+                DragOutput {
+                    live_offset: Some(clamp_notch_offset(input.current_offset)),
+                    suppress_click: true,
+                    ..Default::default()
+                },
+            ),
+            NotchDragPhase::Pressed { .. } | NotchDragPhase::Idle => {
+                (NotchDragPhase::Idle, DragOutput::default())
+            }
+        };
+    }
+
+    let threshold_px = NOTCH_DRAG_THRESHOLD_LOGICAL * dpi_scale(input.dpi);
+    let calc_offset = |start_cursor_x: i32, start_window_x: i32| -> f32 {
+        let dx_px = (input.cursor_screen_x - start_cursor_x) as f32;
+        let new_win_x = (start_window_x as f32 + dx_px).round() as i32;
+        let raw = offset_from_window_x(
+            new_win_x,
+            input.work_left,
+            input.work_right,
+            input.window_width,
+            input.content_logical_w,
+            input.dpi,
+        );
+        snap_notch_offset_center(
+            raw,
+            input.work_left,
+            input.work_right,
+            input.content_logical_w,
+            input.dpi,
+        )
+    };
+
+    match phase {
+        NotchDragPhase::Idle => {
+            if input.inside_pill && input.primary_pressed && input.primary_down {
+                (
+                    NotchDragPhase::Pressed {
+                        start_cursor_x: input.cursor_screen_x,
+                        start_window_x: input.window_x,
+                    },
+                    DragOutput {
+                        block_hover: true,
+                        hold_active: true,
+                        ..Default::default()
+                    },
+                )
+            } else {
+                (NotchDragPhase::Idle, DragOutput::default())
+            }
+        }
+        NotchDragPhase::Pressed {
+            start_cursor_x,
+            start_window_x,
+        } => {
+            let dx_px = (input.cursor_screen_x - start_cursor_x) as f32;
+            let passed_threshold = dx_px.abs() > threshold_px;
+            if !input.primary_down {
+                if passed_threshold {
+                    let final_offset = calc_offset(start_cursor_x, start_window_x);
+                    (
+                        NotchDragPhase::Idle,
+                        DragOutput {
+                            live_offset: Some(final_offset),
+                            commit_offset: Some(final_offset),
+                            suppress_hover_after: true,
+                            suppress_click: true,
+                            ..Default::default()
+                        },
+                    )
+                } else {
+                    // Tekan-lepas tanpa geser: klik biasa & hover tetap lanjut.
+                    (NotchDragPhase::Idle, DragOutput::default())
+                }
+            } else if passed_threshold {
+                let offset = calc_offset(start_cursor_x, start_window_x);
+                (
+                    NotchDragPhase::Dragging {
+                        start_cursor_x,
+                        start_window_x,
+                        current_offset: offset,
+                    },
+                    DragOutput {
+                        live_offset: Some(offset),
+                        block_hover: true,
+                        hold_active: true,
+                        suppress_click: true,
+                        show_drag_cursor: true,
+                        ..Default::default()
+                    },
+                )
+            } else {
+                (
+                    phase,
+                    DragOutput {
+                        block_hover: true,
+                        hold_active: true,
+                        ..Default::default()
+                    },
+                )
+            }
+        }
+        NotchDragPhase::Dragging {
+            start_cursor_x,
+            start_window_x,
+            current_offset: _,
+        } => {
+            let offset = calc_offset(start_cursor_x, start_window_x);
+            if !input.primary_down {
+                (
+                    NotchDragPhase::Idle,
+                    DragOutput {
+                        live_offset: Some(offset),
+                        commit_offset: Some(offset),
+                        suppress_hover_after: true,
+                        suppress_click: true,
+                        ..Default::default()
+                    },
+                )
+            } else {
+                (
+                    NotchDragPhase::Dragging {
+                        start_cursor_x,
+                        start_window_x,
+                        current_offset: offset,
+                    },
+                    DragOutput {
+                        live_offset: Some(offset),
+                        block_hover: true,
+                        hold_active: true,
+                        suppress_click: true,
+                        show_drag_cursor: true,
+                        ..Default::default()
+                    },
+                )
+            }
+        }
+    }
+}
+
+/// Data posisi fisik layar untuk perhitungan seret mendatar dari thread UI.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WindowDragMetrics {
+    pub cursor_screen_x: i32,
+    pub window_x: i32,
+    pub window_width: i32,
+    pub work_left: i32,
+    pub work_right: i32,
+    pub dpi: u32,
+}
+
 #[cfg(windows)]
-pub fn initial_position() -> f32 {
-    unsafe {
-        let scale = GetDpiForSystem() as f32 / 96.0;
-        let screen_w = GetSystemMetrics(SM_CXSCREEN) as f32;
-        ((screen_w / scale) - layout::WINDOW_W) / 2.0
+fn target_monitor_for_mode(
+    mode: u32,
+    point: POINT,
+) -> windows::Win32::Graphics::Gdi::HMONITOR {
+    if mode == 1 {
+        unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) }
+    } else if mode == 0 {
+        primary_monitor()
+    } else {
+        let idx = (mode - 2) as usize;
+        monitor_by_index(idx).unwrap_or_else(primary_monitor)
+    }
+}
+
+#[cfg(windows)]
+fn locked_or_target_monitor(
+    hover: &Hover,
+    mode: u32,
+    point: POINT,
+) -> windows::Win32::Graphics::Gdi::HMONITOR {
+    match hover.drag_monitor.load(Ordering::Relaxed) {
+        0 => target_monitor_for_mode(mode, point),
+        terkunci => {
+            windows::Win32::Graphics::Gdi::HMONITOR(terkunci as *mut core::ffi::c_void)
+        }
+    }
+}
+
+/// Mengunci monitor aktif saat seret dimulai dan melepasnya saat selesai.
+#[cfg(windows)]
+pub(crate) fn set_drag_monitor_lock(hover: &Hover, locked: bool) {
+    if !locked {
+        hover.drag_monitor.store(0, Ordering::Relaxed);
+    } else if hover.drag_monitor.load(Ordering::Relaxed) == 0 {
+        let mut point = POINT::default();
+        if unsafe { GetCursorPos(&mut point) }.is_ok() {
+            let mode = hover.monitor_mode.load(Ordering::Relaxed);
+            let mon = target_monitor_for_mode(mode, point);
+            hover.drag_monitor.store(mon.0 as isize, Ordering::Relaxed);
+        }
     }
 }
 
 #[cfg(not(windows))]
-pub fn initial_position() -> f32 {
+pub(crate) fn set_drag_monitor_lock(_hover: &Hover, _locked: bool) {}
+
+/// Mengecek tombol kiri mouse langsung lewat Win32 agar pelepasan di luar jendela tetap terdeteksi.
+#[cfg(windows)]
+pub fn is_left_mouse_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+    use windows::Win32::UI::WindowsAndMessaging::SM_SWAPBUTTON;
+    unsafe {
+        // GetAsyncKeyState membaca tombol FISIK; tombol utama bisa saja ditukar.
+        let utama = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+            VK_RBUTTON
+        } else {
+            VK_LBUTTON
+        };
+        (GetAsyncKeyState(utama.0 as i32) as u16 & 0x8000) != 0
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_left_mouse_down() -> bool {
+    false
+}
+
+#[cfg(windows)]
+pub(crate) fn window_drag_metrics(hover: &Hover) -> Option<WindowDragMetrics> {
+    let hwnd = hover.hwnd.lock().ok().and_then(|g| *g)?;
+    let hwnd = HWND(hwnd as *mut core::ffi::c_void);
+    let mut point = POINT::default();
+    unsafe { GetCursorPos(&mut point) }.ok()?;
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+    let mode = hover.monitor_mode.load(Ordering::Relaxed);
+    let mon = locked_or_target_monitor(hover, mode, point);
+    let ((work_left, _, work_right, _), mon_dpi) = monitor_work_and_dpi(mon)?;
+    Some(WindowDragMetrics {
+        cursor_screen_x: point.x,
+        window_x: rect.left,
+        window_width: rect.right - rect.left,
+        work_left,
+        work_right,
+        dpi: mon_dpi,
+    })
+}
+
+#[cfg(not(windows))]
+pub(crate) fn window_drag_metrics(_hover: &Hover) -> Option<WindowDragMetrics> {
+    None
+}
+
+/// Menerapkan offset mendatar langsung dari thread UI agar seret terasa halus seirama vsync.
+#[cfg(windows)]
+pub(crate) fn apply_window_offset(hover: &Hover, offset: f32, pill_target_w: f32) {
+    let Some(hwnd) = hover.hwnd.lock().ok().and_then(|g| *g) else {
+        return;
+    };
+    let hwnd = HWND(hwnd as *mut core::ffi::c_void);
+    let mut point = POINT::default();
+    if unsafe { GetCursorPos(&mut point) }.is_err() {
+        return;
+    }
+    let mode = hover.monitor_mode.load(Ordering::Relaxed);
+    let mon = locked_or_target_monitor(hover, mode, point);
+    center_window_on_monitor(hwnd, mon, offset, pill_target_w);
+}
+
+#[cfg(not(windows))]
+pub(crate) fn apply_window_offset(_hover: &Hover, _offset: f32, _pill_target_w: f32) {}
+
+/// Tebakan awal posisi; angka pastinya ditentukan `center_window_on_monitor`.
+#[cfg(windows)]
+pub fn initial_position(offset: f32, pill_w: f32) -> f32 {
+    unsafe {
+        let mon = primary_monitor();
+        let content_w = notch_content_width(pill_w);
+        if let Some(((work_left, _, work_right, _), mon_dpi)) = monitor_work_and_dpi(mon) {
+            let scale = dpi_scale(mon_dpi);
+            let win_w_px = (layout::WINDOW_W * scale).round() as i32;
+            let x_px = window_x_for_offset(
+                offset,
+                work_left,
+                work_right,
+                win_w_px,
+                content_w,
+                mon_dpi,
+            );
+            return x_px as f32 / scale;
+        }
+        let sys_dpi = GetDpiForSystem();
+        let scale = dpi_scale(sys_dpi);
+        let screen_w = GetSystemMetrics(SM_CXSCREEN) as i32;
+        let win_w_px = (layout::WINDOW_W * scale).round() as i32;
+        window_x_for_offset(offset, 0, screen_w, win_w_px, content_w, sys_dpi) as f32 / scale
+    }
+}
+
+#[cfg(not(windows))]
+pub fn initial_position(_offset: f32, _pill_w: f32) -> f32 {
     0.0
 }
 
@@ -339,29 +833,40 @@ pub fn monitor_by_index(target_idx: usize) -> Option<windows::Win32::Graphics::G
 }
 
 #[cfg(windows)]
-pub fn center_window_on_monitor(hwnd: HWND, monitor: windows::Win32::Graphics::Gdi::HMONITOR) {
+pub fn center_window_on_monitor(
+    hwnd: HWND,
+    monitor: windows::Win32::Graphics::Gdi::HMONITOR,
+    offset: f32,
+    pill_target_w: f32,
+) {
     unsafe {
         let mut rect = RECT::default();
         if GetWindowRect(hwnd, &mut rect).is_err() {
             return;
         }
 
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
+        let Some(((work_left, work_top, work_right, _), mon_dpi)) = monitor_work_and_dpi(monitor)
+        else {
+            return;
         };
-        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+
+        let width = rect.right - rect.left;
+        let x = window_x_for_offset(
+            offset,
+            work_left,
+            work_right,
+            width,
+            notch_content_width(pill_target_w),
+            mon_dpi,
+        );
+        if rect.left == x && rect.top == work_top {
             return;
         }
-
-        let work = info.rcWork;
-        let width = rect.right - rect.left;
-        let x = work.left + ((work.right - work.left) - width) / 2;
         let _ = SetWindowPos(
             hwnd,
             None,
             x,
-            work.top,
+            work_top,
             0,
             0,
             SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
@@ -369,12 +874,74 @@ pub fn center_window_on_monitor(hwnd: HWND, monitor: windows::Win32::Graphics::G
     }
 }
 
-#[cfg(windows)]
-fn center_window(hwnd: HWND) {
-    unsafe {
-        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        center_window_on_monitor(hwnd, monitor);
+/// Identitas monitor, area kerja, DPI, lebar jendela, dan posisi X target
+/// untuk mendeteksi apakah jendela notch perlu dipindahkan ulang.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PlacementState {
+    pub mode: u32,
+    pub monitor: isize,
+    pub work: (i32, i32, i32, i32),
+    pub monitor_dpi: u32,
+    pub window_dpi: u32,
+    pub window_width: i32,
+    pub target_x: i32,
+}
+
+/// Hasil evaluasi murni terhadap perubahan penempatan jendela.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PlacementAction {
+    pub recenter: bool,
+    pub repaint: bool,
+}
+
+/// Menentukan apakah jendela perlu dipindahkan ulang ke monitor/offset target
+/// dan/atau meminta repaint agar skala region mengikuti DPI terbaru.
+pub(crate) fn evaluate_placement(
+    prev: Option<PlacementState>,
+    next: PlacementState,
+) -> PlacementAction {
+    let Some(prev) = prev else {
+        return PlacementAction {
+            recenter: true,
+            repaint: true,
+        };
+    };
+    let dpi_changed = prev.window_dpi != next.window_dpi || prev.monitor_dpi != next.monitor_dpi;
+    let recenter = prev.mode != next.mode
+        || prev.monitor != next.monitor
+        || prev.work != next.work
+        || dpi_changed
+        || prev.window_width != next.window_width
+        || prev.target_x != next.target_x;
+    PlacementAction {
+        recenter,
+        repaint: recenter || prev.window_dpi != next.window_dpi,
     }
+}
+
+#[cfg(windows)]
+fn monitor_work_and_dpi(
+    monitor: windows::Win32::Graphics::Gdi::HMONITOR,
+) -> Option<((i32, i32, i32, i32), u32)> {
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return None;
+    }
+    let work = info.rcWork;
+    let mut dpi_x = 0u32;
+    let mut dpi_y = 0u32;
+    let mon_dpi = if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }
+        .is_ok()
+        && dpi_x > 0
+    {
+        dpi_x
+    } else {
+        unsafe { GetDpiForSystem() }
+    };
+    Some(((work.left, work.top, work.right, work.bottom), mon_dpi))
 }
 
 /// Mendeteksi apakah jendela aktif (foreground) menutupi layar penuh (game, video fullscreen, presentasi).
@@ -600,8 +1167,14 @@ pub fn set_click_through(hover: &Hover, through: bool) {
 pub fn set_click_through(_hover: &Hover, _through: bool) {}
 
 /// Menjalankan pemantau kursor. Mengembalikan handle yang dipakai UI.
-pub fn spawn_watcher(ctx: Context, minimal: bool) -> Arc<Hover> {
+pub fn spawn_watcher(ctx: Context, minimal: bool, init_offset: f32, init_pill_w: f32) -> Arc<Hover> {
     let hover = Hover::new(minimal);
+    hover
+        .notch_offset
+        .store(clamp_notch_offset(init_offset).to_bits(), Ordering::Relaxed);
+    hover
+        .pill_target_w
+        .store(init_pill_w.clamp(0.0, layout::PILL_MAX).to_bits(), Ordering::Relaxed);
 
     #[cfg(windows)]
     {
@@ -611,15 +1184,14 @@ pub fn spawn_watcher(ctx: Context, minimal: bool) -> Arc<Hover> {
             .stack_size(256 * 1024)
             .spawn(move || {
                 let mut last_near = false;
-            let mut last_idx_check = std::time::Instant::now()
-                .checked_sub(std::time::Duration::from_secs(5))
-                .unwrap_or_else(std::time::Instant::now);
-            let mut cached_idx_mon: Option<windows::Win32::Graphics::Gdi::HMONITOR> = None;
+                let mut last_target_check = std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(5))
+                    .unwrap_or_else(std::time::Instant::now);
+                let mut cached_target_mon: Option<windows::Win32::Graphics::Gdi::HMONITOR> = None;
+                let mut cached_mon_meta: Option<((i32, i32, i32, i32), u32)> = None;
                 let mut last_cursor_pos: Option<(f32, f32)> = None;
                 let mut hwnd: Option<HWND> = None;
-                let mut last_width: Option<i32> = None;
-                let mut last_monitor_h: Option<isize> = None;
-                let mut last_mode: u32 = hover_thread.monitor_mode.load(Ordering::Relaxed);
+                let mut last_placement: Option<PlacementState> = None;
                 let mut fs_check_count: u32 = 0;
 
             loop {
@@ -659,8 +1231,15 @@ pub fn spawn_watcher(ctx: Context, minimal: bool) -> Arc<Hover> {
                                 style | WS_EX_NOACTIVATE.0 as isize,
                             );
                         }
-                        center_window(h);
-                        last_width = Some(cek.right - cek.left);
+                        let init_off = f32::from_bits(hover_thread.notch_offset.load(Ordering::Relaxed));
+                        let init_pw = f32::from_bits(hover_thread.pill_target_w.load(Ordering::Relaxed));
+                        center_window_on_monitor(h, primary_monitor(), init_off, init_pw);
+                        last_placement = None;
+                        cached_target_mon = None;
+                        cached_mon_meta = None;
+                        last_target_check = std::time::Instant::now()
+                            .checked_sub(std::time::Duration::from_secs(5))
+                            .unwrap_or_else(std::time::Instant::now);
                     } else {
                         continue;
                     }
@@ -687,46 +1266,6 @@ pub fn spawn_watcher(ctx: Context, minimal: bool) -> Arc<Hover> {
                     }
                 }
 
-                // Cek penempatan monitor dinamis
-                let mode = hover_thread.monitor_mode.load(Ordering::Relaxed);
-                if mode == 0 {
-                    // Mode Layar Utama (Primary)
-                    if last_mode != mode || last_monitor_h.is_none() {
-                        let target_mon = primary_monitor();
-                        center_window_on_monitor(h, target_mon);
-                        force_alpha_visible(h);
-                        ctx.request_repaint();
-                        last_monitor_h = Some(target_mon.0 as isize);
-                    }
-                } else if mode == 1 {
-                    // Mode Ikuti Kursor: pindahkan jendela ke monitor tempat kursor berada
-                    let cursor_mon = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
-                    if last_monitor_h != Some(cursor_mon.0 as isize) {
-                        last_monitor_h = Some(cursor_mon.0 as isize);
-                        center_window_on_monitor(h, cursor_mon);
-                        force_alpha_visible(h);
-                        ctx.request_repaint();
-                    }
-                } else {
-                    // Mode Index (mode >= 2): index monitor tetap (mode - 2), cache enumerasi tiap 1 detik
-                    if last_mode != mode
-                        || cached_idx_mon.is_none()
-                        || last_idx_check.elapsed() >= std::time::Duration::from_secs(1)
-                    {
-                        let idx = (mode - 2) as usize;
-                        cached_idx_mon = Some(monitor_by_index(idx).unwrap_or_else(primary_monitor));
-                        last_idx_check = std::time::Instant::now();
-                    }
-                    let target_mon = cached_idx_mon.unwrap_or_else(primary_monitor);
-                    if last_mode != mode || last_monitor_h != Some(target_mon.0 as isize) {
-                        last_monitor_h = Some(target_mon.0 as isize);
-                        center_window_on_monitor(h, target_mon);
-                        force_alpha_visible(h);
-                        ctx.request_repaint();
-                    }
-                }
-                last_mode = mode;
-
                 // Koordinat lokal dari rect sebenarnya, bukan dari posisi yang
                 // kita minta — supaya tidak meleset saat DPI berubah.
                 let mut rect = RECT::default();
@@ -734,6 +1273,9 @@ pub fn spawn_watcher(ctx: Context, minimal: bool) -> Arc<Hover> {
                     // HWND sudah mati (jendela dibuat ulang, mis. DPI change).
                     // Tanpa ini seluruh sistem region membeku di nilai terakhir.
                     hwnd = None;
+                    last_placement = None;
+                    cached_target_mon = None;
+                    cached_mon_meta = None;
                     if let Ok(mut slot) = hover_thread.hwnd.lock() {
                         *slot = None;
                     }
@@ -744,19 +1286,101 @@ pub fn spawn_watcher(ctx: Context, minimal: bool) -> Arc<Hover> {
                     continue;
                 }
 
-                // Saat start, ukuran jendela belum final ketika pertama kali
-                // dipusatkan. Pusatkan ulang setiap kali lebarnya berubah.
                 let lebar = rect.right - rect.left;
-                if last_width != Some(lebar) {
-                    last_width = Some(lebar);
-                    center_window(h);
+                let dpi = unsafe { GetDpiForWindow(h) };
+                let prev_scale = hover_thread.scale.swap(dpi, Ordering::Relaxed);
+                let scale_changed = prev_scale != dpi;
+
+                // Cek penempatan monitor dinamis: tentukan monitor TARGET mode aktif.
+                // Untuk mode Primary/Index, identitas monitor (HMONITOR, rcWork, DPI)
+                // disegarkan berkala ~1 detik; untuk mode Cursor dicek tiap tick agar
+                // perpindahan antar-monitor langsung terasa tanpa berkedip saat diam.
+                let mode = hover_thread.monitor_mode.load(Ordering::Relaxed);
+                let mode_changed = last_placement.map(|p| p.mode != mode).unwrap_or(true);
+                let width_changed = last_placement
+                    .map(|p| p.window_width != lebar)
+                    .unwrap_or(true);
+                let win_dpi_changed = last_placement
+                    .map(|p| p.window_dpi != dpi)
+                    .unwrap_or(true);
+                let periodic_due =
+                    last_target_check.elapsed() >= std::time::Duration::from_secs(1);
+
+                let target_mon = if mode == 1 {
+                    let mon = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+                    if cached_target_mon != Some(mon) || cached_mon_meta.is_none() || periodic_due {
+                        cached_mon_meta = monitor_work_and_dpi(mon);
+                        last_target_check = std::time::Instant::now();
+                    }
+                    cached_target_mon = Some(mon);
+                    mon
+                } else {
+                    if mode_changed
+                        || cached_target_mon.is_none()
+                        || cached_mon_meta.is_none()
+                        || width_changed
+                        || win_dpi_changed
+                        || periodic_due
+                    {
+                        let mon = if mode == 0 {
+                            primary_monitor()
+                        } else {
+                            let idx = (mode - 2) as usize;
+                            monitor_by_index(idx).unwrap_or_else(primary_monitor)
+                        };
+                        cached_target_mon = Some(mon);
+                        cached_mon_meta = monitor_work_and_dpi(mon);
+                        last_target_check = std::time::Instant::now();
+                    }
+                    cached_target_mon.unwrap_or_else(primary_monitor)
+                };
+
+                let (work, mon_dpi) = cached_mon_meta
+                    .or_else(|| monitor_work_and_dpi(target_mon))
+                    .unwrap_or(((0, 0, 0, 0), dpi));
+                let notch_offset =
+                    f32::from_bits(hover_thread.notch_offset.load(Ordering::Relaxed));
+                let pill_target_w =
+                    f32::from_bits(hover_thread.pill_target_w.load(Ordering::Relaxed));
+                let target_x = window_x_for_offset(
+                    notch_offset,
+                    work.0,
+                    work.2,
+                    lebar,
+                    notch_content_width(pill_target_w),
+                    mon_dpi,
+                );
+                let next_placement = PlacementState {
+                    mode,
+                    monitor: target_mon.0 as isize,
+                    work,
+                    monitor_dpi: mon_dpi,
+                    window_dpi: dpi,
+                    window_width: lebar,
+                    target_x,
+                };
+                let action = evaluate_placement(last_placement, next_placement);
+                if hover_thread.dragging.load(Ordering::Relaxed) {
+                    // Thread UI sedang memegang posisi jendela. `last_placement`
+                    // sengaja tidak diperbarui supaya posisi akhir dievaluasi
+                    // ulang begitu UI melepasnya.
+                } else if action.recenter {
+                    center_window_on_monitor(h, target_mon, notch_offset, pill_target_w);
+                    force_alpha_visible(h);
                     if unsafe { GetWindowRect(h, &mut rect) }.is_err() {
                         continue;
                     }
+                    last_placement = Some(PlacementState {
+                        window_width: rect.right - rect.left,
+                        ..next_placement
+                    });
+                } else {
+                    last_placement = Some(next_placement);
+                }
+                if action.repaint || scale_changed {
+                    ctx.request_repaint();
                 }
 
-                let dpi = unsafe { GetDpiForWindow(h) };
-                hover_thread.scale.store(dpi, Ordering::Relaxed);
                 let scale = dpi as f32 / 96.0;
                 let scale = if scale <= 0.0 { 1.0 } else { scale };
 

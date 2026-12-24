@@ -171,6 +171,95 @@ impl Noktah {
             widgets::card_divider(ui);
             widgets::row_desc(
                 ui,
+                i18n::t(lang, "settings.notch_move"),
+                i18n::t(lang, "settings.notch_move_desc"),
+                &theme,
+                |ui| {
+                    if widgets::toggle(ui, &mut self.settings.notch_move_enabled, &theme) {
+                        self.hover.notch_offset.store(
+                            self.settings.effective_notch_offset().to_bits(),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        self.touch_settings();
+                    }
+                },
+            );
+            if self.settings.notch_move_enabled {
+                widgets::card_divider(ui);
+                widgets::row_desc(
+                    ui,
+                    i18n::t(lang, "settings.notch_position"),
+                    i18n::t(lang, "settings.notch_position_desc"),
+                    &theme,
+                    |ui| {
+                        if widgets::chip_button(
+                            ui,
+                            i18n::t(lang, "settings.notch_center"),
+                            false,
+                            &theme,
+                        ) {
+                            self.settings.notch_offset = 0.0;
+                            self.hover
+                                .notch_offset
+                                .store(0.0f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                            self.touch_settings();
+                        }
+                        ui.spacing_mut().slider_width = 140.0;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut self.settings.notch_offset, -1.0..=1.0)
+                                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                                    .custom_parser(|s| {
+                                        s.trim()
+                                            .trim_end_matches('%')
+                                            .trim()
+                                            .parse::<f64>()
+                                            .ok()
+                                            .map(|v| v / 100.0)
+                                    })
+                                    .trailing_fill(true),
+                            )
+                            .changed()
+                        {
+                            self.settings.notch_offset = self.settings.notch_offset.clamp(-1.0, 1.0);
+                            self.hover.notch_offset.store(
+                                self.settings.effective_notch_offset().to_bits(),
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            self.touch_settings();
+                        }
+                    },
+                );
+            }
+            widgets::card_divider(ui);
+            widgets::row_desc(
+                ui,
+                i18n::t(lang, "settings.home_widget"),
+                i18n::t(lang, "settings.home_widget_desc"),
+                &theme,
+                |ui| {
+                    let cur_label = i18n::t(lang, self.settings.home_widget.label_key());
+                    egui::ComboBox::from_id_salt("settings_home_widget")
+                        .selected_text(cur_label)
+                        .show_ui(ui, |ui| {
+                            for w in noktah_core::settings::HomeWidget::ALL {
+                                if ui
+                                    .selectable_label(
+                                        self.settings.home_widget == w,
+                                        i18n::t(lang, w.label_key()),
+                                    )
+                                    .clicked()
+                                {
+                                    self.settings.home_widget = w;
+                                    self.touch_settings();
+                                }
+                            }
+                        });
+                },
+            );
+            widgets::card_divider(ui);
+            widgets::row_desc(
+                ui,
                 i18n::t(lang, "settings.audio_hud"),
                 i18n::t(lang, "settings.audio_hud_desc"),
                 &theme,

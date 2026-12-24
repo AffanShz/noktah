@@ -512,7 +512,10 @@ impl Noktah {
                     let effective_banner = self.effective_banner();
                     let peek = self.peek_until.map(|t| Instant::now() < t).unwrap_or(false);
                     // Klik pada badge maskot atau kontrol media mini saat baris minimized
-                    if mini_alpha > 0.5 && ui.input(|i| i.pointer.primary_clicked()) {
+                    if mini_alpha > 0.5
+                        && !self.drag_suppress_click
+                        && ui.input(|i| i.pointer.primary_clicked())
+                    {
                         if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
                             let mascot_rect = mini::mini_mascot_rect(
                                 outer_rect,
