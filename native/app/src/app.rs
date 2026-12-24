@@ -153,6 +153,8 @@ pub struct Noktah {
     pub album_accent: Option<egui::Color32>,
     pub scrubber_expand: Spring,
     pub lyrics_anim: Spring,
+    /// 0 = pemutar + lirik, 1 = lirik memenuhi halaman Musik.
+    pub lyrics_full_anim: Spring,
     /// Lebar baris minimized ikut dianimasikan: saat lagu mulai diputar
     /// isinya bertambah dan lebarnya melompat 193 → 489 px. Tanpa pegas,
     /// lompatan itu terlihat kasar.
@@ -862,6 +864,7 @@ impl Noktah {
         let (is_charging, battery_pct) = crate::infrastructure::os::power_status();
         let pill_w = settings.mini_width(false, false);
         let lyrics_enabled = settings.lyrics_enabled;
+        let lyrics_full = lyrics_enabled && settings.lyrics_full;
         let custom_accent_input = settings.custom_accent_hex.clone().unwrap_or_default();
         let calendar_path = settings.calendar_ics_path.clone();
 
@@ -957,6 +960,10 @@ impl Noktah {
             scrubber_expand: Spring::with(0.0, 280.0, 22.0),
             lyrics_anim: Spring::from_spec(
                 if lyrics_enabled { 1.0 } else { 0.0 },
+                MORPH_LYRICS,
+            ),
+            lyrics_full_anim: Spring::from_spec(
+                if lyrics_full { 1.0 } else { 0.0 },
                 MORPH_LYRICS,
             ),
             pill: Spring::from_spec(pill_w, MORPH_PILL),
@@ -1124,6 +1131,7 @@ impl Noktah {
             album_accent: None,
             scrubber_expand: Spring::with(0.0, 280.0, 22.0),
             lyrics_anim: Spring::from_spec(1.0, MORPH_LYRICS),
+            lyrics_full_anim: Spring::from_spec(0.0, MORPH_LYRICS),
             pill: Spring::from_spec(pill_w, MORPH_PILL),
             last_active_lyric: None,
             lyric_line_active_at: Instant::now()

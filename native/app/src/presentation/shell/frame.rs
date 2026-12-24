@@ -173,6 +173,7 @@ impl Noktah {
             || !self.scrubber_expand.settled()
             || !self.dock_open.settled()
             || !self.lyrics_anim.settled()
+            || !self.lyrics_full_anim.settled()
             || self.lyric_line_animating()
         {
             return Duration::ZERO;
@@ -851,6 +852,13 @@ impl Noktah {
             0.0
         };
 
+        self.lyrics_full_anim.target =
+            if self.settings.lyrics_full && self.lyrics_anim.target > 0.5 {
+                1.0
+            } else {
+                0.0
+            };
+
         // Pegas posisi baris lirik HANYA dimajukan `draw_page_music` — sengaja
         // hanya di satu tempat, supaya tidak mungkin maju dua kali dalam satu
         // frame. Karena itu ia tidak boleh dihitung "bergerak" di halaman lain:
@@ -865,6 +873,7 @@ impl Noktah {
             self.scrubber_expand.snap();
             self.dock_open.snap();
             self.lyrics_anim.snap();
+            self.lyrics_full_anim.snap();
             self.mascot.squish.snap();
         } else {
             self.open.step(anim_dt);
@@ -873,6 +882,7 @@ impl Noktah {
             self.scrubber_expand.step(anim_dt);
             self.dock_open.step(anim_dt);
             self.lyrics_anim.step(anim_dt);
+            self.lyrics_full_anim.step(anim_dt);
         }
 
         // Bentuk yang BENAR-BENAR digambar frame ini. Region jendela dan uji
@@ -978,6 +988,7 @@ impl Noktah {
             || !self.scrubber_expand.settled()
             || !self.dock_open.settled()
             || !self.lyrics_anim.settled()
+            || !self.lyrics_full_anim.settled()
             || !self.mascot.squish.settled()
             || !matches!(
                 self.notch_drag,
