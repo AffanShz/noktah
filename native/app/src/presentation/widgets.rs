@@ -1127,9 +1127,11 @@ pub fn ellipsis_sized(ui: &egui::Ui, teks: &str, lebar: f32, size: f32) -> Strin
 /// Judul lagu / teks satu baris yang beranimasi marquee ping-pong jika melebihi lebar kontainer.
 ///
 /// Jika `text_w <= width`, teks digambar statis di `rect.min`.
-/// Jika `text_w > width`, teks bergeser mulus (smooth cosine ease) bolak-balik:
-/// jeda 1.8s di awal (offset = 0.0), geser ~30 px/detik ke max_scroll, jeda 1.8s di akhir
-/// (offset = max_scroll), lalu geser kembali ke 0.0.
+/// Jika `text_w > width` dan `reduce_motion` aktif, teks digambar statis dengan
+/// elipsis tanpa meminta repaint.
+/// Jika `text_w > width` dan `reduce_motion` nonaktif, teks bergeser mulus (smooth cosine ease)
+/// bolak-balik: jeda 1.8s di awal (offset = 0.0), geser ~30 px/detik ke max_scroll, jeda 1.8s
+/// di akhir (offset = max_scroll), lalu geser kembali ke 0.0.
 /// Offset tidak pernah melebihi `max_scroll` agar ujung judul terlihat tuntas tanpa tenggelam.
 pub fn marquee_title(
     ui: &mut egui::Ui,
@@ -1137,10 +1139,11 @@ pub fn marquee_title(
     font: egui::FontId,
     color: egui::Color32,
     width: f32,
+    reduce_motion: bool,
 ) -> egui::Response {
     let galley = ui
         .painter()
-        .layout_no_wrap(text.to_owned(), font, color);
+        .layout_no_wrap(text.to_owned(), font.clone(), color);
     let text_w = galley.size().x;
     let line_h = galley.size().y;
 
@@ -1148,6 +1151,18 @@ pub fn marquee_title(
 
     if text_w <= width {
         ui.painter().galley(rect.min, galley, color);
+        return resp;
+    }
+
+    if reduce_motion {
+        // Mode kurangi gerak: gambar statis dielipsis tanpa meminta repaint.
+        let truncated = ellipsis_sized(ui, text, width, font.size);
+        let static_galley = ui.painter().layout_no_wrap(truncated, font, color);
+        let prev_clip = ui.painter().clip_rect();
+        let clip = rect.intersect(prev_clip);
+        ui.painter()
+            .with_clip_rect(clip)
+            .galley(rect.min, static_galley, color);
         return resp;
     }
 
@@ -1160,22 +1175,32 @@ pub fn marquee_title(
     let t = (time % cycle_dur) as f32;
 
     let offset = if t < PAUSE {
+        // Fase jeda awal: minta repaint hanya saat jeda berakhir.
+        let remain = (PAUSE - t).max(0.01);
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f32(remain));
         0.0
     } else if t < PAUSE + scroll_dur {
+        // Fase geser maju.
         let progress = (t - PAUSE) / scroll_dur;
         let ease = (1.0 - (progress * std::f32::consts::PI).cos()) * 0.5;
+        ui.ctx().request_repaint();
         ease * max_scroll
     } else if t < PAUSE + scroll_dur + PAUSE {
+        // Fase jeda akhir: minta repaint hanya saat jeda berakhir.
+        let remain = (PAUSE + scroll_dur + PAUSE - t).max(0.01);
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f32(remain));
         max_scroll
     } else {
+        // Fase geser kembali.
         let progress = (t - (PAUSE + scroll_dur + PAUSE)) / scroll_dur;
         let ease = (1.0 - (progress * std::f32::consts::PI).cos()) * 0.5;
+        ui.ctx().request_repaint();
         (1.0 - ease) * max_scroll
     };
 
     let offset = offset.clamp(0.0, max_scroll);
-
-    ui.ctx().request_repaint();
 
     let prev_clip = ui.painter().clip_rect();
     let clip = rect.intersect(prev_clip);
@@ -1193,112 +1218,268 @@ pub struct ShelfFile {
     pub size_bytes: u64,
 }
 
-/// Menampilkan rak berkas sementara (File Drop Shelf).
+/// Menampilkan rak berkas sementara (File Drop Shelf) dalam satu baris ringkas.
 pub fn render_drop_shelf(
     ui: &mut egui::Ui,
     files: &mut Vec<ShelfFile>,
     theme: &Theme,
     accent: Color32,
+    lang: noktah_core::settings::Lang,
 ) {
     if files.is_empty() {
         return;
     }
 
-    ui.add_space(4.0);
-    egui::Frame::none()
-        .fill(Color32::from_rgba_premultiplied(20, 20, 24, 220))
-        .stroke(Stroke::new(1.0, Color32::from_white_alpha(30)))
-        .rounding(Rounding::same(8.0))
-        .inner_margin(egui::Margin::symmetric(10.0, 6.0))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("📁 Drop Shelf")
-                        .size(11.0)
-                        .strong()
-                        .color(accent),
-                );
-                ui.label(
-                    egui::RichText::new(format!("({} berkas)", files.len()))
-                        .size(10.0)
-                        .color(theme.dim),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new("Bersihkan")
-                                    .size(10.0)
-                                    .color(theme.dim),
+    // Tinggi satu baris tetap agar daftar tugas di bawahnya selalu menyisakan
+    // minimal satu baris penuh (30 px) di dalam batas panel 132 px.
+    const SHELF_H: f32 = 20.0;
+    const CHIP_H: f32 = 16.0;
+    const MAX_NAME_W: f32 = 96.0;
+    const BTN_ICON: f32 = 12.0;
+
+    let lbl_title = noktah_core::i18n::t(lang, "shelf.title");
+    let lbl_clear = noktah_core::i18n::t(lang, "shelf.clear");
+    let lbl_copy = noktah_core::i18n::t(lang, "shelf.copy_path");
+    let lbl_open = noktah_core::i18n::t(lang, "shelf.open");
+    let lbl_delete = noktah_core::i18n::t(lang, "common.delete");
+
+    let full_w = ui.available_width();
+    let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(full_w, SHELF_H), egui::Sense::hover());
+
+    ui.painter()
+        .rect_filled(bar_rect, Rounding::same(style::R_SMALL), theme.surface);
+    ui.painter().rect_stroke(
+        bar_rect,
+        Rounding::same(style::R_SMALL),
+        Stroke::new(1.0, theme.stroke),
+    );
+
+    let pad_x = S2;
+    let cy = bar_rect.center().y;
+    let micro_font = egui::FontId::proportional(T_MICRO);
+
+    // Label rak + jumlah berkas di kiri (selalu terlihat).
+    let title_galley = ui
+        .painter()
+        .layout_no_wrap(lbl_title.to_owned(), micro_font.clone(), accent);
+    let count_galley = ui.painter().layout_no_wrap(
+        format!(" ({})", files.len()),
+        micro_font.clone(),
+        theme.dim,
+    );
+    let left_x = bar_rect.left() + pad_x;
+    ui.painter().galley(
+        egui::pos2(left_x, cy - title_galley.size().y / 2.0),
+        title_galley.clone(),
+        accent,
+    );
+    let count_x = left_x + title_galley.size().x;
+    ui.painter().galley(
+        egui::pos2(count_x, cy - count_galley.size().y / 2.0),
+        count_galley.clone(),
+        theme.dim,
+    );
+    let left_end = count_x + count_galley.size().x + S1;
+
+    // Aksi bersihkan semua di kanan (selalu terlihat di luar area gulir).
+    let clear_galley = ui
+        .painter()
+        .layout_no_wrap(lbl_clear.to_owned(), micro_font.clone(), theme.dim);
+    let clear_w = clear_galley.size().x + S1 * 2.0;
+    let clear_rect = Rect::from_min_size(
+        egui::pos2(bar_rect.right() - pad_x - clear_w, cy - CHIP_H / 2.0),
+        egui::vec2(clear_w, CHIP_H),
+    );
+    let clear_resp = ui
+        .interact(
+            clear_rect,
+            ui.make_persistent_id("shelf_clear_btn"),
+            egui::Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if clear_resp.hovered() {
+        ui.painter().rect_filled(
+            clear_rect,
+            Rounding::same(style::R_SMALL),
+            Color32::from_white_alpha(18),
+        );
+    }
+    let clear_col = if clear_resp.hovered() {
+        theme.ink
+    } else {
+        theme.dim
+    };
+    ui.painter().galley(
+        egui::pos2(
+            clear_rect.center().x - clear_galley.size().x / 2.0,
+            cy - clear_galley.size().y / 2.0,
+        ),
+        clear_galley,
+        clear_col,
+    );
+    let clear_all = clear_resp.clicked();
+    let right_start = clear_rect.left() - S1;
+
+    // Deretan chip berkas di tengah, dapat digulir horizontal tanpa meluap.
+    let scroll_w = (right_start - left_end).max(0.0);
+    if scroll_w > 0.0 {
+        let scroll_rect = Rect::from_min_max(
+            egui::pos2(left_end, bar_rect.top()),
+            egui::pos2(right_start, bar_rect.bottom()),
+        );
+        let mut scroll_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(scroll_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        scroll_ui.set_clip_rect(scroll_rect.intersect(ui.clip_rect()));
+        // Roda mouse biasa ikut menggulir rak mendatar, tanpa perlu Shift.
+        scroll_ui.style_mut().always_scroll_the_only_direction = true;
+
+        let mut to_remove = None;
+        egui::ScrollArea::horizontal()
+            .id_salt("drop_shelf_files_scroll")
+            .max_width(scroll_w)
+            .max_height(SHELF_H)
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(&mut scroll_ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(S1, 0.0);
+                    for (idx, f) in files.iter().enumerate() {
+                        let size_str = noktah_core::format::bytes(f.size_bytes);
+                        let display_name = ellipsis_sized(ui, &f.name, MAX_NAME_W, T_MICRO);
+                        let name_galley = ui
+                            .painter()
+                            .layout_no_wrap(display_name, micro_font.clone(), theme.ink);
+                        let copy_galley = ui
+                            .painter()
+                            .layout_no_wrap(lbl_copy.to_owned(), micro_font.clone(), accent);
+
+                        let chip_pad = S1;
+                        let inner_gap = 3.0;
+                        let chip_w = chip_pad
+                            + name_galley.size().x
+                            + inner_gap
+                            + BTN_ICON
+                            + inner_gap
+                            + copy_galley.size().x
+                            + inner_gap
+                            + BTN_ICON
+                            + chip_pad;
+                        let (chip_rect, _) = ui
+                            .allocate_exact_size(egui::vec2(chip_w, CHIP_H), egui::Sense::hover());
+
+                        ui.painter().rect_filled(
+                            chip_rect,
+                            Rounding::same(style::R_SMALL),
+                            Color32::from_white_alpha(20),
+                        );
+
+                        let chip_cy = chip_rect.center().y;
+                        let mut x = chip_rect.left() + chip_pad;
+
+                        // Nama berkas dielipsis; nama penuh + ukuran lewat tooltip hover.
+                        let name_rect = Rect::from_min_size(
+                            egui::pos2(x, chip_rect.top()),
+                            egui::vec2(name_galley.size().x, CHIP_H),
+                        );
+                        let name_resp = ui.interact(
+                            name_rect,
+                            ui.id().with(("shelf_name", idx)),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().galley(
+                            egui::pos2(x, chip_cy - name_galley.size().y / 2.0),
+                            name_galley.clone(),
+                            theme.ink,
+                        );
+                        name_resp.on_hover_text(format!("{}\n{size_str}", f.name));
+                        x += name_galley.size().x + inner_gap;
+
+                        // Aksi buka berkas.
+                        let open_rect = Rect::from_min_size(
+                            egui::pos2(x, chip_cy - BTN_ICON / 2.0),
+                            egui::vec2(BTN_ICON, BTN_ICON),
+                        );
+                        let open_resp = ui
+                            .interact(
+                                open_rect,
+                                ui.id().with(("shelf_open", idx)),
+                                egui::Sense::click(),
                             )
-                            .frame(false),
-                        )
-                        .clicked()
-                    {
-                        files.clear();
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let open_col = if open_resp.hovered() {
+                            theme.ink
+                        } else {
+                            theme.dim
+                        };
+                        glyph(ui.painter(), Icon::ArrowUpRight, open_rect, open_col, 1.4);
+                        if open_resp.on_hover_text(lbl_open).clicked() {
+                            crate::infrastructure::os::open_in_explorer(&f.path);
+                        }
+                        x += BTN_ICON + inner_gap;
+
+                        // Aksi salin path.
+                        let copy_rect = Rect::from_min_size(
+                            egui::pos2(x, chip_rect.top()),
+                            egui::vec2(copy_galley.size().x, CHIP_H),
+                        );
+                        let copy_resp = ui
+                            .interact(
+                                copy_rect,
+                                ui.id().with(("shelf_copy", idx)),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let copy_col = if copy_resp.hovered() {
+                            theme.ink
+                        } else {
+                            accent
+                        };
+                        ui.painter().galley(
+                            egui::pos2(x, chip_cy - copy_galley.size().y / 2.0),
+                            copy_galley.clone(),
+                            copy_col,
+                        );
+                        if copy_resp.on_hover_text(lbl_copy).clicked() {
+                            ui.output_mut(|o| {
+                                o.copied_text = f.path.to_string_lossy().to_string()
+                            });
+                        }
+                        x += copy_galley.size().x + inner_gap;
+
+                        // Aksi hapus berkas dari rak.
+                        let del_rect = Rect::from_min_size(
+                            egui::pos2(x, chip_cy - BTN_ICON / 2.0),
+                            egui::vec2(BTN_ICON, BTN_ICON),
+                        );
+                        let del_resp = ui
+                            .interact(
+                                del_rect,
+                                ui.id().with(("shelf_del", idx)),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let del_col = if del_resp.hovered() {
+                            Color32::from_rgb(239, 68, 68)
+                        } else {
+                            theme.dim
+                        };
+                        glyph(ui.painter(), Icon::Close, del_rect, del_col, 1.4);
+                        if del_resp.on_hover_text(lbl_delete).clicked() {
+                            to_remove = Some(idx);
+                        }
                     }
                 });
             });
 
-            ui.add_space(4.0);
-            let mut to_remove = None;
-            for (idx, f) in files.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!("📄 {}", f.name))
-                            .size(11.0)
-                            .color(theme.ink),
-                    );
-                    let size_str = noktah_core::format::bytes(f.size_bytes);
-                    ui.label(
-                        egui::RichText::new(size_str)
-                            .size(10.0)
-                            .color(theme.dim),
-                    );
+        if let Some(idx) = to_remove {
+            files.remove(idx);
+        }
+    }
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("✕")
-                                        .size(10.0)
-                                        .color(Color32::from_rgb(239, 68, 68)),
-                                )
-                                .frame(false),
-                            )
-                            .clicked()
-                        {
-                            to_remove = Some(idx);
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("📋 Salin").size(10.0).color(accent),
-                                )
-                                .frame(false),
-                            )
-                            .clicked()
-                        {
-                            ui.output_mut(|o| o.copied_text = f.path.to_string_lossy().to_string());
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("📂 Buka")
-                                        .size(10.0)
-                                        .color(theme.dim),
-                                )
-                                .frame(false),
-                            )
-                            .clicked()
-                        {
-                            crate::infrastructure::os::open_in_explorer(&f.path);
-                        }
-                    });
-                });
-            }
-            if let Some(idx) = to_remove {
-                files.remove(idx);
-            }
-        });
+    if clear_all {
+        files.clear();
+    }
 }

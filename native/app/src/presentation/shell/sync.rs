@@ -20,6 +20,17 @@ use noktah_core::lyric_prefs::{self, LyricSource};
 use noktah_core::model::ChatMessage;
 use std::time::{Duration, Instant};
 
+/// Keputusan murni apakah Beranda sedang membutuhkan penyegaran metrik sistem.
+pub(crate) fn home_needs_sys(
+    open_pos: f32,
+    page: crate::app::NotchPage,
+    widget: noktah_core::HomeWidget,
+) -> bool {
+    open_pos > 0.2
+        && page == crate::app::NotchPage::Home
+        && widget == noktah_core::HomeWidget::System
+}
+
 impl Noktah {
     /// Menarik hasil dari thread SMTC dan klien lirik.
     pub(crate) fn poll_media(&mut self, ctx: &egui::Context) {
@@ -403,24 +414,51 @@ impl Noktah {
         }
     }
 
-    /// Minta worker kuota membaca ulang sekarang, tanpa menunggu 3 menit.
-    ///
-    /// Menarik hasil worker kuota. Hanya satu snapshot terbaru yang disimpan;
-    /// kalau ada dua datang berurutan, yang terakhir menang.
+    /// Menyinkronkan flag aktif worker kuota dengan `settings.home_widget`,
+    /// menarik hasil worker bila aktif, serta menyegarkan `self.sys` ketika
+    /// Beranda menampilkan widget Sistem (karena `frame.rs` tidak diubah).
     pub(crate) fn poll_quota(&mut self) {
-        while let Ok(snap) = self.quota_worker.rx.try_recv() {
-            if let Some(err) = snap.error_key {
-                let prev = self.quota.as_ref().and_then(|q| q.error_key);
-                if prev != Some(err) {
-                    crate::infrastructure::logger::warn("quota", err);
-                }
+        let want_active = crate::infrastructure::quota::is_active_for(self.settings.home_widget);
+        let was_active = self.quota_worker.is_active();
+        if want_active != was_active {
+            self.quota_worker.set_active(want_active);
+            if want_active {
+                self.refresh_quota();
             }
-            self.quota = Some(snap);
+        }
+        if want_active {
+            while let Ok(snap) = self.quota_worker.rx.try_recv() {
+                if let Some(err) = snap.error_key {
+                    let prev = self.quota.as_ref().and_then(|q| q.error_key);
+                    if prev != Some(err) {
+                        crate::infrastructure::logger::warn("quota", err);
+                    }
+                }
+                self.quota = Some(snap);
+            }
+        } else {
+            // Buang snapshot yang mungkin masih datang saat worker baru dimatikan.
+            while self.quota_worker.rx.try_recv().is_ok() {}
+        }
+        self.sync_home_sys();
+    }
+
+    fn sync_home_sys(&mut self) {
+        if !home_needs_sys(self.open.pos, self.current_page, self.settings.home_widget) {
+            return;
+        }
+        if self.sys.history.is_empty() || self.stats_at.elapsed() > Duration::from_secs(1) {
+            self.sys.tick();
+            self.stats_at = Instant::now();
         }
     }
 
     /// Minta worker kuota membaca ulang sekarang, tanpa menunggu 3 menit.
+    /// Tidak mengirim apa pun bila worker sedang nonaktif.
     pub fn refresh_quota(&self) {
+        if !self.quota_worker.is_active() {
+            return;
+        }
         let _ = self.quota_worker.tx.send(());
     }
 
@@ -458,7 +496,10 @@ impl Noktah {
     }
 
     /// Menarik update dari server IPC Named Pipe dan sinkronisasi status agent Claude Code.
-    pub(crate) fn poll_ipc(&mut self) {
+    /// Mengembalikan `true` bila `PermissionRequest` baru mulai membuka panel yang
+    /// sebelumnya sedang menuju tertutup (agar frame pertama memakai `anim_dt = 0`).
+    pub(crate) fn poll_ipc(&mut self) -> bool {
+        let mut permission_opened = false;
         let now = chrono::Utc::now().timestamp_millis();
         if self.custom_tiles.prune_expired(now) && self.custom_tiles.is_empty() {
             self.system_tiles_mode = false;
@@ -697,9 +738,18 @@ impl Noktah {
                         );
                     }
 
-                    // Buka notch otomatis untuk menampilkan modal approval
+                    // Buka notch otomatis untuk menampilkan modal approval.
+                    // Hanya pasang spec buka dan tandai frame pertama bila panel
+                    // sebelumnya sedang menuju tertutup; bila sudah terbuka,
+                    // jangan ganggu geraknya.
+                    let was_closing = self.open.target <= 0.5 || self.open_h.target <= 0.5;
                     self.open.target = 1.0;
                     self.open_h.target = 1.0;
+                    if was_closing {
+                        self.open.set_spec(crate::presentation::spring::MORPH_OPEN_W);
+                        self.open_h.set_spec(crate::presentation::spring::MORPH_OPEN_H);
+                        permission_opened = true;
+                    }
                     self.current_page = crate::app::NotchPage::Agent;
                 }
                 crate::infrastructure::ipc::IpcEvent::PermissionCanceled(req_id) => {
@@ -723,6 +773,7 @@ impl Noktah {
                 }
             }
         }
+        permission_opened
     }
 
     pub(crate) fn poll_updater(&mut self) {

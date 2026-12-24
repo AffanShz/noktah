@@ -28,7 +28,8 @@ pub use model::{
 };
 pub use reminders::{ReminderHistoryEntry, ReminderOutcome, MAX_REMINDER_HISTORY};
 pub use settings::{
-    Accent, DefaultPage, Lang, LyricTranslateTarget, MiniPreset, MonitorMode, Provider, Settings,
+    Accent, DefaultPage, HomeWidget, Lang, LyricTranslateTarget, MiniPreset, MonitorMode, Provider,
+    Settings,
 };
 pub use theme_preset::ThemePreset;
 pub use tile::{CustomTile, TileStore, TileTone};

@@ -46,6 +46,8 @@ pub struct MiniCtx<'a> {
     pub pending_approval_count: usize,
     pub focus_dnd_rem: Option<u32>,
     pub custom_tile: Option<&'a noktah_core::CustomTile>,
+    /// True selama masa sneak peek pergantian lagu.
+    pub peek: bool,
 }
 
 /// Pemetaan TileTone ke Color32 yang sesuai tema atau semantik status.
@@ -60,6 +62,8 @@ pub fn tone_color(tone: noktah_core::TileTone, theme: &Theme) -> Color32 {
 }
 
 const PAD: f32 = 20.0;
+/// Lebar pill saat sneak peek lagu tanpa lirik: margin kiri-kanan + sampul + ruang judul/artis.
+pub const PEEK_NO_LYRICS_W: f32 = 320.0;
 /// Ukuran teks lirik di slot tengah (sebelumnya hardcoded 12.0).
 const LYR_FONT_SIZE: f32 = 11.5;
 /// Setengah tinggi slot lirik; teks 11.5 px nyaman di dalam pita 20 px.
@@ -273,11 +277,18 @@ fn draw_minimal_pill(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
     };
 
     // 1. Lencana kecil di kiri (`.art.sm` 24×24, radius 8) - Maskot 2 mata interaktif Noki
-    let badge_d = 24.0;
-    let badge = Rect::from_center_size(
-        egui::pos2(rect.left() + 20.0 + badge_d / 2.0, cy),
-        egui::vec2(badge_d, badge_d),
-    );
+    let badge = mini_mascot_rect(
+        rect,
+        ctx.settings,
+        false,
+        ctx.has_lyrics,
+        ctx.agent.active,
+        ctx.banner.is_some(),
+        ctx.peek,
+    )
+    .unwrap_or_else(|| {
+        Rect::from_center_size(egui::pos2(rect.left() + PAD + 12.0, cy), egui::vec2(24.0, 24.0))
+    });
     crate::presentation::mascot::MascotRenderer::draw_mini(
         painter,
         badge,
@@ -363,6 +374,44 @@ fn draw_minimal_pill(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
     }
 }
 
+/// Menggambar sampul album bulat dengan alpha ter-multiplier.
+fn draw_album_art(
+    painter: &Painter,
+    center: egui::Pos2,
+    r: f32,
+    art: Option<&egui::TextureHandle>,
+    alpha: f32,
+    fallback: Color32,
+) {
+    if let Some(tex) = art {
+        let art_alpha = (255.0 * alpha.clamp(0.0, 1.0)).round() as u8;
+        painter.circle_filled(
+            center,
+            r,
+            Color32::from_rgba_unmultiplied(28, 32, 42, art_alpha),
+        );
+        let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        let mut mesh = egui::Mesh::with_texture(tex.id());
+        let n = 24;
+        let art_color = Color32::from_white_alpha(art_alpha);
+        for i in 0..=n {
+            let a = std::f32::consts::TAU * i as f32 / n as f32;
+            let (s, c) = a.sin_cos();
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: center + egui::vec2(c * r, s * r),
+                uv: egui::pos2(uv.center().x + c * 0.5, uv.center().y + s * 0.5),
+                color: art_color,
+            });
+        }
+        for i in 1..n {
+            mesh.add_triangle(0, i as u32, i as u32 + 1);
+        }
+        painter.add(egui::Shape::mesh(mesh));
+    } else {
+        painter.circle_filled(center, r, fallback);
+    }
+}
+
 pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
     let theme = ctx.theme;
     let cy = rect.center().y;
@@ -385,7 +434,54 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
         || ctx.settings.mini_wave
         || (ctx.agent.active && ctx.settings.mini_agent);
 
-    // 3a. Tanpa lirik (dimatikan atau lagu memang tidak punya): yang tampil
+    // 3a. Sneak peek tanpa lirik: tampilkan sampul + judul dan artis (dielipsis)
+    //     dengan lebar pas agar pill tidak melebar kosong.
+    if !lyrics_on && ctx.peek {
+        let mut x = rect.left() + PAD;
+        draw_album_art(
+            painter,
+            egui::pos2(x + 14.0, cy),
+            14.0,
+            ctx.art,
+            ctx.alpha,
+            theme.surface,
+        );
+        x += 38.0;
+
+        let title = ctx.media.title.trim();
+        let artist = ctx.media.artist.trim();
+        let full_label = match (title.is_empty(), artist.is_empty()) {
+            (false, false) => format!("{title} — {artist}"),
+            (false, true) => title.to_string(),
+            (true, false) => artist.to_string(),
+            (true, true) => String::new(),
+        };
+        let scale = mini_font_scale(ctx.settings);
+        let font = FontId::proportional(12.0 * scale);
+        let max_w = (rect.right() - PAD - x).max(0.0);
+        let clip = Rect::from_min_max(
+            egui::pos2(x, rect.top() + 2.0),
+            egui::pos2((rect.right() - PAD).max(x), (rect.bottom() - 2.0).max(rect.top() + 2.0)),
+        )
+        .intersect(painter.clip_rect());
+        if !full_label.is_empty() && max_w > 10.0 {
+            if let Some(display) = ellipsize(painter, &full_label, &font, theme.ink, max_w) {
+                painter.with_clip_rect(clip).text(
+                    egui::pos2(x, cy),
+                    egui::Align2::LEFT_CENTER,
+                    display,
+                    font,
+                    theme.ink,
+                );
+            }
+        }
+        if ctx.settings.mini_progress {
+            progress_aura(painter, rect, ctx);
+        }
+        return;
+    }
+
+    // 3b. Tanpa lirik (dimatikan atau lagu memang tidak punya): yang tampil
     // hanya grup trio [sampul][eq][mascot] yang dikumpulkan di tengah pill.
     // Judul, pembatas, dan item kanan (kontrol/jam/monitor) tidak digambar.
     // Kalau tidak ada satu pun item trio, tengah pill dibiarkan kosong.
@@ -414,35 +510,14 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
             let mut used = 0usize;
 
             if ctx.settings.mini_art && used < item_w.len() {
-                // Sampul bulat — kode sama dengan langkah 1.
-                let pusat = egui::pos2(slot_x + 14.0, cy);
-                let r = 14.0;
-                if let Some(tex) = ctx.art {
-                    let art_alpha = (255.0 * ctx.alpha.clamp(0.0, 1.0)).round() as u8;
-                    painter.circle_filled(pusat, r, Color32::from_rgba_unmultiplied(28, 32, 42, art_alpha));
-                    let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-                    let mut mesh = egui::Mesh::with_texture(tex.id());
-                    let n = 24;
-                    let art_color = Color32::from_white_alpha(art_alpha);
-                    for i in 0..=n {
-                        let a = std::f32::consts::TAU * i as f32 / n as f32;
-                        let (s, c) = a.sin_cos();
-                        mesh.vertices.push(egui::epaint::Vertex {
-                            pos: pusat + egui::vec2(c * r, s * r),
-                            uv: egui::pos2(
-                                uv.center().x + c * 0.5,
-                                uv.center().y + s * 0.5,
-                            ),
-                            color: art_color,
-                        });
-                    }
-                    for i in 1..n {
-                        mesh.add_triangle(0, i as u32, i as u32 + 1);
-                    }
-                    painter.add(egui::Shape::mesh(mesh));
-                } else {
-                    painter.circle_filled(pusat, r, theme.surface);
-                }
+                draw_album_art(
+                    painter,
+                    egui::pos2(slot_x + 14.0, cy),
+                    14.0,
+                    ctx.art,
+                    ctx.alpha,
+                    theme.surface,
+                );
                 slot_x += item_w[used] + 6.0;
                 used += 1;
             }
@@ -468,24 +543,28 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
                     );
                     painter.rect_filled(bar, egui::Rounding::same(1.5), ctx.album_color);
                 }
-                slot_x += item_w[used] + 6.0;
                 used += 1;
             }
 
-            if ctx.agent.active && ctx.settings.mini_agent && used < item_w.len() {
-                // Avatar Mini Mascot — kode sama dengan langkah 6b.
-                let mascot_box = Rect::from_center_size(
-                    egui::pos2(slot_x + 11.0, cy),
-                    egui::vec2(22.0, 22.0),
-                );
-                crate::presentation::mascot::MascotRenderer::draw_mini(
-                    painter,
-                    mascot_box,
-                    ctx.mascot,
-                    &ctx.agent.status,
-                    true,
-                    ctx.t,
-                );
+            if used < item_w.len() {
+                if let Some(mascot_box) = mini_mascot_rect(
+                    rect,
+                    ctx.settings,
+                    ctx.show_media,
+                    ctx.has_lyrics,
+                    ctx.agent.active,
+                    false,
+                    ctx.peek,
+                ) {
+                    crate::presentation::mascot::MascotRenderer::draw_mini(
+                        painter,
+                        mascot_box,
+                        ctx.mascot,
+                        &ctx.agent.status,
+                        true,
+                        ctx.t,
+                    );
+                }
             }
         }
 
@@ -505,35 +584,14 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
 
     // 1. Sampul bulat.
     if ctx.settings.mini_art {
-        let pusat = egui::pos2(x + 14.0, cy);
-        let r = 14.0;
-        if let Some(tex) = ctx.art {
-            let art_alpha = (255.0 * ctx.alpha.clamp(0.0, 1.0)).round() as u8;
-            painter.circle_filled(pusat, r, Color32::from_rgba_unmultiplied(28, 32, 42, art_alpha));
-            let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-            let mut mesh = egui::Mesh::with_texture(tex.id());
-            let n = 24;
-            let art_color = Color32::from_white_alpha(art_alpha);
-            for i in 0..=n {
-                let a = std::f32::consts::TAU * i as f32 / n as f32;
-                let (s, c) = a.sin_cos();
-                mesh.vertices.push(egui::epaint::Vertex {
-                    pos: pusat + egui::vec2(c * r, s * r),
-                    uv: egui::pos2(
-                        uv.center().x + c * 0.5,
-                        uv.center().y + s * 0.5,
-                    ),
-                    color: art_color,
-                });
-            }
-            for i in 1..n {
-                mesh.add_triangle(0, i as u32, i as u32 + 1);
-            }
-            painter.add(egui::Shape::mesh(mesh));
-        } else {
-            painter.circle_filled(pusat, r, theme.surface);
-        }
-
+        draw_album_art(
+            painter,
+            egui::pos2(x + 14.0, cy),
+            14.0,
+            ctx.art,
+            ctx.alpha,
+            theme.surface,
+        );
         x += 38.0;
     }
 
@@ -787,16 +845,25 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
 
     // 6b. Avatar Mini Mascot jika agent aktif bersamaan dengan musik
     if ctx.agent.active && ctx.settings.mini_agent {
-        let cx = geser(34.0);
-        let mascot_box = Rect::from_center_size(egui::pos2(cx + 11.0, cy), egui::vec2(22.0, 22.0));
-        crate::presentation::mascot::MascotRenderer::draw_mini(
-            painter,
-            mascot_box,
-            ctx.mascot,
-            &ctx.agent.status,
-            true,
-            ctx.t,
-        );
+        let _ = geser(34.0);
+        if let Some(mascot_box) = mini_mascot_rect(
+            rect,
+            ctx.settings,
+            ctx.show_media,
+            ctx.has_lyrics,
+            ctx.agent.active,
+            false,
+            ctx.peek,
+        ) {
+            crate::presentation::mascot::MascotRenderer::draw_mini(
+                painter,
+                mascot_box,
+                ctx.mascot,
+                &ctx.agent.status,
+                true,
+                ctx.t,
+            );
+        }
     }
 
     // 7. Jam.
@@ -1114,6 +1181,78 @@ pub fn mini_control_rects(
     let play = Rect::from_center_size(egui::pos2(cx + 12.0, cy), egui::vec2(24.0, 24.0));
     let next = Rect::from_center_size(egui::pos2(cx + 42.0, cy), egui::vec2(24.0, 24.0));
     Some((play, next))
+}
+
+/// Mengembalikan rect maskot mini yang persis sama dengan posisi gambar pada
+/// `mini::draw`, atau `None` bila maskot tidak digambar di mode aktif.
+pub fn mini_mascot_rect(
+    rect: Rect,
+    settings: &noktah_core::Settings,
+    show_media: bool,
+    has_lyrics: bool,
+    agent_active: bool,
+    banner_active: bool,
+    peek: bool,
+) -> Option<Rect> {
+    let cy = rect.center().y;
+
+    // 1. Mode banner atau idle / minimal pill: maskot selalu di lencana kiri.
+    if banner_active || !show_media {
+        let badge_d = 24.0;
+        return Some(Rect::from_center_size(
+            egui::pos2(rect.left() + PAD + badge_d / 2.0, cy),
+            egui::vec2(badge_d, badge_d),
+        ));
+    }
+
+    // 2. Mode musik tanpa lirik.
+    let lyrics_on = settings.mini_lyrics && has_lyrics;
+    if !lyrics_on {
+        // Saat sneak peek tanpa lirik hanya sampul + judul/artis yang digambar.
+        if peek || !agent_active || !settings.mini_agent {
+            return None;
+        }
+        let mut item_w: Vec<f32> = Vec::new();
+        if settings.mini_art {
+            item_w.push(38.0);
+        }
+        if settings.mini_wave {
+            item_w.push(38.0);
+        }
+        let mascot_idx = item_w.len();
+        item_w.push(34.0);
+        item_w.truncate(NO_LYR_MAX_ITEMS);
+        if mascot_idx >= item_w.len() {
+            return None;
+        }
+        let total: f32 =
+            item_w.iter().sum::<f32>() + (item_w.len().saturating_sub(1) as f32) * 6.0;
+        let mut slot_x = rect.center().x - total / 2.0;
+        for w in item_w.iter().take(mascot_idx) {
+            slot_x += w + 6.0;
+        }
+        return Some(Rect::from_center_size(
+            egui::pos2(slot_x + 11.0, cy),
+            egui::vec2(22.0, 22.0),
+        ));
+    }
+
+    // 3. Mode musik dengan lirik: maskot di kelompok kanan setelah kontrol dan equalizer.
+    if !agent_active || !settings.mini_agent {
+        return None;
+    }
+    let mut kanan_x = rect.right() - PAD;
+    if settings.mini_controls {
+        kanan_x -= 64.0 + 6.0;
+    }
+    if settings.mini_wave {
+        kanan_x -= 38.0 + 6.0;
+    }
+    kanan_x -= 34.0;
+    Some(Rect::from_center_size(
+        egui::pos2(kanan_x + 11.0, cy),
+        egui::vec2(22.0, 22.0),
+    ))
 }
 
 // ============================================================

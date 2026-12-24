@@ -153,6 +153,8 @@ pub struct Noktah {
     pub album_accent: Option<egui::Color32>,
     pub scrubber_expand: Spring,
     pub lyrics_anim: Spring,
+    /// 0 = pemutar + lirik, 1 = lirik memenuhi halaman Musik.
+    pub lyrics_full_anim: Spring,
     /// Lebar baris minimized ikut dianimasikan: saat lagu mulai diputar
     /// isinya bertambah dan lebarnya melompat 193 → 489 px. Tanpa pegas,
     /// lompatan itu terlihat kasar.
@@ -217,6 +219,8 @@ pub struct Noktah {
     pub(crate) idle_since: Option<Instant>,
     pub(crate) trimmed: bool,
     pub(crate) suppress_hover: bool,
+    pub(crate) notch_drag: crate::infrastructure::platform::NotchDragPhase,
+    pub(crate) drag_suppress_click: bool,
     pub(crate) confirm_reset_at: Option<Instant>,
     pub(crate) show_diag_logs: bool,
     pub(crate) diag_logs_cache: String,
@@ -841,6 +845,7 @@ impl Noktah {
         let force_anim = settings.force_animation;
         let settings_minimal = settings.minimal_notch;
         settings.sanitize();
+        let quota_active = crate::infrastructure::quota::is_active_for(settings.home_widget);
         let theme = Theme::from_settings(&settings);
         let lang = settings.language;
         let start_open = settings.start_expanded;
@@ -859,6 +864,7 @@ impl Noktah {
         let (is_charging, battery_pct) = crate::infrastructure::os::power_status();
         let pill_w = settings.mini_width(false, false);
         let lyrics_enabled = settings.lyrics_enabled;
+        let lyrics_full = lyrics_enabled && settings.lyrics_full;
         let custom_accent_input = settings.custom_accent_hex.clone().unwrap_or_default();
         let calendar_path = settings.calendar_ics_path.clone();
 
@@ -929,7 +935,7 @@ impl Noktah {
             weather_now: None,
             weather_city: String::new(),
             quota: None,
-            quota_worker: crate::infrastructure::quota::spawn(ctx.clone()),
+            quota_worker: crate::infrastructure::quota::spawn(ctx.clone(), quota_active),
             updater: crate::infrastructure::updater::spawn(ctx.clone()),
             update_status: crate::infrastructure::updater::UpdateStatus::Idle,
             reduce_motion: !crate::infrastructure::os::animations_enabled() && !force_anim,
@@ -954,6 +960,10 @@ impl Noktah {
             scrubber_expand: Spring::with(0.0, 280.0, 22.0),
             lyrics_anim: Spring::from_spec(
                 if lyrics_enabled { 1.0 } else { 0.0 },
+                MORPH_LYRICS,
+            ),
+            lyrics_full_anim: Spring::from_spec(
+                if lyrics_full { 1.0 } else { 0.0 },
                 MORPH_LYRICS,
             ),
             pill: Spring::from_spec(pill_w, MORPH_PILL),
@@ -994,6 +1004,8 @@ impl Noktah {
             idle_since: None,
             trimmed: false,
             suppress_hover: false,
+            notch_drag: crate::infrastructure::platform::NotchDragPhase::Idle,
+            drag_suppress_click: false,
             confirm_reset_at: None,
             show_diag_logs: false,
             diag_logs_cache: String::new(),
@@ -1119,6 +1131,7 @@ impl Noktah {
             album_accent: None,
             scrubber_expand: Spring::with(0.0, 280.0, 22.0),
             lyrics_anim: Spring::from_spec(1.0, MORPH_LYRICS),
+            lyrics_full_anim: Spring::from_spec(0.0, MORPH_LYRICS),
             pill: Spring::from_spec(pill_w, MORPH_PILL),
             last_active_lyric: None,
             lyric_line_active_at: Instant::now()
@@ -1157,6 +1170,8 @@ impl Noktah {
             idle_since: None,
             trimmed: false,
             suppress_hover: false,
+            notch_drag: crate::infrastructure::platform::NotchDragPhase::Idle,
+            drag_suppress_click: false,
             confirm_reset_at: None,
             show_diag_logs: false,
             diag_logs_cache: String::new(),

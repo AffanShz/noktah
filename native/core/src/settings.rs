@@ -309,6 +309,42 @@ impl Default for DefaultPage {
     }
 }
 
+/// Isi sisi kanan halaman Beranda.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum HomeWidget {
+    #[default]
+    Quota,
+    Tasks,
+    Focus,
+    System,
+    None,
+    /// Nilai yang belum dikenal versi ini; `sanitize` mengembalikannya ke bawaan
+    /// supaya satu nilai asing tidak menggugurkan seluruh berkas setelan.
+    #[serde(other)]
+    Unknown,
+}
+
+impl HomeWidget {
+    pub const ALL: [HomeWidget; 5] = [
+        HomeWidget::Quota,
+        HomeWidget::Tasks,
+        HomeWidget::Focus,
+        HomeWidget::System,
+        HomeWidget::None,
+    ];
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            HomeWidget::Quota | HomeWidget::Unknown => "home.widget.quota",
+            HomeWidget::Tasks => "home.widget.tasks",
+            HomeWidget::Focus => "home.widget.focus",
+            HomeWidget::System => "home.widget.system",
+            HomeWidget::None => "home.widget.none",
+        }
+    }
+}
+
 /// Mode penempatan monitor untuk notch.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -488,6 +524,18 @@ pub struct Settings {
     /// Mode penempatan monitor (Layar Utama atau Ikuti Kursor).
     #[serde(default)]
     pub monitor_mode: MonitorMode,
+    /// Izinkan notch digeser mendatar. Saat mati, notch selalu di tengah.
+    #[serde(default)]
+    pub notch_move_enabled: bool,
+    /// Posisi mendatar relatif terhadap ruang geser layar: -1 kiri, 0 tengah, 1 kanan.
+    #[serde(default)]
+    pub notch_offset: f32,
+    /// Isi sisi kanan halaman Beranda.
+    #[serde(default)]
+    pub home_widget: HomeWidget,
+    /// Halaman Musik hanya menampilkan lirik, memenuhi panel.
+    #[serde(default)]
+    pub lyrics_full: bool,
     /// Mengaktifkan kalender lokal .ics.
     #[serde(default = "default_true")]
     pub calendar_enabled: bool,
@@ -576,6 +624,10 @@ impl Default for Settings {
             nav_agent: true,
             fullscreen_autohide: false,
             monitor_mode: MonitorMode::Primary,
+            notch_move_enabled: false,
+            notch_offset: 0.0,
+            home_widget: HomeWidget::Quota,
+            lyrics_full: false,
             calendar_enabled: true,
             calendar_ics_path: String::new(),
             calendar_reminder_minutes: default_calendar_reminder_minutes(),
@@ -777,6 +829,15 @@ impl Settings {
         }
     }
 
+    /// Posisi mendatar yang berlaku: selalu tengah bila geser dimatikan.
+    pub fn effective_notch_offset(&self) -> f32 {
+        if self.notch_move_enabled {
+            clamp_finite(self.notch_offset, -1.0, 1.0, 0.0)
+        } else {
+            0.0
+        }
+    }
+
     /// Membetulkan nilai yang tidak masuk akal setelah dibaca dari disk.
     pub fn sanitize(&mut self) {
 
@@ -787,6 +848,10 @@ impl Settings {
         self.daily_focus_target = self.daily_focus_target.clamp(1, 20);
         self.calendar_reminder_minutes = self.calendar_reminder_minutes.min(60);
         self.hover_delay_ms = self.hover_delay_ms.clamp(0, 2000);
+        self.notch_offset = clamp_finite(self.notch_offset, -1.0, 1.0, 0.0);
+        if self.home_widget == HomeWidget::Unknown {
+            self.home_widget = HomeWidget::default();
+        }
         if self.model.trim().is_empty() {
             self.model = self.provider.default_model().into();
         } else {
@@ -833,6 +898,33 @@ fn clamp_finite(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setelan_lama_tanpa_field_baru_memakai_bawaan() {
+        let mut v = serde_json::to_value(Settings::default()).unwrap();
+        let o = v.as_object_mut().unwrap();
+        for k in ["notch_move_enabled", "notch_offset", "home_widget", "lyrics_full"] {
+            assert!(o.remove(k).is_some(), "field {k} harus tersimpan");
+        }
+        let s: Settings = serde_json::from_value(v).unwrap();
+        assert!(!s.notch_move_enabled && !s.lyrics_full);
+        assert_eq!(s.notch_offset, 0.0);
+        assert_eq!(s.home_widget, HomeWidget::Quota);
+    }
+
+    #[test]
+    fn posisi_notch_dan_widget_asing_dibetulkan() {
+        let mut v = serde_json::to_value(Settings::default()).unwrap();
+        v["home_widget"] = "masa_depan".into();
+        v["notch_offset"] = 9.0.into();
+        let mut s: Settings = serde_json::from_value(v).unwrap();
+        s.sanitize();
+        assert_eq!(s.home_widget, HomeWidget::Quota);
+        assert_eq!(s.notch_offset, 1.0);
+        assert_eq!(s.effective_notch_offset(), 0.0, "geser mati = tengah");
+        s.notch_move_enabled = true;
+        assert_eq!(s.effective_notch_offset(), 1.0);
+    }
 
     #[test]
     fn setelan_bawaan_masuk_akal() {
