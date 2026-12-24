@@ -3062,6 +3062,7 @@ mod tests {
                         pending_approval_count: 0,
                         focus_dnd_rem: None,
                         custom_tile: None,
+                        peek: false,
                     };
                     mini::draw(&painter, pill_rect, &mini_ctx);
                 });
@@ -3657,6 +3658,7 @@ mod tests {
                         pending_approval_count: 0,
                         focus_dnd_rem: None,
                         custom_tile: None,
+                        peek: false,
                     };
                     mini::draw(&painter, pill_rect, &mini_ctx);
                 },
@@ -4000,6 +4002,7 @@ mod tests {
                         pending_approval_count: 0,
                         focus_dnd_rem: None,
                         custom_tile: None,
+                        peek: false,
                     };
                     mini::draw(&painter.with_clip_rect(pill), pill, &mctx);
                 },

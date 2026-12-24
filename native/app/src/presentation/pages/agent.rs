@@ -112,7 +112,7 @@ impl Noktah {
                 let (mascot_rect, mascot_resp) =
                     ui.allocate_exact_size(Vec2::new(mascot_dim, mascot_dim), egui::Sense::click());
 
-                if mascot_resp.clicked() {
+                if mascot_resp.clicked() && !self.reduce_motion {
                     self.mascot.trigger_squish(anim_t);
                 }
 
@@ -122,7 +122,7 @@ impl Noktah {
                     &self.mascot,
                     &self.agent.status,
                     self.agent.active,
-                    anim_t,
+                    if self.reduce_motion { 0.0 } else { anim_t },
                 );
 
                 if mascot_resp.hovered() {

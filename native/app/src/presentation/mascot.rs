@@ -72,6 +72,9 @@ pub struct MascotState {
     pub is_sleeping: bool,
     pub last_cursor: Option<Pos2>,
     pub last_move_sec: f32,
+    /// Saat true, gerak melompat/bergetar/bernapas/dizzy visual dimatikan
+    /// sementara ekspresi dan warna status tetap ditampilkan.
+    pub reduce_motion: bool,
 }
 
 impl Default for MascotState {
@@ -103,11 +106,19 @@ impl MascotState {
             is_sleeping: false,
             last_cursor: None,
             last_move_sec: 0.0,
+            reduce_motion: false,
         }
     }
 
     /// Memicu efek kenyal/squish saat mascot diklik.
     pub fn trigger_squish(&mut self, now_sec: f32) {
+        if self.reduce_motion {
+            self.squish.snap();
+            self.dizzy_timer = 0.0;
+            self.click_count = 0;
+            self.bounce_y = 0.0;
+            return;
+        }
         self.squish.pos = 0.68;
         self.squish.target = 1.0;
 
@@ -133,6 +144,51 @@ impl MascotState {
         status: &AgentStatus,
         active: bool,
     ) {
+        // Pada reduce_motion: matikan lompatan, squish, dizzy, dan partikel,
+        // tetapi tetap simpan ekspresi status/cursor dasar tanpa gerak terus-menerus.
+        if self.reduce_motion {
+            self.squish.target = 1.0;
+            self.squish.snap();
+            self.bounce_y = 0.0;
+            self.dizzy_timer = 0.0;
+            self.click_count = 0;
+            self.particles.clear();
+            // Tidur hanya dibangunkan oleh jalur animasi; tanpa ini mata bisa
+            // terpejam selamanya kalau mode ini menyala saat maskot tidur.
+            self.is_sleeping = false;
+            self.last_move_sec = t;
+            self.blink = if active { 1.0 } else { 0.05 };
+            if let Some(cursor) = cursor_pos {
+                self.last_cursor = Some(cursor);
+                let dx = cursor.x - mascot_center.x;
+                let dy = cursor.y - mascot_center.y;
+                self.is_happy = (dx * dx + dy * dy).sqrt() < 42.0;
+                self.is_surprised = false;
+            }
+            let (yaw, pitch) = match status {
+                AgentStatus::PromptSubmitted { .. } => (0.55, -0.45),
+                AgentStatus::ToolRunning { .. } => (0.0, 0.35),
+                AgentStatus::AwaitingApproval(_) => (0.0, -0.15),
+                AgentStatus::Completed { .. } => (0.0, -0.30),
+                AgentStatus::Error { .. } => (0.0, 0.20),
+                _ => (0.0, 0.0),
+            };
+            self.eye_yaw = yaw;
+            self.eye_pitch = pitch;
+            self.current_yaw = yaw;
+            self.current_pitch = pitch;
+            self.was_active = active;
+            self.last_status_tag = match status {
+                AgentStatus::Completed { .. } => "completed",
+                AgentStatus::Error { .. } => "error",
+                AgentStatus::AwaitingApproval(_) => "approval",
+                AgentStatus::ToolRunning { .. } => "tool",
+                AgentStatus::PromptSubmitted { .. } => "thinking",
+                _ => "idle",
+            };
+            return;
+        }
+
         let dt_clamped = dt.clamp(0.001, 0.05);
 
         // 1. Integrasikan spring squish
@@ -315,7 +371,7 @@ impl MascotState {
 
     /// Evaluasi palet warna tubuh dan aksen berdasarkan status agent.
     pub fn get_palette(&self, status: &AgentStatus, active: bool) -> (Color32, Color32, EyeStyle) {
-        if self.dizzy_timer > 0.0 {
+        if self.dizzy_timer > 0.0 && !self.reduce_motion {
             (
                 Color32::from_rgb(244, 114, 182), // Pink pusing
                 Color32::from_rgb(219, 39, 119),
@@ -400,7 +456,13 @@ impl MascotRenderer {
         t: f32,
     ) {
         let (body_col, _rim_col, eye_style) = state.get_palette(status, active);
-        let center = rect.center() + Vec2::new(0.0, state.bounce_y * 0.45);
+        let dizzy = state.dizzy_timer > 0.0 && !state.reduce_motion;
+        let bounce_y = if state.reduce_motion {
+            0.0
+        } else {
+            state.bounce_y * 0.45
+        };
+        let center = rect.center() + Vec2::new(0.0, bounce_y);
         let rx = rect.width() * 0.45;
         let ry = rect.height() * 0.45;
 
@@ -410,7 +472,7 @@ impl MascotRenderer {
         } else {
             false
         };
-        let effective_eye_style = if state.dizzy_timer > 0.0 {
+        let effective_eye_style = if dizzy {
             EyeStyle::Dizzy
         } else if state.is_sleeping {
             EyeStyle::Closed
@@ -421,7 +483,7 @@ impl MascotRenderer {
         };
 
         // Gaze tracking halus ter-smooth lerp dari state
-        let (mini_yaw, mini_pitch) = if state.dizzy_timer > 0.0 {
+        let (mini_yaw, mini_pitch) = if dizzy {
             ((t * 14.0).sin() * 0.85, (t * 8.0).cos() * 0.4)
         } else if state.is_sleeping {
             (0.0, 0.35)
@@ -461,12 +523,14 @@ impl MascotRenderer {
         if status.is_awaiting_approval() {
             let badge_pos = rect.right_top() + Vec2::new(-2.0, 2.0);
             painter.circle_filled(badge_pos, 3.5, Color32::from_rgb(239, 68, 68));
-            let pulse = (t * 6.0).sin().abs() * 2.5;
-            painter.circle_stroke(
-                badge_pos,
-                3.5 + pulse,
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(239, 68, 68, 140)),
-            );
+            if !state.reduce_motion {
+                let pulse = (t * 6.0).sin().abs() * 2.5;
+                painter.circle_stroke(
+                    badge_pos,
+                    3.5 + pulse,
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(239, 68, 68, 140)),
+                );
+            }
         }
     }
 
@@ -480,19 +544,31 @@ impl MascotRenderer {
         t: f32,
     ) {
         let (body_col, rim_col, eye_style) = state.get_palette(status, active);
+        let dizzy = state.dizzy_timer > 0.0 && !state.reduce_motion;
 
-        // Breathing sinusoidal volume preservation
-        let breath = (t * 2.0).sin() * 0.032;
-        let scale_y = (1.0 + breath) * state.squish.pos;
-        let scale_x = (1.0 - breath * 0.52) / state.squish.pos.max(0.4);
+        // Breathing sinusoidal volume preservation (mati saat reduce_motion)
+        let breath = if state.reduce_motion {
+            0.0
+        } else {
+            (t * 2.0).sin() * 0.032
+        };
+        let squish_pos = if state.reduce_motion {
+            1.0
+        } else {
+            state.squish.pos
+        };
+        let scale_y = (1.0 + breath) * squish_pos;
+        let scale_x = (1.0 - breath * 0.52) / squish_pos.max(0.4);
 
-        let rot = if state.dizzy_timer > 0.0 {
+        let rot = if dizzy {
             (t * 12.0).sin() * 0.12
         } else {
             0.0
         };
 
-        let jitter_x = if matches!(status, AgentStatus::ToolRunning { .. }) {
+        let jitter_x = if state.reduce_motion {
+            0.0
+        } else if matches!(status, AgentStatus::ToolRunning { .. }) {
             (t * 28.0).sin() * 0.6
         } else if matches!(status, AgentStatus::Error { .. }) {
             // Menggelengkan kepala saat error
@@ -501,13 +577,18 @@ impl MascotRenderer {
             0.0
         };
 
-        let center = rect.center() + Vec2::new(jitter_x, state.bounce_y);
+        let bounce_y = if state.reduce_motion {
+            0.0
+        } else {
+            state.bounce_y
+        };
+        let center = rect.center() + Vec2::new(jitter_x, bounce_y);
         let rx = rect.width() * 0.44 * scale_x;
         let ry = rect.height() * 0.44 * scale_y;
 
         // 1. Bayangan di bawah tubuh
         let shadow_y = rect.bottom() - 3.0;
-        let shadow_w = rx * 1.35 * (1.0 - (state.bounce_y.abs() / 20.0).min(0.5));
+        let shadow_w = rx * 1.35 * (1.0 - (bounce_y.abs() / 20.0).min(0.5));
         painter.rect_filled(
             Rect::from_center_size(Pos2::new(center.x, shadow_y), Vec2::new(shadow_w * 2.0, 6.0)),
             Rounding::same(3.0),
@@ -536,7 +617,7 @@ impl MascotRenderer {
         } else {
             false
         };
-        let effective_eye_style = if state.dizzy_timer > 0.0 {
+        let effective_eye_style = if dizzy {
             EyeStyle::Dizzy
         } else if state.is_sleeping {
             EyeStyle::Closed
@@ -547,7 +628,7 @@ impl MascotRenderer {
         };
 
         // Gaze tracking halus ter-smooth lerp dari state
-        let (card_yaw, card_pitch) = if state.dizzy_timer > 0.0 {
+        let (card_yaw, card_pitch) = if dizzy {
             ((t * 14.0).sin() * 0.85, (t * 8.0).cos() * 0.4)
         } else if state.is_sleeping {
             (0.0, 0.35)
@@ -594,26 +675,28 @@ impl MascotRenderer {
         // 6. Mulut Ekspresif
         Self::draw_mouth(painter, center, rx, ry, effective_eye_style, status);
 
-        // 7. Gambar Partikel Melayang
-        for p in &state.particles {
-            let frac = 1.0 - (p.life / p.max_life);
-            let alpha = (frac * 255.0) as u8;
-            match p.kind {
-                ParticleKind::Star => {
-                    painter.circle_filled(
-                        p.pos,
-                        2.5 * frac,
-                        Color32::from_rgba_unmultiplied(251, 191, 36, alpha),
-                    );
-                }
-                ParticleKind::SleepZ => {
-                    painter.text(
-                        p.pos,
-                        egui::Align2::CENTER_CENTER,
-                        "z",
-                        egui::FontId::proportional(11.0),
-                        Color32::from_rgba_unmultiplied(148, 163, 184, alpha),
-                    );
+        // 7. Gambar Partikel Melayang (mati saat reduce_motion)
+        if !state.reduce_motion {
+            for p in &state.particles {
+                let frac = 1.0 - (p.life / p.max_life);
+                let alpha = (frac * 255.0) as u8;
+                match p.kind {
+                    ParticleKind::Star => {
+                        painter.circle_filled(
+                            p.pos,
+                            2.5 * frac,
+                            Color32::from_rgba_unmultiplied(251, 191, 36, alpha),
+                        );
+                    }
+                    ParticleKind::SleepZ => {
+                        painter.text(
+                            p.pos,
+                            egui::Align2::CENTER_CENTER,
+                            "z",
+                            egui::FontId::proportional(11.0),
+                            Color32::from_rgba_unmultiplied(148, 163, 184, alpha),
+                        );
+                    }
                 }
             }
         }

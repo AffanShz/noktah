@@ -458,7 +458,10 @@ impl Noktah {
     }
 
     /// Menarik update dari server IPC Named Pipe dan sinkronisasi status agent Claude Code.
-    pub(crate) fn poll_ipc(&mut self) {
+    /// Mengembalikan `true` bila `PermissionRequest` baru mulai membuka panel yang
+    /// sebelumnya sedang menuju tertutup (agar frame pertama memakai `anim_dt = 0`).
+    pub(crate) fn poll_ipc(&mut self) -> bool {
+        let mut permission_opened = false;
         let now = chrono::Utc::now().timestamp_millis();
         if self.custom_tiles.prune_expired(now) && self.custom_tiles.is_empty() {
             self.system_tiles_mode = false;
@@ -697,9 +700,18 @@ impl Noktah {
                         );
                     }
 
-                    // Buka notch otomatis untuk menampilkan modal approval
+                    // Buka notch otomatis untuk menampilkan modal approval.
+                    // Hanya pasang spec buka dan tandai frame pertama bila panel
+                    // sebelumnya sedang menuju tertutup; bila sudah terbuka,
+                    // jangan ganggu geraknya.
+                    let was_closing = self.open.target <= 0.5 || self.open_h.target <= 0.5;
                     self.open.target = 1.0;
                     self.open_h.target = 1.0;
+                    if was_closing {
+                        self.open.set_spec(crate::presentation::spring::MORPH_OPEN_W);
+                        self.open_h.set_spec(crate::presentation::spring::MORPH_OPEN_H);
+                        permission_opened = true;
+                    }
                     self.current_page = crate::app::NotchPage::Agent;
                 }
                 crate::infrastructure::ipc::IpcEvent::PermissionCanceled(req_id) => {
@@ -723,6 +735,7 @@ impl Noktah {
                 }
             }
         }
+        permission_opened
     }
 
     pub(crate) fn poll_updater(&mut self) {

@@ -63,7 +63,11 @@ impl Noktah {
         if banner_active {
             340.0
         } else if peek && media_in_mini {
-            self.settings.mini_width(true, true)
+            if self.settings.mini_lyrics && self.has_lyrics() {
+                self.settings.mini_width(true, true)
+            } else {
+                crate::presentation::mini::PEEK_NO_LYRICS_W
+            }
         } else if media_in_mini {
             self.settings.mini_width(true, self.has_lyrics())
         } else if self.agent.active && self.settings.mini_agent {
@@ -189,19 +193,30 @@ impl Noktah {
         }
         // Maskot idle atau agent aktif butuh ~30 fps untuk breathing & gaze tracking,
         // namun hanya saat maskot terlihat atau saat menunggu persetujuan izin.
+        // Saat reduce_motion aktif, lewati jadwal 16/32 ms untuk gerak maskot;
+        // timer teks ToolRunning tetap disegarkan tiap 500 ms.
         if let noktah_core::model::AgentStatus::AwaitingApproval(_) = self.agent.status {
-            return Duration::from_millis(16); // 60fps untuk bouncy mascot hop
+            if !self.reduce_motion {
+                return Duration::from_millis(16); // 60fps untuk bouncy mascot hop
+            }
         }
         if self.mascot_visible() && (!self.show_media_in_mini() || self.agent.active) {
             if let noktah_core::model::AgentStatus::ToolRunning { .. } = self.agent.status {
-                return Duration::from_millis(32); // 30fps untuk animasi komet & timer
+                return if self.reduce_motion {
+                    Duration::from_millis(500) // timer teks agent tetap jalan
+                } else {
+                    Duration::from_millis(32) // 30fps untuk animasi komet & timer
+                };
             }
-            if self.mascot.is_sleeping {
-                return Duration::from_millis(500);
+            if !self.reduce_motion {
+                if self.mascot.is_sleeping {
+                    return Duration::from_millis(500);
+                }
+                return Duration::from_millis(32); // 30fps untuk breathing & gaze tracking mascot
             }
-            return Duration::from_millis(32); // 30fps untuk breathing & gaze tracking mascot
         }
-        if (self.mascot_visible() || self.agent.active)
+        if !self.reduce_motion
+            && (self.mascot_visible() || self.agent.active)
             && (self.mascot.dizzy_timer > 0.0 || !self.mascot.squish.settled())
         {
             return Duration::from_millis(16);
@@ -516,6 +531,7 @@ impl Noktah {
         } else {
             MORPH_MINIMAL_OUT
         });
+        self.mascot.reduce_motion = self.reduce_motion;
         if self.reduce_motion {
             self.minimal_mix.snap();
         } else {
@@ -589,7 +605,7 @@ impl Noktah {
 
         // Tarik event IPC lebih awal agar PermissionRequest atau tile --pin-mini
         // langsung mengupdate target bentuk dan pending permissions di frame yang sama
-        self.poll_ipc();
+        let permission_opened = self.poll_ipc();
 
         // Guard anti-stuck: jika cursor di luar dan tidak ada antrean approval,
         // panel wajib menutup kembali ke minimize.
@@ -671,7 +687,7 @@ impl Noktah {
         // Saat idle, aplikasi tidur sampai 500 ms. Tanpa ini, frame pertama
         // animasi sudah melompat 50 ms ke depan — bentuknya "meletus" alih-alih
         // mulai dari diam.
-        let anim_dt = if berubah { 0.0 } else { dt };
+        let anim_dt = if berubah || permission_opened { 0.0 } else { dt };
 
         // Lebar pill ikut dianimasikan: isinya berubah saat lagu mulai/berhenti,
         // dan lompatan 193 → 489 px itu yang paling terasa kasar.
