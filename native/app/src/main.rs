@@ -52,6 +52,8 @@ mod lyrics_full_test;
 mod home_widget_test;
 #[cfg(test)]
 mod notch_move_test;
+#[cfg(test)]
+mod settings_fit_test;
 
 use eframe::egui;
 use eframe::glow::HasContext;

@@ -292,7 +292,13 @@ impl Noktah {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        self.draw_settings_tab_content(ui);
+                        ui.scope(|ui| {
+                            let visuals = ui.visuals_mut();
+                            visuals.selection.bg_fill = theme.accent;
+                            visuals.selection.stroke = Stroke::new(1.0, theme.on_accent);
+                            visuals.slider_trailing_fill = true;
+                            self.draw_settings_tab_content(ui);
+                        });
                     });
 
                 // Toast banner mengambang di bagian bawah viewport Settings

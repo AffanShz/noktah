@@ -82,13 +82,15 @@ pub fn card_group(ui: &mut egui::Ui, isi: impl FnOnce(&mut egui::Ui)) {
 
 /// Garis pemisah halus antar baris di dalam kartu.
 pub fn card_divider(ui: &mut egui::Ui) {
-    ui.add_space(6.0);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
-    ui.painter().line_segment(
-        [rect.left_top(), rect.right_top()],
-        Stroke::new(1.0, Color32::from_white_alpha(10)),
+    ui.add_space(S2);
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+    ui.painter().hline(
+        rect.x_range(),
+        rect.center().y,
+        Stroke::new(1.0, Color32::from_white_alpha(26)),
     );
-    ui.add_space(6.0);
+    ui.add_space(S2);
 }
 
 /// Baris label + kontrol di kanan.
@@ -99,7 +101,6 @@ pub fn row(ui: &mut egui::Ui, label: &str, theme: &Theme, isi: impl FnOnce(&mut 
             isi(ui);
         });
     });
-    ui.add_space(S2);
 }
 
 /// Baris label + keterangan kecil di bawahnya, kontrol di kanan.
@@ -116,9 +117,13 @@ pub fn row_desc(
 ) {
     let row_id = ui.next_auto_id().with(label);
     let avail_w = ui.available_width();
+    let min_left_w = 150.0_f32.min(avail_w);
+    let max_ctrl_w = (avail_w - min_left_w - S3).max(36.0);
     let cached_ctrl_w = ui.ctx().data(|d| d.get_temp::<f32>(row_id));
-    let reserve_w = cached_ctrl_w.unwrap_or_else(|| (avail_w * 0.45).clamp(36.0, 180.0));
-    let left_max_w = (avail_w - reserve_w - S3).max(80.0);
+    let reserve_w = cached_ctrl_w
+        .unwrap_or_else(|| (avail_w * 0.50).clamp(36.0, 200.0_f32.min(max_ctrl_w)))
+        .min(max_ctrl_w);
+    let left_max_w = (avail_w - reserve_w - S3).max(min_left_w);
 
     let mut ctrl_w = 0.0_f32;
     ui.horizontal(|ui| {
@@ -139,7 +144,6 @@ pub fn row_desc(
         ui.ctx().data_mut(|d| d.insert_temp(row_id, ctrl_w));
         ui.ctx().request_repaint();
     }
-    ui.add_space(S3);
 }
 
 /// Bulatan warna untuk memilih aksen.
@@ -178,6 +182,108 @@ pub fn chip_button(ui: &mut egui::Ui, label: &str, aktif: bool, theme: &Theme) -
         .stroke(egui::Stroke::NONE);
 
     ui.add(tombol).clicked()
+}
+
+/// Chip ringkas untuk pengalih di header halaman (Fokus, Tugas, Sistem).
+///
+/// Lebih kecil dari [`chip_button`] supaya tidak menyentuh garis pemisah
+/// `page_header` yang hanya setinggi 20 px.
+pub fn header_chip(ui: &mut egui::Ui, label: &str, aktif: bool, theme: &Theme) -> bool {
+    let teks = egui::RichText::new(label)
+        .size(T_MICRO)
+        .color(if aktif { theme.ink } else { theme.dim });
+    let isi = if aktif {
+        Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), 85)
+    } else {
+        Color32::from_white_alpha(18)
+    };
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = egui::vec2(S2, 1.0);
+        ui.add(
+            egui::Button::new(teks)
+                .fill(isi)
+                .stroke(egui::Stroke::NONE)
+                .rounding(Rounding::same(style::R_SMALL))
+                .min_size(egui::vec2(34.0, 16.0)),
+        )
+        .clicked()
+    })
+    .inner
+}
+
+/// Teks petunjuk `TextEdit` yang terbaca di atas `theme.surface`.
+///
+/// Warna bawaan egui hampir sama dengan abu-abu permukaan kolom input. Tetap lebih
+/// redup dari `theme.dim` supaya tidak disangka isi yang sudah terisi.
+pub fn hint(teks: impl Into<String>, theme: &Theme) -> egui::RichText {
+    egui::RichText::new(teks).color(hint_color(theme))
+}
+
+/// Warna [`hint`].
+pub fn hint_color(theme: &Theme) -> Color32 {
+    theme.dim.gamma_multiply(0.62)
+}
+
+/// Letak tooltip ringkas terhadap elemennya.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TipSide {
+    /// Sebaris dengan elemen, di sebelah kiri titik jangkar.
+    Left,
+    /// Sebaris dengan elemen, di sebelah kanan titik jangkar.
+    Right,
+    /// Di bawah elemen, tepi kanannya di titik jangkar.
+    Below,
+    /// Di atas elemen, tepi kirinya di titik jangkar.
+    Above,
+}
+
+/// Tooltip ringkas satu baris yang tidak menutupi isi di bawah elemen.
+///
+/// `jangkar_x` = tepi kelompok tombol yang menjadi patokan, supaya tooltip
+/// tidak menimpa tombol tetangga.
+pub fn tip(
+    resp: egui::Response,
+    teks: &str,
+    sisi: TipSide,
+    jangkar_x: f32,
+    theme: &Theme,
+) -> egui::Response {
+    if resp.hovered() {
+        let r = resp.rect;
+        let (pivot, pos) = match sisi {
+            TipSide::Left => (
+                egui::Align2::RIGHT_CENTER,
+                egui::pos2(jangkar_x - S1, r.center().y),
+            ),
+            TipSide::Right => (
+                egui::Align2::LEFT_CENTER,
+                egui::pos2(jangkar_x + S1, r.center().y),
+            ),
+            TipSide::Below => (egui::Align2::RIGHT_TOP, egui::pos2(jangkar_x, r.bottom() + S1)),
+            TipSide::Above => (egui::Align2::LEFT_BOTTOM, egui::pos2(jangkar_x, r.top() - 2.0)),
+        };
+        egui::Area::new(resp.id.with("tip"))
+            .order(egui::Order::Tooltip)
+            .interactable(false)
+            .pivot(pivot)
+            .fixed_pos(pos)
+            .show(&resp.ctx, |ui| {
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(34, 35, 41))
+                    .rounding(Rounding::same(6.0))
+                    .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(teks).size(T_MICRO).color(theme.ink),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Extend)
+                            .selectable(false),
+                        );
+                    });
+            });
+    }
+    resp
 }
 
 /// Tombol bulat bergaya kaca, dipakai untuk kontrol pemutar.
@@ -936,79 +1042,112 @@ pub fn spark_tile(
     let radius = Rounding::same(R_CARD);
     ui.painter().rect_filled(rect, radius, theme.surface);
 
-    // Isi kartu dipotong ke bentuknya sendiri supaya sparkline tidak
-    // menembus sudut membulat.
+    // Isi kartu dipotong ke bentuknya sendiri supaya teks/sparkline tidak
+    // menembus batas kartu.
     let dalam = ui.painter().with_clip_rect(rect);
-    let pad = 14.0;
-    let kiri = rect.left() + pad;
+    let pad_x = style::CARD_PAD;
+    let pad_y = style::S2;
+    let kiri = rect.left() + pad_x;
+    let avail_w = (lebar - pad_x * 2.0).max(20.0);
 
-    dalam.text(
-        egui::pos2(kiri, rect.top() + 14.0),
-        egui::Align2::LEFT_TOP,
-        label,
+    // Hitung ukuran label & angka+satuan lebih dulu agar sparkline latar bisa
+    // ditempatkan di bawah angka tanpa bersinggungan dengan teks.
+    let label_disp = ellipsis_sized(ui, label, avail_w, style::T_CAPTION);
+    let label_galley = dalam.layout_no_wrap(
+        label_disp,
         egui::FontId::proportional(style::T_CAPTION),
         theme.dim,
     );
+    let label_y = rect.top() + pad_y;
+    let nilai_y = label_y + label_galley.size().y;
 
-    let nilai_galley = dalam.layout_no_wrap(
-        nilai.to_owned(),
-        egui::FontId::proportional(style::T_STAT),
-        warna,
-    );
-    let nilai_y = rect.top() + 32.0;
-    let nilai_w = nilai_galley.size().x;
-    dalam.galley(egui::pos2(kiri, nilai_y), nilai_galley, warna);
-
-    if let Some(s) = satuan {
-        dalam.text(
-            egui::pos2(kiri + nilai_w + 3.0, nilai_y + style::T_STAT - style::T_CAPTION - 2.0),
-            egui::Align2::LEFT_TOP,
-            s,
-            egui::FontId::proportional(style::T_CAPTION),
-            theme.dim,
+    let gap_val_unit = if satuan.is_some() { 3.0 } else { 0.0 };
+    let mut val_size = style::T_STAT.min(20.0);
+    let mut unit_size = style::T_CAPTION;
+    let (nilai_galley, satuan_galley) = loop {
+        let ng = dalam.layout_no_wrap(
+            nilai.to_owned(),
+            egui::FontId::proportional(val_size),
+            theme.ink,
         );
-    }
-
-    // ---- Sparkline area di dasar kartu ----
-    if data.len() > 1 {
-        let plot_h = (tinggi * 0.42).max(12.0);
-        let plot = Rect::from_min_max(
-            egui::pos2(rect.left(), rect.bottom() - plot_h),
-            egui::pos2(rect.right(), rect.bottom()),
-        );
-        let span = (max - min).max(0.001);
-        let step = plot.width() / (data.len() - 1) as f32;
-
-        let titik: Vec<egui::Pos2> = data
-            .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                let t = ((v - min) / span).clamp(0.0, 1.0);
-                egui::pos2(
-                    plot.left() + i as f32 * step,
-                    plot.bottom() - t * (plot.height() - 6.0) - 3.0,
-                )
-            })
-            .collect();
-
-        // Area: quad strip per segmen agar aman untuk kurva konkaf.
-        let fill_col = Color32::from_rgba_unmultiplied(warna.r(), warna.g(), warna.b(), 46);
-        let mut mesh = egui::Mesh::default();
-        for w in titik.windows(2) {
-            let base = mesh.vertices.len() as u32;
-            mesh.colored_vertex(w[0], fill_col);
-            mesh.colored_vertex(w[1], fill_col);
-            mesh.colored_vertex(egui::pos2(w[1].x, plot.bottom()), fill_col);
-            mesh.colored_vertex(egui::pos2(w[0].x, plot.bottom()), fill_col);
-            mesh.add_triangle(base, base + 1, base + 2);
-            mesh.add_triangle(base, base + 2, base + 3);
+        let sg = satuan.map(|s| {
+            dalam.layout_no_wrap(
+                s.to_owned(),
+                egui::FontId::proportional(unit_size),
+                theme.dim,
+            )
+        });
+        let total_w = ng.size().x + sg.as_ref().map_or(0.0, |g| gap_val_unit + g.size().x);
+        if total_w <= avail_w || (val_size <= 10.5 && unit_size <= 8.5) {
+            break (ng, sg);
         }
-        dalam.add(egui::Shape::mesh(mesh));
+        if val_size > 11.5 {
+            val_size = (val_size - 1.0).max(11.5);
+        } else {
+            val_size = (val_size - 0.5).max(10.5);
+            unit_size = (unit_size - 0.5).max(8.5);
+        }
+    };
+    let nilai_bottom = nilai_y + nilai_galley.size().y;
 
-        dalam.add(egui::Shape::line(titik, Stroke::new(1.8_f32, warna)));
+    // ---- Sparkline latar tipis di dasar kartu (digambar lebih dulu) ----
+    // Inset horizontal mengikuti `pad_x` (12 px) dan bawah `S1` (4 px) agar
+    // tetap berada di dalam sudut membulat `R_CARD = 20`.
+    if data.len() > 1 {
+        let plot_bottom = rect.bottom() - style::S1;
+        let max_plot_h = (tinggi * 0.42).max(12.0);
+        let min_top = (nilai_bottom + 2.0).min((plot_bottom - 8.0).max(rect.top() + pad_y));
+        let plot_top = (plot_bottom - max_plot_h).max(min_top);
+        if plot_bottom > plot_top + 2.0 {
+            let plot = Rect::from_min_max(
+                egui::pos2(rect.left() + pad_x, plot_top),
+                egui::pos2(rect.right() - pad_x, plot_bottom),
+            );
+            let span = (max - min).max(0.001);
+            let step = plot.width() / (data.len() - 1) as f32;
+
+            let titik: Vec<egui::Pos2> = data
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    let t = ((v - min) / span).clamp(0.0, 1.0);
+                    egui::pos2(
+                        plot.left() + i as f32 * step,
+                        plot.bottom() - t * (plot.height() - 2.0) - 1.0,
+                    )
+                })
+                .collect();
+
+            // Isi alpha rendah + garis redup supaya angka di atasnya tetap jelas.
+            let fill_col = Color32::from_rgba_unmultiplied(warna.r(), warna.g(), warna.b(), 20);
+            let mut mesh = egui::Mesh::default();
+            for w in titik.windows(2) {
+                let base = mesh.vertices.len() as u32;
+                mesh.colored_vertex(w[0], fill_col);
+                mesh.colored_vertex(w[1], fill_col);
+                mesh.colored_vertex(egui::pos2(w[1].x, plot.bottom()), fill_col);
+                mesh.colored_vertex(egui::pos2(w[0].x, plot.bottom()), fill_col);
+                mesh.add_triangle(base, base + 1, base + 2);
+                mesh.add_triangle(base, base + 2, base + 3);
+            }
+            dalam.add(egui::Shape::mesh(mesh));
+
+            let line_col = Color32::from_rgba_unmultiplied(warna.r(), warna.g(), warna.b(), 95);
+            dalam.add(egui::Shape::line(titik, Stroke::new(1.2_f32, line_col)));
+        }
     }
 
-    let _ = radius;
+    // ---- Label, angka utama (`theme.ink`), dan satuan digambar di atas ----
+    dalam.galley(egui::pos2(kiri, label_y), label_galley, theme.dim);
+
+    let nilai_w = nilai_galley.size().x;
+    let nilai_h = nilai_galley.size().y;
+    dalam.galley(egui::pos2(kiri, nilai_y), nilai_galley, theme.ink);
+
+    if let Some(sg) = satuan_galley {
+        let sy = nilai_y + (nilai_h - sg.size().y - 1.5).max(0.0);
+        dalam.galley(egui::pos2(kiri + nilai_w + gap_val_unit, sy), sg, theme.dim);
+    }
 }
 
 /// Satuan angka besar dengan label kecil di bawahnya.
@@ -1108,18 +1247,25 @@ pub fn ellipsis_sized(ui: &egui::Ui, teks: &str, lebar: f32, size: f32) -> Strin
         return teks.to_owned();
     }
 
+    // Ukur "…" pada ukuran huruf ini; cadangan tetap 10 px dulu membuat teks
+    // besar tetap melewati batas.
+    let lebar_teks = |s: String| {
+        ui.painter()
+            .layout_no_wrap(s, font.clone(), Color32::WHITE)
+            .size()
+            .x
+    };
+    if lebar_teks("…".to_owned()) > lebar {
+        return String::new();
+    }
     let mut hasil = String::new();
     for c in teks.chars() {
-        let coba = format!("{hasil}{c}");
-        let w = ui
-            .painter()
-            .layout_no_wrap(coba.clone(), font.clone(), Color32::WHITE)
-            .size()
-            .x;
-        if w > lebar - 10.0 {
+        let mut coba = hasil.clone();
+        coba.push(c);
+        if lebar_teks(format!("{}…", coba.trim_end())) > lebar {
             break;
         }
-        hasil.push(c);
+        hasil = coba;
     }
     format!("{}…", hasil.trim_end())
 }

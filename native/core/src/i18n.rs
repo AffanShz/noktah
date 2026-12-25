@@ -433,7 +433,7 @@ pub const STRINGS: &[(&str, &str, &str)] = &[
     ("settings.minimal_notch_desc", "Ciutkan notch jadi garis tipis saat panel tertutup", "Collapse notch into thin line when panel is closed"),
     ("settings.calendar_ics_path", "Lokasi Berkas .ics", "Calendar .ics Path"),
     ("settings.calendar_ics_path_desc", "Path absolut atau relatif ke berkas kalender .ics", "Absolute or relative path to .ics calendar file"),
-    ("settings.todo_tip", "💡 Tambahkan @HH:MM saat mengetik tugas untuk pengingat otomatis.", "💡 Add @HH:MM while typing a task for an automatic reminder."),
+    ("settings.todo_tip", "Tambahkan @HH:MM saat mengetik tugas untuk pengingat otomatis.", "Add @HH:MM while typing a task for an automatic reminder."),
     ("settings.todo_clear_done", "Hapus tugas selesai", "Clear completed tasks"),
     ("settings.focus_length", "Durasi fokus", "Focus length"),
     ("settings.break_length", "Durasi istirahat", "Break length"),
