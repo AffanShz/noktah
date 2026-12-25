@@ -94,6 +94,63 @@ pub(crate) const LYRIC_HEADER_H: f32 = 22.0;
 /// Ukuran tombol toggle mode lirik penuh di header lirik (>= 20x20).
 const LYRIC_HEADER_TOGGLE_SIZE: f32 = 22.0;
 
+/// Lebar kolom kiri di mode lirik penuh: tombol kembali + jarak ke lirik.
+const LYRIC_RAIL_W: f32 = LYRIC_HEADER_TOGGLE_SIZE + style::S2;
+
+/// Tinggi pudar di tepi atas dan bawah kolom lirik.
+const LYRIC_FADE_H: f32 = 22.0;
+
+/// Opasitas teks pada `y` di dalam jendela gulir `top..bottom`.
+///
+/// `fade_top` mengecil menjadi 0 saat kolom belum digulir, supaya baris
+/// pertama lagu tidak ikut memudar.
+pub(crate) fn lyric_edge_fade(y: f32, top: f32, bottom: f32, fade_top: f32, fade_bottom: f32) -> f32 {
+    let halus = |jarak: f32, tinggi: f32| {
+        if tinggi <= 0.5 {
+            return 1.0;
+        }
+        let t = (jarak / tinggi).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    halus(y - top, fade_top).min(halus(bottom - y, fade_bottom))
+}
+
+/// Terapkan pudar tepi langsung ke warna huruf.
+///
+/// Dulu tepi ditutup gradasi hitam setinggi 12 px dengan alpha di bawah penuh,
+/// jadi sisa huruf yang terpotong clip tetap terlihat seperti teriris. Memudarkan
+/// hurufnya sendiri juga aman di atas latar kaca.
+fn fade_galley(
+    galley: std::sync::Arc<egui::Galley>,
+    y0: f32,
+    window: Rect,
+    fade: impl Fn(f32) -> f32,
+) -> std::sync::Arc<egui::Galley> {
+    let y1 = y0 + galley.size().y;
+    let tengah = (y0 + y1) * 0.5;
+    // Di luar jendela gulir: sudah dibuang clip, tidak perlu disalin.
+    if y1 <= window.top() || y0 >= window.bottom() {
+        return galley;
+    }
+    if fade(y0) >= 1.0 && fade(y1) >= 1.0 && fade(tengah) >= 1.0 {
+        return galley;
+    }
+    let mut g = (*galley).clone();
+    for row in &mut g.rows {
+        // Warna diinterpolasi linear sepanjang huruf, jadi baris yang sebagian
+        // besar di luar jendela masih menyisakan potongan. Redupkan juga menurut
+        // porsi tingginya yang terlihat.
+        let (atas, bawah) = (y0 + row.rect.top(), y0 + row.rect.bottom());
+        let terlihat = (bawah.min(window.bottom()) - atas.max(window.top())).max(0.0)
+            / (bawah - atas).max(1.0);
+        let porsi = ((terlihat - 0.4) / 0.6).clamp(0.0, 1.0);
+        for v in &mut row.visuals.mesh.vertices {
+            v.color = v.color.gamma_multiply(porsi * fade(y0 + v.pos.y));
+        }
+    }
+    std::sync::Arc::new(g)
+}
+
 /// Gambar tombol ikon bulat untuk toggle mode lirik penuh dengan tooltip & fade.
 #[allow(clippy::too_many_arguments)]
 fn draw_lyrics_full_toggle(
@@ -104,6 +161,7 @@ fn draw_lyrics_full_toggle(
     active: bool,
     alpha: f32,
     tip: &str,
+    tip_side: widgets::TipSide,
     theme: &crate::presentation::theme::Theme,
 ) -> bool {
     // Tombol yang nyaris tak terlihat selama transisi tidak boleh menelan klik.
@@ -144,9 +202,15 @@ fn draw_lyrics_full_toggle(
         1.7,
     );
 
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tip)
-        .clicked()
+    let jangkar_x = match tip_side {
+        widgets::TipSide::Left | widgets::TipSide::Above => rect.left(),
+        widgets::TipSide::Right | widgets::TipSide::Below => rect.right(),
+    };
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if alpha < 0.5 {
+        return resp.clicked();
+    }
+    widgets::tip(resp, tip, tip_side, jangkar_x, theme).clicked()
 }
 
 /// Pusat vertikal tiap baris lirik dari tinggi galley slot-nya.
@@ -497,14 +561,34 @@ impl Noktah {
                 let remain = format::mmss((dur_s - pos_s).max(0.0) as i64);
 
                 left_ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = style::S1;
-                    ui.add_sized(
-                        egui::vec2(32.0, 12.0),
-                        egui::Label::new(style::micro_mono(elapsed.clone(), theme.dim)),
+                    ui.spacing_mut().item_spacing.x = style::S2;
+                    // Lebar label diukur dari durasi lagu, bukan angka tetap:
+                    // "-01:24" butuh 36 px dan dulu terpotong di slot 32 px.
+                    // Memakai durasi penuh membuat jalur tidak bergeser saat
+                    // digit berganti.
+                    let waktu_font = egui::FontId::monospace(style::T_MICRO);
+                    let lebar = |ui: &egui::Ui, s: String| {
+                        ui.painter()
+                            .layout_no_wrap(s, waktu_font.clone(), theme.dim)
+                            .size()
+                            .x
+                            .ceil()
+                    };
+                    let dur_teks = format::mmss(dur_s as i64);
+                    let kiri_w = lebar(ui, dur_teks.clone());
+                    let kanan_w = lebar(ui, format!("-{dur_teks}"));
+                    let (kiri_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(kiri_w, 12.0), Sense::hover());
+                    ui.painter().text(
+                        kiri_rect.left_center(),
+                        egui::Align2::LEFT_CENTER,
+                        elapsed.clone(),
+                        waktu_font.clone(),
+                        theme.dim,
                     );
 
                     let track_w =
-                        (base_left_w - 32.0 * 2.0 - style::S1 * 2.0).max(40.0);
+                        (base_left_w - kiri_w - kanan_w - style::S2 * 2.0).max(40.0);
                     let (jalur_rect, resp) = ui.allocate_exact_size(
                         egui::vec2(track_w, 12.0),
                         Sense::click_and_drag(),
@@ -570,12 +654,14 @@ impl Noktah {
                         );
                     }
 
-                    ui.add_sized(
-                        egui::vec2(32.0, 12.0),
-                        egui::Label::new(style::micro_mono(
-                            format!("-{remain}"),
-                            theme.dim,
-                        )),
+                    let (kanan_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(kanan_w, 12.0), Sense::hover());
+                    ui.painter().text(
+                        kanan_rect.right_center(),
+                        egui::Align2::RIGHT_CENTER,
+                        format!("-{remain}"),
+                        waktu_font.clone(),
+                        theme.dim,
                     );
                 });
 
@@ -601,6 +687,7 @@ impl Noktah {
                     lyr_on && self.settings.lyrics_full,
                     1.0,
                     lyrics_full_tip,
+                    widgets::TipSide::Above,
                     &theme,
                 ) {
                     toggle_lyrics_full = true;
@@ -740,22 +827,59 @@ impl Noktah {
                 let show_rt_chips = !self.lyrics.is_empty()
                     && noktah_core::translit::lyrics_need_quick_toggles(&self.lyrics);
                 let header_h = LYRIC_HEADER_H;
-                let scroll_h = (body_h - header_h).max(24.0);
+
+                // Lebar tiap chip dihitung di depan: kelompok chip menentukan ruang
+                // kanan lirik di mode penuh dan letak tooltip.
+                const CHIP_GAP: f32 = 4.0;
+                let offset_label = noktah_core::lyric_prefs::format_offset_ms(eff_offset_ms);
+                let pin_label = if pin_count > 0 {
+                    format!("P {pin_count}")
+                } else {
+                    "P".to_string()
+                };
+                let show_pin_chip = pin_count > 0 || self.music_pins_open;
+                let chip_w = |label: &str, min: f32| {
+                    let w = lyrics_ui
+                        .painter()
+                        .layout_no_wrap(
+                            label.to_owned(),
+                            egui::FontId::proportional(style::T_MICRO),
+                            theme.ink,
+                        )
+                        .size()
+                        .x;
+                    (w + 12.0).ceil().max(min)
+                };
+                let ctrl_w = chip_w(&offset_label, 28.0);
+                let pin_w = chip_w(&pin_label, 22.0);
+                let mut chips_w = ctrl_w;
+                if show_pin_chip {
+                    chips_w += CHIP_GAP + pin_w;
+                }
+                if show_rt_chips {
+                    chips_w += (CHIP_GAP + 20.0) * 2.0;
+                }
+
+                // Mode split: lirik di bawah header 22 px. Mode penuh: tombol kembali
+                // dan chip punya kolom sendiri di kiri dan kanan, sehingga lirik
+                // memakai tinggi halaman penuh tanpa ada yang menimpanya.
+                let rail_l = LYRIC_RAIL_W * t_full;
+                let rail_r = (chips_w + style::S2) * t_full;
+                let scroll_top = header_h * (1.0 - t_full);
+                let scroll_h = (body_h - scroll_top).max(24.0);
+                let scroll_w = (col_right_w - rail_l - rail_r).max(10.0);
                 let scroll_area_rect = Rect::from_min_size(
-                    egui::pos2(lyrics_area.left(), lyrics_area.top() + header_h),
-                    egui::vec2(col_right_w, scroll_h),
+                    egui::pos2(lyrics_area.left() + rail_l, lyrics_area.top() + scroll_top),
+                    egui::vec2(scroll_w, scroll_h),
                 );
 
-                // Padding horizontal & ruang ikon semat hanya diaktifkan bertahap
-                // mengikuti `t_full` agar geometri mode split tetap persis sama.
-                let lyric_pad_x = style::S3 * t_full;
                 // Lebar bungkus teks memakai geometri TUJUAN, bukan lebar sesaat:
                 // baris hanya disusun ulang sekali saat toggle, tidak tiap frame,
                 // sehingga scroll tidak tersentak. Selisihnya ditutup clip.
                 let wrap_col_w = area.width() - (base_left_w + base_gap) * (1.0 - target_full);
                 let wrap_w = (wrap_col_w
-                    - style::S3 * target_full
-                    - egui::lerp(style::S2..=(style::S3 + 20.0), target_full))
+                    - (LYRIC_RAIL_W + chips_w + style::S2) * target_full
+                    - egui::lerp(style::S2..=20.0, target_full))
                 .max(10.0);
 
                 {
@@ -767,7 +891,7 @@ impl Noktah {
                     let mut chips_left = header_rect.left();
                     if show_header_toggle {
                         let toggle_rect = Rect::from_min_size(
-                            egui::pos2(header_rect.left() + lyric_pad_x, header_rect.top()),
+                            header_rect.min,
                             egui::vec2(LYRIC_HEADER_TOGGLE_SIZE, header_h),
                         );
                         let mut hdr_toggle_ui = lyrics_ui.new_child(
@@ -786,13 +910,14 @@ impl Noktah {
                             true,
                             t_lyr * t_full,
                             lyrics_full_tip,
+                            widgets::TipSide::Right,
                             &theme,
                         ) {
                             toggle_lyrics_full = true;
                         }
                         chips_left = toggle_rect.right() + style::S1;
                     }
-                    let chips_right = (header_rect.right() - lyric_pad_x).max(chips_left);
+                    let chips_right = header_rect.right().max(chips_left);
                     let chips_rect = Rect::from_min_max(
                         egui::pos2(chips_left, header_rect.top()),
                         egui::pos2(chips_right, header_rect.bottom()),
@@ -803,11 +928,15 @@ impl Noktah {
                             .layout(egui::Layout::right_to_left(egui::Align::Center)),
                     );
                     chips_ui.set_clip_rect(chips_rect.intersect(lyrics_ui.clip_rect()));
-                    let offset_label = noktah_core::lyric_prefs::format_offset_ms(eff_offset_ms);
                     let menu_has_override = track_prefs.has_override();
                     {
                         let ui = &mut chips_ui;
-                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.spacing_mut().item_spacing.x = CHIP_GAP;
+                        let (tip_side, tip_x) = if t_full >= 0.5 {
+                            (widgets::TipSide::Below, chips_right)
+                        } else {
+                            (widgets::TipSide::Left, chips_right - chips_w)
+                        };
                         let mut draw_chip =
                             |id_salt: &str, label: &str, width: f32, active: bool, highlight: bool, tip: &str| -> bool {
                                 let (rect, _) = ui.allocate_exact_size(
@@ -868,16 +997,20 @@ impl Noktah {
                                     rect.center(),
                                     egui::Align2::CENTER_CENTER,
                                     label,
-                                    egui::FontId::proportional(10.0),
+                                    egui::FontId::proportional(style::T_MICRO),
                                     fg,
                                 );
-                                resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text(tip)
-                                    .clicked()
+                                widgets::tip(
+                                    resp.on_hover_cursor(egui::CursorIcon::PointingHand),
+                                    tip,
+                                    tip_side,
+                                    tip_x,
+                                    &theme,
+                                )
+                                .clicked()
                             };
 
                         // Chip offset/sumber (.lrc) popup trigger
-                        let ctrl_w = (offset_label.len() as f32 * 5.8 + 12.0).clamp(28.0, 58.0);
                         if draw_chip(
                             "p_lyr_controls",
                             &offset_label,
@@ -890,13 +1023,7 @@ impl Noktah {
                         }
 
                         // Chip sematan (tampil jika ada sematan atau drawer sedang terbuka)
-                        if pin_count > 0 || self.music_pins_open {
-                            let pin_label = if pin_count > 0 {
-                                format!("P {pin_count}")
-                            } else {
-                                "P".to_string()
-                            };
-                            let pin_w = (pin_label.len() as f32 * 6.0 + 10.0).clamp(22.0, 44.0);
+                        if show_pin_chip {
                             if draw_chip(
                                 "p_lyr_pins",
                                 &pin_label,
@@ -980,8 +1107,25 @@ impl Noktah {
                     // luar loop menggambar supaya invarian terhadap indeks aktif.
                     let mut row_center: Vec<f32> = Vec::with_capacity(self.lyrics.len());
 
-                    let scroll_output = scroll_area.show(&mut lyrics_ui, |ui| {
-                        ui.set_width(col_right_w);
+                    let mut scroll_ui = lyrics_ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(scroll_area_rect)
+                            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                    );
+                    let scroll_output = scroll_area.show(&mut scroll_ui, |ui| {
+                        // Tidak ada yang memudar di atas selama kolom belum digulir.
+                        let tergulir = (scroll_area_rect.top() - ui.min_rect().top()).max(0.0);
+                        let fade_top = tergulir.min(LYRIC_FADE_H);
+                        let fade = move |y: f32| {
+                            lyric_edge_fade(
+                                y,
+                                scroll_area_rect.top(),
+                                scroll_area_rect.bottom(),
+                                fade_top,
+                                LYRIC_FADE_H,
+                            )
+                        };
+                        ui.set_width(scroll_w);
                         ui.spacing_mut().item_spacing.y = LYRIC_ROW_GAP;
 
                         // Jarak galley slot tiap baris, diukur pada ukuran BESAR yang
@@ -1124,7 +1268,7 @@ impl Noktah {
                             let galley = ui.painter().layout_job(job);
 
                             let (row, _) = ui.allocate_exact_size(
-                                egui::vec2(col_right_w, slot_h),
+                                egui::vec2(scroll_w, slot_h),
                                 Sense::hover(),
                             );
                             let sub_total_h: f32 = sub_galleys
@@ -1134,15 +1278,19 @@ impl Noktah {
                             let stack_h = galley.size().y + sub_total_h;
                             let mut cy = row.top() + ((slot_h - stack_h) * 0.5).max(0.0);
                             let main_h = galley.size().y;
-                            let text_x = row.left() + lyric_pad_x;
-                            ui.painter().galley(egui::pos2(text_x, cy), galley, warna);
+                            let text_x = row.left();
+                            ui.painter().galley(
+                                egui::pos2(text_x, cy),
+                                fade_galley(galley, cy, scroll_area_rect, fade),
+                                warna,
+                            );
                             cy += main_h;
                             for sub_galley in sub_galleys {
                                 cy += LYRIC_SUB_GAP;
                                 let sh = sub_galley.size().y;
                                 ui.painter().galley(
                                     egui::pos2(text_x, cy),
-                                    sub_galley,
+                                    fade_galley(sub_galley, cy, scroll_area_rect, fade),
                                     sub_color,
                                 );
                                 cy += sh;
@@ -1158,8 +1306,15 @@ impl Noktah {
                                         &line.text,
                                     )
                                 });
+                            // Didaftarkan sebelum titik sematan supaya titik itu berada
+                            // di atas dan menang saat diklik.
+                            let line_resp = ui.interact(
+                                row,
+                                Id::new("p_lyric_click").with(idx),
+                                Sense::click(),
+                            );
                             let pin_rect = Rect::from_min_size(
-                                egui::pos2(row.right() - lyric_pad_x - 16.0, row.top() + 2.0),
+                                egui::pos2(row.right() - 16.0, row.top() + 2.0),
                                 egui::vec2(14.0, 14.0),
                             );
                             let pin_resp = if has_track && !self.music_menu_open && !self.music_pins_open {
@@ -1190,7 +1345,7 @@ impl Noktah {
                                     c.r(),
                                     c.g(),
                                     c.b(),
-                                    ((a / 255.0) * t_lyr * 255.0).round() as u8,
+                                    (a * t_lyr * fade(pin_rect.center().y)).round() as u8,
                                 );
                                 let center = pin_rect.center();
                                 if is_pinned {
@@ -1205,27 +1360,26 @@ impl Noktah {
                             }
                             let mut pin_clicked = false;
                             if let Some(resp) = pin_resp {
-                                let resp = resp
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text(noktah_core::i18n::t(
+                                let resp = widgets::tip(
+                                    resp.on_hover_cursor(egui::CursorIcon::PointingHand),
+                                    noktah_core::i18n::t(
                                         lang,
                                         if is_pinned {
                                             "music.unpin"
                                         } else {
                                             "music.pin"
                                         },
-                                    ));
+                                    ),
+                                    widgets::TipSide::Left,
+                                    pin_rect.left(),
+                                    &theme,
+                                );
                                 if resp.clicked() {
                                     toggle_pin_idx = Some(idx);
                                     pin_clicked = true;
                                 }
                             }
 
-                            let line_resp = ui.interact(
-                                row,
-                                Id::new("p_lyric_click").with(idx),
-                                Sense::click(),
-                            );
                             if line_resp.clicked() && !pin_clicked && !pin_hovered && line.time >= 0.0 {
                                 seek = Some(noktah_core::lrc::seek_target_ms(
                                     line.time,
@@ -1272,39 +1426,6 @@ impl Noktah {
                         }
                         self.lyric_scroll_pos = scroll_output.state.offset.y;
                     }
-
-                    // Gradient fade mask lembut (12px) di atas & bawah kolom lirik
-                    const MASK_H: f32 = 12.0;
-                    let mask_a = ((theme.panel.a().max(220) as f32) * t_lyr) as u8;
-                    let mask_color = Color32::from_rgba_unmultiplied(
-                        0,
-                        0,
-                        0,
-                        mask_a,
-                    );
-
-                    let top_rect = Rect::from_min_size(scroll_area_rect.min, egui::vec2(col_right_w, MASK_H));
-                    let mut top_mesh = egui::Mesh::default();
-                    top_mesh.colored_vertex(top_rect.left_top(), mask_color);
-                    top_mesh.colored_vertex(top_rect.right_top(), mask_color);
-                    top_mesh.colored_vertex(top_rect.right_bottom(), Color32::TRANSPARENT);
-                    top_mesh.colored_vertex(top_rect.left_bottom(), Color32::TRANSPARENT);
-                    top_mesh.add_triangle(0, 1, 2);
-                    top_mesh.add_triangle(0, 2, 3);
-                    ui.painter().add(egui::Shape::mesh(top_mesh));
-
-                    let bot_rect = Rect::from_min_size(
-                        egui::pos2(scroll_area_rect.left(), scroll_area_rect.bottom() - MASK_H),
-                        egui::vec2(col_right_w, MASK_H),
-                    );
-                    let mut bot_mesh = egui::Mesh::default();
-                    bot_mesh.colored_vertex(bot_rect.left_top(), Color32::TRANSPARENT);
-                    bot_mesh.colored_vertex(bot_rect.right_top(), Color32::TRANSPARENT);
-                    bot_mesh.colored_vertex(bot_rect.right_bottom(), mask_color);
-                    bot_mesh.colored_vertex(bot_rect.left_bottom(), mask_color);
-                    bot_mesh.add_triangle(0, 1, 2);
-                    bot_mesh.add_triangle(0, 2, 3);
-                    ui.painter().add(egui::Shape::mesh(bot_mesh));
                 }
             }
         });
@@ -1315,7 +1436,8 @@ impl Noktah {
             const POPUP_MARGIN: f32 = 8.0;
             const POPUP_STROKE: f32 = 0.75;
             let max_popup_w = (area.width() - POPUP_STROKE * 2.0).max(120.0);
-            let popup_w = lyrics_area.width().clamp(210.0, 292.0).min(max_popup_w);
+            // 300 px: kelima sumber lirik muat satu baris, tidak terpotong di tepi bawah.
+            let popup_w = 300.0_f32.min(max_popup_w);
             let inner_w = (popup_w - POPUP_MARGIN * 2.0).max(80.0);
             let popup_pos = egui::pos2(
                 (lyrics_area.right() - popup_w).clamp(
@@ -1329,7 +1451,7 @@ impl Noktah {
                     theme.panel.r(),
                     theme.panel.g(),
                     theme.panel.b(),
-                    245,
+                    255,
                 ))
                 .stroke(Stroke::new(POPUP_STROKE, Color32::from_white_alpha(38)))
                 .rounding(Rounding::same(10.0))
@@ -1374,8 +1496,10 @@ impl Noktah {
                                     } else {
                                         "music.offset_using_global"
                                     };
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                    // Label dan tombol offset sebaris supaya impor .lrc ikut terlihat
+                                    // tanpa menggulir; turun baris bila tidak muat.
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                                         ui.label(style::cap(
                                             format!(
                                                 "{}: {}",
@@ -1390,9 +1514,6 @@ impl Noktah {
                                             format!("({})", noktah_core::i18n::t(lang, status_key)),
                                             theme.dim,
                                         ));
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
                                         if widgets::chip_button(ui, "−100ms", false, &theme) {
                                             offset_delta = Some(-100);
                                         }
@@ -1439,9 +1560,9 @@ impl Noktah {
                                                 &mut self.local_lrc_path_input,
                                             )
                                             .id(Id::new("music_local_lrc_path_input"))
-                                            .hint_text(noktah_core::i18n::t(
-                                                lang,
-                                                "music.lrc_path_hint",
+                                            .hint_text(widgets::hint(
+                                                noktah_core::i18n::t(lang, "music.lrc_path_hint"),
+                                                &theme,
                                             ))
                                             .desired_width(edit_w),
                                         );

@@ -161,7 +161,7 @@ mod tests {
     }
 
     fn header_lyrics_center() -> Pos2 {
-        pos2(CONTENT.left() + style::S3 + 11.0, CONTENT.top() + LYRIC_HEADER_H * 0.5)
+        pos2(CONTENT.left() + 11.0, CONTENT.top() + LYRIC_HEADER_H * 0.5)
     }
 
     #[test]
@@ -424,6 +424,85 @@ mod tests {
                 "tombol kembali di mode penuh kosong ({status:?}) harus mengembalikan ke split"
             );
         }
+    }
+
+    #[test]
+    fn mode_penuh_lirik_memakai_tinggi_penuh_tanpa_menyentuh_tombol_dan_chip() {
+        let ctx = egui::Context::default();
+        let (mut app, _music_rx, _lyr_rx) = make_app(&ctx, Lang::Id);
+        app.reduce_motion = true;
+        app.lyrics = (0..8)
+            .map(|i| {
+                LrcLine::new(
+                    i as f64 * 4.0,
+                    &format!("君の名前を呼ぶたびに胸が熱くなるこの夜の向こう側へ {i}"),
+                )
+            })
+            .collect();
+        set_full_settled(&mut app, true);
+        for _ in 0..4 {
+            let _ = run_page_frame(&ctx, &mut app, vec![]);
+        }
+        let out = run_page_frame(&ctx, &mut app, vec![]);
+        let tombol = Rect::from_center_size(header_lyrics_center(), egui::vec2(22.0, 22.0));
+        let texts = collect_all_texts(&out);
+        let chip_kiri = texts
+            .iter()
+            .filter(|(t, _)| t == "R" || t == "T" || t == "±0")
+            .map(|(_, r)| r.left())
+            .fold(f32::MAX, f32::min);
+        assert!(chip_kiri < CONTENT.right(), "chip R/T harus tampil: {texts:?}");
+        let mut n = 0;
+        for cs in &out.shapes {
+            let mut isi = Vec::new();
+            collect_text_shapes(&cs.shape, &mut isi);
+            for (_, r) in isi.iter().filter(|(t, _)| t.contains("君の名前")) {
+                n += 1;
+                assert!(r.left() >= tombol.right(), "lirik menimpa tombol kembali: {r:?}");
+                assert!(r.right() <= chip_kiri, "lirik menimpa chip: {r:?} vs {chip_kiri}");
+                assert!(
+                    (cs.clip_rect.top() - CONTENT.top()).abs() < 0.5,
+                    "lirik harus memakai tinggi penuh: {:?}",
+                    cs.clip_rect
+                );
+            }
+        }
+        assert!(n >= 2, "minimal dua baris lirik terlihat, dapat {n}");
+    }
+
+    #[test]
+    fn klik_titik_sematan_menyematkan_baris_bukan_melompat() {
+        let ctx = egui::Context::default();
+        let (mut app, music_rx, _lyr_rx) = make_app(&ctx, Lang::Id);
+        app.reduce_motion = true;
+        app.media.position_ms = 0;
+        app.lyrics = vec![LrcLine::new(0.0, "Baris pendek"), LrcLine::new(9.0, "Baris kedua")];
+        for _ in 0..3 {
+            let _ = run_page_frame(&ctx, &mut app, vec![]);
+        }
+        // Titik 14 px di pojok kanan atas baris pertama.
+        let titik = pos2(CONTENT.right() - 9.0, CONTENT.top() + LYRIC_HEADER_H + 9.0);
+        simulate_click(&ctx, &mut app, titik);
+        let n = app.current_track_prefs().map_or(0, |p| p.pinned.len());
+        assert_eq!(n, 1, "klik titik harus menyematkan baris");
+        assert!(music_rx.try_recv().is_err(), "klik titik tidak boleh melompat");
+    }
+
+    #[test]
+    fn pudar_tepi_tidak_menyentuh_baris_pertama_dan_monoton() {
+        use crate::presentation::pages::music::lyric_edge_fade;
+        // Belum digulir: tepi atas tidak memudar.
+        assert_eq!(lyric_edge_fade(30.0, 30.0, 132.0, 0.0, 22.0), 1.0);
+        // Sudah digulir: nol di tepi, naik terus, penuh di tengah.
+        assert_eq!(lyric_edge_fade(30.0, 30.0, 132.0, 22.0, 22.0), 0.0);
+        let mut lalu = 0.0;
+        for i in 0..=22 {
+            let f = lyric_edge_fade(30.0 + i as f32, 30.0, 132.0, 22.0, 22.0);
+            assert!(f >= lalu && (0.0..=1.0).contains(&f));
+            lalu = f;
+        }
+        assert_eq!(lyric_edge_fade(81.0, 30.0, 132.0, 22.0, 22.0), 1.0);
+        assert_eq!(lyric_edge_fade(132.0, 30.0, 132.0, 22.0, 22.0), 0.0);
     }
 
     #[test]
