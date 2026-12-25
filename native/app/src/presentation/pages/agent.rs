@@ -15,7 +15,10 @@ impl Noktah {
         let anim_t = self.anim.elapsed().as_secs_f32();
 
         // 1. Tangani hotkey keyboard (Alt+Y untuk Allow, Alt+D untuk Deny — hindari bentrok Alt+N global)
-        let is_alt = ui.input(|i| i.modifiers.alt);
+        // Hanya saat Agent halaman aktif: selama bergeser keluar halaman ini masih
+        // digambar, dan izin tidak boleh terjawab dari halaman yang ditinggalkan.
+        let is_alt = self.current_page == crate::app::NotchPage::Agent
+            && ui.input(|i| i.modifiers.alt);
         let key_y = ui.input(|i| i.key_pressed(egui::Key::Y));
         let key_d = ui.input(|i| i.key_pressed(egui::Key::D));
 

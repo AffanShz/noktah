@@ -353,7 +353,8 @@ fn shot(name: &str, dock: f32, probe: Option<(f32, f32)>, f: impl FnOnce(&mut No
         last = Some(o);
     }
     let o = last.unwrap();
-    if !name.contains("long") {
+    // Halaman di tengah geseran memang melewati tepi panel.
+    if !name.contains("long") && !name.starts_with("slide") {
         periksa_potongan(name, &o.shapes);
     }
     raster(
@@ -662,4 +663,17 @@ fn s_toast_pengingat() {
             shown_at: std::time::Instant::now() - std::time::Duration::from_secs(1),
         });
     });
+}
+/// Urutan tengah geseran Musik -> Fokus (kanan) untuk diperiksa sebagai gambar.
+#[test]
+fn s_geser_halaman() {
+    for (nama, x) in [("slide_1", 0.8), ("slide_2", 0.45), ("slide_3", 0.12)] {
+        shot(nama, 1.0, None, move |a| {
+            a.current_page = NotchPage::Pomodoro;
+            a.page_shown = Some(NotchPage::Pomodoro);
+            a.page_leaving = Some((NotchPage::Music, 1.0));
+            a.page_slide.pos = x;
+            a.nav_bar_pos.pos = 2.0 - x;
+        });
+    }
 }

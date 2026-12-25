@@ -174,6 +174,8 @@ impl Noktah {
             || !self.dock_open.settled()
             || !self.lyrics_anim.settled()
             || !self.lyrics_full_anim.settled()
+            || !self.page_slide.settled()
+            || !self.nav_bar_pos.settled()
             || self.lyric_line_animating()
         {
             return Duration::ZERO;
@@ -874,6 +876,8 @@ impl Noktah {
             self.dock_open.snap();
             self.lyrics_anim.snap();
             self.lyrics_full_anim.snap();
+            self.page_slide.snap();
+            self.nav_bar_pos.snap();
             self.mascot.squish.snap();
         } else {
             self.open.step(anim_dt);
@@ -883,6 +887,8 @@ impl Noktah {
             self.dock_open.step(anim_dt);
             self.lyrics_anim.step(anim_dt);
             self.lyrics_full_anim.step(anim_dt);
+            self.page_slide.step(anim_dt);
+            self.nav_bar_pos.step(anim_dt);
         }
 
         // Bentuk yang BENAR-BENAR digambar frame ini. Region jendela dan uji
@@ -989,6 +995,8 @@ impl Noktah {
             || !self.dock_open.settled()
             || !self.lyrics_anim.settled()
             || !self.lyrics_full_anim.settled()
+            || !self.page_slide.settled()
+            || !self.nav_bar_pos.settled()
             || !self.mascot.squish.settled()
             || !matches!(
                 self.notch_drag,

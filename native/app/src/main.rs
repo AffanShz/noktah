@@ -62,6 +62,8 @@ mod pages_fit2_test;
 mod mini_toast_fit_test;
 #[cfg(test)]
 mod ui_render_test;
+#[cfg(test)]
+mod page_slide_test;
 
 use eframe::egui;
 use eframe::glow::HasContext;
