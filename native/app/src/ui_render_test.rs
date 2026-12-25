@@ -677,3 +677,41 @@ fn s_geser_halaman() {
         });
     }
 }
+/// Lirik panjang di pil: awal, tengah, akhir; lalu lagu tanpa lirik.
+#[test]
+fn z_mini_lirik_panjang() {
+    let hanya_lirik = |a: &mut Noktah| {
+        let s = &mut a.settings;
+        s.mini_art = false;
+        s.mini_title = false;
+        s.mini_wave = false;
+        s.mini_clock = false;
+        s.mini_cpu = false;
+        s.mini_ram = false;
+        s.mini_progress = false;
+        s.lyrics_romaji = false;
+    };
+    for (nama, detik) in [("mini_long_1", 40.2), ("mini_long_2", 42.2), ("mini_long_3", 44.6)] {
+        mini(nama, move |a| {
+            hanya_lirik(a);
+            a.lyrics = vec![
+                LrcLine::new(0.0, "Baris pembuka"),
+                LrcLine::new(
+                    40.0,
+                    "Aku ingin berjalan bersamamu sampai ke ujung dunia yang belum pernah kita lihat",
+                ),
+                LrcLine::new(45.0, "Selesai"),
+            ];
+            a.media.position_ms = (detik * 1000.0) as i64;
+        });
+    }
+    mini("mini_nolyrics", move |a| {
+        hanya_lirik(a);
+        a.lyrics.clear();
+        a.lyrics_status = LyricsStatus::NotFound;
+        assert!(!a.show_media_in_mini(), "tanpa lirik dan sampul harus kembali ke idle");
+        a.settings.mini_art = true;
+        assert!(a.show_media_in_mini(), "sampul aktif: mode musik dipertahankan");
+        a.settings.mini_art = false;
+    });
+}

@@ -325,6 +325,7 @@ fn sneak_peek_tanpa_lirik_memakai_lebar_pas_dan_merender_judul_artis() {
                 prev_lyric: None,
                 lyric_trans: 1.0,
                 lyric_t: 0.0,
+                lyric_dur: 4.0,
                 has_lyrics: false,
                 cpu: 0.0,
                 ram: 0.0,

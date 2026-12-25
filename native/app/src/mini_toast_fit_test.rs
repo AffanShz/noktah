@@ -142,6 +142,7 @@ fn draw_mini_frame(
                 prev_lyric: None,
                 lyric_trans: 1.0,
                 lyric_t: 0.0,
+                lyric_dur: 4.0,
                 has_lyrics: true,
                 cpu,
                 ram,

@@ -486,10 +486,25 @@ impl Noktah {
 
                 // Isi baris minimized hanya terlihat saat hampir tertutup.
                 let mini_alpha = ((0.35 - t_h) / 0.35).clamp(0.0, 1.0) * (1.0 - mix);
-                let lyric = lrc::active_line(
-                    &self.lyrics,
-                    self.media.position_ms + self.effective_lyric_offset_ms(),
-                )
+                let lyric_pos_ms = self.media.position_ms + self.effective_lyric_offset_ms();
+                let lyric_idx = lrc::active_line(&self.lyrics, lyric_pos_ms);
+                // Waktu di dalam baris aktif dan lama baris itu, untuk menggulir
+                // lirik panjang tepat sebelum baris berikutnya datang.
+                let (baris_t, lyric_dur) = lyric_idx
+                    .and_then(|i| self.lyrics.get(i).map(|l| (i, l.time)))
+                    .map_or((0.0, 4.0), |(i, mulai)| {
+                        let selesai = self
+                            .lyrics
+                            .get(i + 1)
+                            .map(|l| l.time)
+                            .filter(|t| *t > mulai)
+                            .unwrap_or(mulai + 6.0);
+                        (
+                            (lyric_pos_ms as f64 / 1000.0 - mulai) as f32,
+                            (selesai - mulai) as f32,
+                        )
+                    });
+                let lyric = lyric_idx
                 .and_then(|i| self.lyrics.get(i))
                 .map(|l| {
                     lrc::display_for_mini(
@@ -503,6 +518,15 @@ impl Noktah {
                         self.mini_prev_lyric = self.mini_curr_lyric.take();
                         self.mini_curr_lyric = lyric.map(|s| s.to_string());
                         self.mini_lyric_at = Instant::now();
+                        self.mini_lyric_clock = baris_t;
+                    } else if self.media.playing {
+                        // Batas dt sama dengan `media.position_ms` di `frame.rs`;
+                        // kalau berbeda, dua frame lambat memicu lompatan mundur.
+                        self.mini_lyric_clock += ui.input(|i| i.unstable_dt).min(0.05);
+                    }
+                    // Lompatan lagu atau pil yang baru tampil lagi: samakan ulang.
+                    if (self.mini_lyric_clock - baris_t).abs() > 0.4 {
+                        self.mini_lyric_clock = baris_t;
                     }
 
                     let elapsed = self.mini_lyric_at.elapsed().as_secs_f32();
@@ -560,7 +584,8 @@ impl Noktah {
                         lyric,
                         prev_lyric: self.mini_prev_lyric.as_deref(),
                         lyric_trans,
-                        lyric_t: if self.reduce_motion { 0.0 } else { elapsed },
+                        lyric_t: self.mini_lyric_clock,
+                        lyric_dur,
                         has_lyrics: self.has_lyrics(),
                         cpu: self.sys.cpu,
                         ram: self.sys.ram_fraction() * 100.0,

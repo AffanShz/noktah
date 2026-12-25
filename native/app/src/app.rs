@@ -165,6 +165,10 @@ pub struct Noktah {
     pub(crate) page_slide: Spring,
     /// Posisi garis penanda navbar, dalam satuan indeks tab.
     pub(crate) nav_bar_pos: Spring,
+    /// Detik berjalan di dalam baris lirik aktif, untuk menggulir lirik panjang
+    /// di baris minimized. Maju per frame supaya koreksi posisi SMTC yang kecil
+    /// tidak membuat teks tersendat.
+    pub(crate) mini_lyric_clock: f32,
     /// 0 = pemutar + lirik, 1 = lirik memenuhi halaman Musik.
     pub lyrics_full_anim: Spring,
     /// Lebar baris minimized ikut dianimasikan: saat lagu mulai diputar
@@ -1004,6 +1008,7 @@ impl Noktah {
             lyric_anim_pos: Spring::from_spec(0.0, MORPH_LYRIC_LINE),
             mini_prev_lyric: None,
             mini_curr_lyric: None,
+            mini_lyric_clock: 0.0,
             mini_lyric_at: Instant::now()
                 .checked_sub(std::time::Duration::from_secs(10))
                 .unwrap_or_else(Instant::now),
@@ -1175,6 +1180,7 @@ impl Noktah {
             lyric_anim_pos: Spring::from_spec(0.0, MORPH_LYRIC_LINE),
             mini_prev_lyric: None,
             mini_curr_lyric: None,
+            mini_lyric_clock: 0.0,
             mini_lyric_at: Instant::now()
                 .checked_sub(std::time::Duration::from_secs(10))
                 .unwrap_or_else(Instant::now),

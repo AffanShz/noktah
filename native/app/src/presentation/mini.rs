@@ -17,8 +17,10 @@ pub struct MiniCtx<'a> {
     pub lyric: Option<&'a str>,
     pub prev_lyric: Option<&'a str>,
     pub lyric_trans: f32,
-    /// Waktu sejak lirik aktif dimulai, untuk sinkronisasi scroll ping-pong dari awal.
+    /// Detik berjalan di dalam baris lirik aktif, untuk menggulir baris panjang.
     pub lyric_t: f32,
+    /// Lama baris lirik aktif dalam detik (sampai baris berikutnya).
+    pub lyric_dur: f32,
     /// Lagu ini punya lirik? Kalau tidak, slot lirik dibuang dari tata letak
     /// supaya pill mengecil selebar item yang dicentang saja.
     pub has_lyrics: bool,
@@ -128,6 +130,48 @@ pub fn ping_pong_offset(text_w: f32, max_w: f32, t: f32) -> f32 {
     };
 
     offset.clamp(0.0, max_scroll)
+}
+
+/// Geseran lirik panjang yang melebihi slot sebesar `lebih` px.
+///
+/// Sekali jalan, bukan bolak-balik: diam di awal supaya kata pertama terbaca,
+/// lalu bergeser sampai kata terakhir dan diam lagi sebelum baris berganti.
+/// Baris cepat memakai seluruh sisa waktunya; baris lambat memakai laju baca
+/// nyaman supaya teks tidak merayap.
+pub(crate) fn lyric_scroll_offset(lebih: f32, t: f32, dur: f32) -> f32 {
+    const LAJU: f32 = 32.0;
+    if lebih <= 0.0 {
+        return 0.0;
+    }
+    let dur = if dur.is_finite() { dur.max(0.4) } else { 4.0 };
+    let awal = (dur * 0.22).min(1.0);
+    let akhir = (dur * 0.18).min(0.8);
+    let jalan = (lebih / LAJU).max(0.5).min(dur - awal - akhir);
+    let p = ((t - awal) / jalan.max(0.05)).clamp(0.0, 1.0);
+    // Mulai dan berhenti halus, laju tengah tetap rata.
+    let halus = p * p * (3.0 - 2.0 * p);
+    lebih * (p + (halus - p) * 0.5)
+}
+
+/// Pudarkan ujung kiri dan kanan teks langsung di warna hurufnya.
+fn fade_ends(
+    galley: std::sync::Arc<egui::Galley>,
+    x0: f32,
+    kiri: f32,
+    kanan: f32,
+    pudar_kiri: f32,
+    pudar_kanan: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut g = (*galley).clone();
+    for row in &mut g.rows {
+        for v in &mut row.visuals.mesh.vertices {
+            let x = x0 + v.pos.x;
+            let l = if pudar_kiri > 0.5 { ((x - kiri) / pudar_kiri).clamp(0.0, 1.0) } else { 1.0 };
+            let r = if pudar_kanan > 0.5 { ((kanan - x) / pudar_kanan).clamp(0.0, 1.0) } else { 1.0 };
+            v.color = v.color.gamma_multiply(l.min(r));
+        }
+    }
+    std::sync::Arc::new(g)
 }
 
 /// Teks satu baris yang dipotong di dalam kotak tertentu; berjalan pelan kalau tidak muat.
@@ -323,7 +367,8 @@ fn draw_minimal_pill(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
     for i in 0..n_bars {
         let bx = eq_left + i as f32 * (bar_w + spacing) + bar_w / 2.0;
         let energy = ctx.levels[i];
-        let h = if ctx.media.playing && !ctx.reduce_motion {
+        let terdengar = ctx.levels.iter().any(|v| *v > 0.02);
+        let h = if ctx.media.playing && terdengar && !ctx.reduce_motion {
             (4.0 + energy * 10.0).clamp(4.0, 14.0)
         } else if ctx.reduce_motion {
             4.0
@@ -709,15 +754,16 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
     .intersect(painter.clip_rect());
 
     // Gambar satu baris lirik: kalau muat di dalam slot, teks dikumpulkan di
-    // tengah slot; kalau tidak, dipotong `...` dan awalan digambar rata kiri
-    // dari tepi kiri slot.
+    // tengah slot; kalau tidak, berjalan sekali sepanjang durasi barisnya. Saat
+    // reduce motion aktif teks tidak bergerak, jadi dipotong `...`.
     let draw_line = |painter: &Painter,
                      text: &str,
                      color: Color32,
                      slot_x: f32,
                      slot_w: f32,
                      cy: f32,
-                     font: FontId| {
+                     font: FontId,
+                     t: f32| {
         if slot_w <= 20.0 {
             return;
         }
@@ -725,6 +771,21 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
         let (pos_x, galley) = if full.size().x <= slot_w {
             // Muat utuh: kumpulkan di tengah slot.
             (slot_x + (slot_w - full.size().x) / 2.0, full)
+        } else if !ctx.reduce_motion {
+            const PUDAR: f32 = 16.0;
+            let lebih = full.size().x - slot_w;
+            let geser = lyric_scroll_offset(lebih, t, ctx.lyric_dur);
+            let x0 = slot_x - geser;
+            // Ujung hanya memudar bila memang ada teks tersembunyi di sana.
+            let g = fade_ends(
+                full,
+                x0,
+                slot_x,
+                slot_x + slot_w,
+                geser.min(PUDAR),
+                (lebih - geser).min(PUDAR),
+            );
+            (x0, g)
         } else if let Some(line) = ellipsize(
             painter,
             text,
@@ -766,6 +827,8 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
                     slot_w,
                     cy - ease * 7.0,
                     FontId::proportional(lyr_font_size),
+                    // Baris lama keluar dari posisi terakhirnya, tidak balik ke awal.
+                    f32::MAX,
                 );
             }
         }
@@ -788,6 +851,7 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
                     slot_w,
                     cy + (1.0 - ease) * 7.0,
                     FontId::proportional(lyr_font_size),
+                    ctx.lyric_t,
                 );
             }
         }
@@ -802,6 +866,7 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
                 slot_w,
                 cy,
                 FontId::proportional(lyr_font_size),
+                ctx.lyric_t,
             );
         }
     }
@@ -1510,6 +1575,24 @@ mod tests {
                 f(ctx);
             }
         });
+    }
+
+    #[test]
+    fn lirik_panjang_sampai_ke_ujung_sebelum_baris_berganti() {
+        for (lebih, dur) in [(20.0, 1.0), (150.0, 2.0), (300.0, 5.0), (60.0, 12.0)] {
+            assert_eq!(lyric_scroll_offset(lebih, 0.0, dur), 0.0);
+            let mut lalu = 0.0;
+            for i in 0..=100 {
+                let x = lyric_scroll_offset(lebih, dur * i as f32 / 100.0, dur);
+                assert!(x >= lalu && x <= lebih + 0.01, "mundur atau lewat: {lalu} -> {x}");
+                lalu = x;
+            }
+            // Kata terakhir sudah terlihat sebelum barisnya habis.
+            assert!((lyric_scroll_offset(lebih, dur * 0.85, dur) - lebih).abs() < 0.01);
+        }
+        assert_eq!(lyric_scroll_offset(-5.0, 1.0, 3.0), 0.0);
+        assert!(lyric_scroll_offset(80.0, 1.0, f32::NAN).is_finite());
+        assert_eq!(lyric_scroll_offset(80.0, f32::MAX, 3.0), 80.0);
     }
 
     #[test]
