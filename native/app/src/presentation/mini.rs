@@ -72,6 +72,21 @@ const LYR_HALF_H: f32 = 9.0;
 const LYR_ELLIPSIS_PAD: f32 = 3.0;
 /// Batas item pada grup trio tengah saat tidak ada lirik.
 const NO_LYR_MAX_ITEMS: usize = 3;
+/// Jarak antar item pada kelompok kanan pill mode lirik.
+const RIGHT_GAP: f32 = 6.0;
+/// Geometri tombol kontrol mini (Play/Pause + Next) di dalam slot 64 px.
+const CTRL_SLOT_W: f32 = 64.0;
+const CTRL_BTN: f32 = 24.0;
+const CTRL_GAP: f32 = 6.0;
+const CTRL_OFF: f32 = (CTRL_SLOT_W - (CTRL_BTN * 2.0 + CTRL_GAP)) * 0.5;
+/// Lebar slot equalizer di kelompok kanan (4 batang lebar 3 px, langkah 6 px = 21 px).
+const WAVE_SLOT_W: f32 = 38.0;
+const WAVE_BARS_W: f32 = 3.0 * 6.0 + 3.0;
+const WAVE_OFF: f32 = (WAVE_SLOT_W - WAVE_BARS_W) * 0.5;
+/// Lebar slot maskot dan monitor sistem (CPU/RAM) serta jam di kelompok kanan.
+const MASCOT_SLOT_W: f32 = 34.0;
+const CLOCK_SLOT_W: f32 = 64.0;
+const METRIC_SLOT_W: f32 = 54.0;
 
 pub(crate) fn mini_font_scale(settings: &Settings) -> f32 {
     settings.clamped_mini_font_scale()
@@ -633,19 +648,24 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
             );
 
             let artist_x = (px + sep_w + 2.0).max(px + 14.0);
-            let artist_w = (col_end - artist_x).clamp(0.0, 48.0);
-            if artist_w > 4.0 {
-                clipped_text(
-                    painter,
-                    &ctx.media.artist,
-                    FontId::proportional(11.5 * scale),
-                    theme.accent,
-                    artist_x,
-                    cy,
-                    artist_w,
-                    ctx.t,
-                    y_bounds,
-                );
+            let artist_w = (col_end - artist_x).max(0.0);
+            if artist_w > 12.0 {
+                let artist_font = FontId::proportional(11.5 * scale);
+                if let Some(display_artist) =
+                    ellipsize(painter, ctx.media.artist.trim(), &artist_font, theme.accent, artist_w)
+                {
+                    let artist_clip = Rect::from_min_max(
+                        egui::pos2(artist_x, y_bounds.0),
+                        egui::pos2(col_end.max(artist_x), y_bounds.1),
+                    );
+                    painter.with_clip_rect(artist_clip).text(
+                        egui::pos2(artist_x, cy),
+                        egui::Align2::LEFT_CENTER,
+                        display_artist,
+                        artist_font,
+                        theme.accent,
+                    );
+                }
             }
         }
         x += 175.0;
@@ -655,12 +675,12 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
     //    dan item kanan (kontrol, equalizer, mascot, jam, cpu, ram).
     //    Mencegah teks lirik menabrak maskot atau kontrol pada rasio apa pun.
     let mut right_items_w = 0.0;
-    if ctx.settings.mini_controls { right_items_w += 64.0 + 6.0; }
-    if ctx.settings.mini_wave { right_items_w += 38.0 + 6.0; }
-    if ctx.agent.active && ctx.settings.mini_agent { right_items_w += 34.0 + 6.0; }
-    if ctx.settings.mini_clock { right_items_w += 64.0 + 6.0; }
-    if ctx.settings.mini_cpu { right_items_w += 54.0 + 6.0; }
-    if ctx.settings.mini_ram { right_items_w += 54.0 + 6.0; }
+    if ctx.settings.mini_controls { right_items_w += CTRL_SLOT_W + RIGHT_GAP; }
+    if ctx.settings.mini_wave { right_items_w += WAVE_SLOT_W + RIGHT_GAP; }
+    if ctx.agent.active && ctx.settings.mini_agent { right_items_w += MASCOT_SLOT_W + RIGHT_GAP; }
+    if ctx.settings.mini_clock { right_items_w += CLOCK_SLOT_W + RIGHT_GAP; }
+    if ctx.settings.mini_cpu { right_items_w += METRIC_SLOT_W + RIGHT_GAP; }
+    if ctx.settings.mini_ram { right_items_w += METRIC_SLOT_W + RIGHT_GAP; }
 
     let slot_left = if x > rect.left() + PAD {
         x + 8.0
@@ -669,11 +689,15 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
     };
 
     let right_boundary = if right_items_w > 0.0 {
-        rect.right() - PAD - right_items_w + 6.0
+        rect.right() - PAD - right_items_w + RIGHT_GAP
     } else {
         rect.right() - PAD
     };
-    let slot_right = right_boundary - 8.0;
+    let slot_right = if right_items_w > 0.0 {
+        right_boundary - 8.0
+    } else {
+        right_boundary
+    };
     let slot_w = slot_right - slot_left;
     let slot_x = slot_left;
     let lyr_font_size = LYR_FONT_SIZE * scale;
@@ -794,33 +818,37 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
 
     // 5. Kontrol mini.
     if ctx.settings.mini_controls {
-        let cx = geser(64.0);
-        let play = Rect::from_center_size(egui::pos2(cx + 12.0, cy), egui::vec2(24.0, 24.0));
-        painter.circle_filled(play.center(), 12.0, theme.surface);
-
-        painter.text(
-            play.center(),
-            egui::Align2::CENTER_CENTER,
-            if ctx.media.playing { "❚❚" } else { "▶" },
-            FontId::proportional(9.0),
+        let cx = geser(CTRL_SLOT_W);
+        let play = Rect::from_center_size(
+            egui::pos2(cx + CTRL_OFF + CTRL_BTN * 0.5, cy),
+            egui::vec2(CTRL_BTN, CTRL_BTN),
+        );
+        painter.circle_filled(play.center(), CTRL_BTN * 0.5, theme.surface);
+        icons::draw(
+            painter,
+            if ctx.media.playing { Icon::Pause } else { Icon::Play },
+            Rect::from_center_size(play.center(), egui::vec2(12.0, 12.0)),
             theme.ink,
+            1.6,
         );
 
-        let next = Rect::from_center_size(egui::pos2(cx + 42.0, cy), egui::vec2(24.0, 24.0));
-        painter.circle_filled(next.center(), 12.0, theme.surface);
-
-        painter.text(
-            next.center(),
-            egui::Align2::CENTER_CENTER,
-            "⏭",
-            FontId::proportional(9.0),
+        let next = Rect::from_center_size(
+            egui::pos2(cx + CTRL_OFF + CTRL_BTN + CTRL_GAP + CTRL_BTN * 0.5, cy),
+            egui::vec2(CTRL_BTN, CTRL_BTN),
+        );
+        painter.circle_filled(next.center(), CTRL_BTN * 0.5, theme.surface);
+        icons::draw(
+            painter,
+            Icon::Next,
+            Rect::from_center_size(next.center(), egui::vec2(12.0, 12.0)),
             theme.dim,
+            1.6,
         );
     }
 
     // 6. Equalizer.
     if ctx.settings.mini_wave {
-        let cx = geser(38.0);
+        let cx = geser(WAVE_SLOT_W);
         // Kalau audio sistem terbaca, tinggi balok mengikuti energinya.
         // Kalau tidak (tidak ada perangkat, loopback gagal), kembali ke
         // animasi sinus supaya tetap hidup.
@@ -836,7 +864,7 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
                 4.0 + 14.0 * (0.5 + 0.5 * (ctx.t * kecepatan[i] + fase[i]).sin())
             };
             let bar = Rect::from_min_size(
-                egui::pos2(cx + 6.0 + i as f32 * 6.0, cy - tinggi / 2.0),
+                egui::pos2(cx + WAVE_OFF + i as f32 * 6.0, cy - tinggi / 2.0),
                 egui::vec2(3.0, tinggi),
             );
             painter.rect_filled(bar, egui::Rounding::same(1.5), ctx.album_color);
@@ -845,7 +873,7 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
 
     // 6b. Avatar Mini Mascot jika agent aktif bersamaan dengan musik
     if ctx.agent.active && ctx.settings.mini_agent {
-        let _ = geser(34.0);
+        let _ = geser(MASCOT_SLOT_W);
         if let Some(mascot_box) = mini_mascot_rect(
             rect,
             ctx.settings,
@@ -868,19 +896,19 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
 
     // 7. Jam.
     if ctx.settings.mini_clock {
-        let cx = geser(64.0);
+        let cx = geser(CLOCK_SLOT_W);
         chip(painter, &ctx.clock, cx, cy, theme, scale, rect.height());
     }
 
-    // 8. Monitor sistem. Hanya ada di baris minimized — panel terbuka tidak
-    // menampilkannya, dan tiap metrik bisa dimatikan dari Setelan.
-    if ctx.settings.mini_cpu {
-        let cx = geser(54.0);
-        metrik(painter, Icon::Cpu, ctx.cpu, cx, cy, theme, scale, rect.height());
-    }
+    // 8. Monitor sistem. `geser` menyusun dari kanan ke kiri, jadi RAM digeser
+    // lebih dulu agar urutan tampilan kiri→kanan adalah CPU lalu RAM.
     if ctx.settings.mini_ram {
-        let cx = geser(54.0);
+        let cx = geser(METRIC_SLOT_W);
         metrik(painter, Icon::Ram, ctx.ram, cx, cy, theme, scale, rect.height());
+    }
+    if ctx.settings.mini_cpu {
+        let cx = geser(METRIC_SLOT_W);
+        metrik(painter, Icon::Cpu, ctx.cpu, cx, cy, theme, scale, rect.height());
     }
 
     if ctx.settings.mini_progress {
@@ -888,7 +916,7 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
     }
 }
 
-/// Ikon kecil + persen, dipakai monitor CPU/RAM di baris minimized.
+/// Ikon kecil + persen, dipakai monitor CPU/RAM di baris minimized (dipusatkan di slot).
 fn metrik(
     painter: &Painter,
     icon: Icon,
@@ -899,19 +927,29 @@ fn metrik(
     scale: f32,
     pill_h: f32,
 ) {
-    let glyph = egui::Rect::from_center_size(egui::pos2(x + 6.0, cy), egui::vec2(11.0, 11.0));
+    const ICON_SIZE: f32 = 11.0;
+    const ICON_GAP: f32 = 3.5;
+
+    let label = format!("{:.0}%", persen.clamp(0.0, 100.0));
+    let font = FontId::proportional(10.5 * scale);
+    let galley = painter.layout_no_wrap(label, font, theme.dim);
+    let content_w = ICON_SIZE + ICON_GAP + galley.size().x;
+    let start_x = x + ((METRIC_SLOT_W - content_w) * 0.5).max(0.0);
+
+    let glyph = Rect::from_center_size(
+        egui::pos2(start_x + ICON_SIZE * 0.5, cy),
+        egui::vec2(ICON_SIZE, ICON_SIZE),
+    );
     icons::draw(painter, icon, glyph, theme.dim, 1.4);
 
     let clip = Rect::from_min_max(
-        egui::pos2(x + 15.0, cy - pill_h * 0.5 + 2.0),
-        egui::pos2(x + 54.0, cy + pill_h * 0.5 - 2.0),
+        egui::pos2(x, cy - pill_h * 0.5 + 2.0),
+        egui::pos2(x + METRIC_SLOT_W, cy + pill_h * 0.5 - 2.0),
     )
     .intersect(painter.clip_rect());
-    painter.with_clip_rect(clip).text(
-        egui::pos2(x + 15.0, cy),
-        egui::Align2::LEFT_CENTER,
-        format!("{:.0}%", persen.clamp(0.0, 100.0)),
-        FontId::proportional(10.5 * scale),
+    painter.with_clip_rect(clip).galley(
+        egui::pos2(start_x + ICON_SIZE + ICON_GAP, cy - galley.size().y * 0.5),
+        galley,
         theme.dim,
     );
 }
@@ -930,9 +968,9 @@ fn chip(
         FontId::monospace(11.0 * scale),
         theme.ink,
     );
-    let w = (galley.size().x + 16.0).clamp(24.0, 64.0);
+    let w = (galley.size().x + 16.0).clamp(24.0, CLOCK_SLOT_W);
     let h = (galley.size().y + 5.0).clamp(19.0, (pill_h - 6.0).max(19.0));
-    let rect = Rect::from_center_size(egui::pos2(x + w / 2.0, cy), egui::vec2(w, h));
+    let rect = Rect::from_center_size(egui::pos2(x + CLOCK_SLOT_W * 0.5, cy), egui::vec2(w, h));
     painter.rect_filled(rect, egui::Rounding::same(999.0), theme.surface);
     painter
         .with_clip_rect(rect.shrink(1.0).intersect(painter.clip_rect()))
@@ -1177,9 +1215,15 @@ pub fn mini_control_rects(
         return None;
     }
     let cy = rect.center().y;
-    let cx = rect.right() - PAD - 64.0;
-    let play = Rect::from_center_size(egui::pos2(cx + 12.0, cy), egui::vec2(24.0, 24.0));
-    let next = Rect::from_center_size(egui::pos2(cx + 42.0, cy), egui::vec2(24.0, 24.0));
+    let cx = rect.right() - PAD - CTRL_SLOT_W;
+    let play = Rect::from_center_size(
+        egui::pos2(cx + CTRL_OFF + CTRL_BTN * 0.5, cy),
+        egui::vec2(CTRL_BTN, CTRL_BTN),
+    );
+    let next = Rect::from_center_size(
+        egui::pos2(cx + CTRL_OFF + CTRL_BTN + CTRL_GAP + CTRL_BTN * 0.5, cy),
+        egui::vec2(CTRL_BTN, CTRL_BTN),
+    );
     Some((play, next))
 }
 
@@ -1243,14 +1287,14 @@ pub fn mini_mascot_rect(
     }
     let mut kanan_x = rect.right() - PAD;
     if settings.mini_controls {
-        kanan_x -= 64.0 + 6.0;
+        kanan_x -= CTRL_SLOT_W + RIGHT_GAP;
     }
     if settings.mini_wave {
-        kanan_x -= 38.0 + 6.0;
+        kanan_x -= WAVE_SLOT_W + RIGHT_GAP;
     }
-    kanan_x -= 34.0;
+    kanan_x -= MASCOT_SLOT_W;
     Some(Rect::from_center_size(
-        egui::pos2(kanan_x + 11.0, cy),
+        egui::pos2(kanan_x + MASCOT_SLOT_W * 0.5, cy),
         egui::vec2(22.0, 22.0),
     ))
 }

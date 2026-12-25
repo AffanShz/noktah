@@ -176,18 +176,18 @@ impl Noktah {
                 );
             }
 
-            if hover && resp.hovered() {
+            if hover && resp.hovered() && dock_open > 0.9 {
                 let g =
                     ui.painter()
-                        .layout_no_wrap((*label).to_string(), style::caption(), theme.ink);
-                let tip_size = egui::vec2(g.size().x + style::S2 * 2.0, g.size().y + 8.0);
-                let tip = Rect::from_center_size(
-                    egui::pos2(
-                        r.center().x,
-                        group_rect.top() - tip_size.y / 2.0 - 4.0,
-                    ),
-                    tip_size,
-                );
+                        .layout_no_wrap((*label).to_string(), style::micro(), theme.ink);
+                let tip_size = egui::vec2(g.size().x + style::S2 * 2.0, g.size().y + style::S1);
+                let min_top = base_rect.bottom() - layout::DOCK_STRIP_H;
+                let tip_bottom = group_rect.top() - style::S1;
+                let tip_top = (tip_bottom - tip_size.y).max(min_top);
+                let min_left = shell_rect.left() + style::S2;
+                let max_left = (shell_rect.right() - style::S2 - tip_size.x).max(min_left);
+                let tip_left = (r.center().x - tip_size.x * 0.5).clamp(min_left, max_left);
+                let tip = Rect::from_min_size(egui::pos2(tip_left, tip_top), tip_size);
                 ui.painter().rect_filled(
                     tip,
                     Rounding::same(style::R_SMALL),
