@@ -56,6 +56,8 @@ mod notch_move_test;
 mod settings_fit_test;
 #[cfg(test)]
 mod ask_agent_fit_test;
+#[cfg(test)]
+mod pages_fit2_test;
 
 use eframe::egui;
 use eframe::glow::HasContext;
