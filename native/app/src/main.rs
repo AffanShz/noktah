@@ -60,6 +60,8 @@ mod ask_agent_fit_test;
 mod pages_fit2_test;
 #[cfg(test)]
 mod mini_toast_fit_test;
+#[cfg(test)]
+mod ui_render_test;
 
 use eframe::egui;
 use eframe::glow::HasContext;
