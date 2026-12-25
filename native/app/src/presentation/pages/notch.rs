@@ -20,7 +20,11 @@ impl Noktah {
         let theme = self.theme;
 
         let active_pages = self.active_nav_pages();
-        if !active_pages.contains(&self.current_page) {
+        // Izin yang menunggu tetap tampil walau halaman Agent dimatikan di
+        // Setelan: tanpa itu panel terkunci terbuka tanpa tombol Allow/Deny.
+        let izin_menunggu =
+            self.current_page == NotchPage::Agent && !self.pending_permissions.is_empty();
+        if !izin_menunggu && !active_pages.contains(&self.current_page) {
             self.current_page = active_pages[0];
         }
 

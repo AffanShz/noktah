@@ -230,6 +230,25 @@ mod tests {
     }
 
     #[test]
+    fn izin_tetap_tampil_saat_halaman_agent_dimatikan_di_navbar() {
+        let ctx = egui::Context::default();
+        let mut a = app(&ctx);
+        a.settings.nav_agent = false;
+        a.current_page = NotchPage::Home;
+        frame(&ctx, &mut a, vec![]);
+        let rx = minta_izin(&mut a);
+        a.current_page = NotchPage::Agent;
+        selesai_atau_diam(&ctx, &mut a);
+        assert_eq!(a.current_page, NotchPage::Agent, "izin harus tetap terlihat");
+        frame_alt(&ctx, &mut a, egui::Key::Y);
+        assert_eq!(rx.try_recv().expect("izin harus bisa dijawab").behavior, "allow");
+        // Tanpa izin menunggu, halaman yang dimatikan tidak boleh tampil.
+        a.current_page = NotchPage::Agent;
+        frame(&ctx, &mut a, vec![]);
+        assert_ne!(a.current_page, NotchPage::Agent);
+    }
+
+    #[test]
     fn berganti_beruntun_tidak_pernah_mengosongkan_panel() {
         for jeda in [1usize, 2, 4, 8, 12] {
             let ctx = egui::Context::default();
