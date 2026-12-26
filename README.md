@@ -1,187 +1,248 @@
-﻿# Noktah
+# Noktah
 
-Notch interaktif untuk Windows 10/11. Satu titik kecil di tengah atas layar —
-jam, musik, lirik dinamis, maskot Noki, tugas, timer fokus, statistik sistem, kuota, dan chat AI —
-semuanya muncul begitu kursor didekatkan, lalu mengecil lagi saat kursor pergi.
+Notch interaktif untuk Windows 10/11. Satu kapsul kecil di tepi atas layar
+menampilkan jam, musik, lirik, dan status agent. Dekatkan kursor, dan kapsul itu
+membuka panel berisi pemutar musik, tugas, timer fokus, info sistem, dan chat AI.
+Jauhkan kursor, dan ia mengecil lagi.
 
-Dibangun sebagai **aplikasi Rust native** dengan `egui`/`eframe`. Tidak ada
-WebView, tidak ada runtime tambahan: satu file exe sekitar 9 MB yang langsung
-menggambar sendiri ke layar dengan performa tinggi dan konsumsi memori minim.
+![Halaman Beranda Noktah dengan navbar terbuka](docs/home.png)
 
-## Kenapa dibuat
+Noktah ditulis dengan Rust memakai `egui`/`eframe`. Tidak ada WebView dan tidak
+ada runtime yang perlu dipasang: aplikasinya satu berkas exe sekitar 12 MB.
 
-Kebanyakan widget desktop itu berat, selalu terlihat, dan mencuri ruang layar.
-Noktah mengambil pendekatan sebaliknya: satu notch kecil di tengah atas yang
-**hanya hidup saat kamu dekati**. Kalau tidak dipakai, ia menyusut menjadi satu baris tipis
-(pill minimized) di tepi atas layar yang tetap informatif.
+[Unduh versi terbaru](https://github.com/AffanShz/noktah/releases/latest) ·
+[Riwayat perubahan](CHANGELOG.md)
 
 ## Tampilan
 
-![Beranda Noktah](docs/home.png)
+**Saat tertutup**
 
-| Musik | Tugas |
+| Memutar musik | Idle |
 | --- | --- |
-| ![Halaman Musik](docs/music.png) | ![Halaman Tugas](docs/tasks.png) |
+| ![Notch tertutup dengan sampul, lirik, Noki, dan equalizer](docs/pill-playing.png) | ![Notch tertutup dengan Noki, jam, dan equalizer](docs/pill-idle.png) |
 
-| Fokus | Setelan |
+**Saat terbuka**
+
+| Musik | Lirik satu halaman |
 | --- | --- |
-| ![Halaman Fokus](docs/focus.png) | ![Halaman Setelan](docs/settings.png) |
+| ![Halaman Musik dengan pemutar dan lirik](docs/music.png) | ![Lirik satu halaman dengan romaji dan terjemahan](docs/music-lyrics.png) |
 
-Saat minimized, notch menyusut menjadi garis tipis (pill) yang dinamis:
-
-![Pill saat memutar musik dengan lirik dinamis dan maskot Noki](docs/pill-playing.png)
-
-## Fitur Utama
-
-### 1. Maskot Noki & Gaze Tracking
-- **Noki si Maskot Interaktif**: Karakter maskot yang hidup di halaman Agent dan baris minimized (berwarna putih/slate saat idle, ungu saat memproses prompt, toska saat selesai, dan merah saat error).
-- **Gaze Tracking**: Bola mata Noki bereaksi dinamis mengikuti kursor mouse saat mendekat, tersenyum saat di-hover, terkejut saat kursor bergerak cepat, serta tertidur tenang saat idle > 45 detik.
-- **Ekspresi Kontekstual**: Bergetar tekun saat mengeksekusi tool dan waspada saat menunggu izin Claude Code.
-
-### 2. Musik & Lirik Cerdas
-- **Integrasi Windows SMTC**: Terhubung otomatis dengan aplikasi pemutar media apa pun di Windows melalui API System Media Transport Controls (SMTC) tanpa plugin, login, atau token tambahan.
-- **Slot Lirik Dinamis**: Pada baris minimized, lirik aktif ditampilkan rapi dengan pemotongan adaptif (`...`) tanpa menabrak kontrol media maupun maskot Noki.
-- **Fallback Multi-Provider & Lirik Polos**: Mencari lirik tersinkronisasi (LRC) secara berjenjang. Bila lirik tersinkron tidak tersedia, Noktah otomatis menampilkan lirik polos (plain text) per baris agar teks lagu tetap dapat dibaca.
-- **Seekable Lyrics**: Klik pada baris lirik di panel musik untuk langsung melompat (seek) ke bagian lagu tersebut.
-
-### 3. Jendela Setelan Mandiri (Secondary Viewport)
-- **Viewport Sekunder Native**: Jendela Setelan hadir dalam jendela mandiri terpisah yang elegan melalui teknologi *eframe secondary viewport*.
-- **Always-on-Top & Independen**: Membuka dan mengubah setelan tidak lagi menutup notch utama, sehingga perubahan konfigurasi pill atau tema dapat langsung dipantau secara real-time.
-- **Navigasi Tab Terstruktur**: Tata letak rapi untuk Umum, Layar, Tampilan, Musik & Lirik, Tugas, Pomodoro, AI, dan Tentang Aplikasi.
-
-### 4. Integrasi Claude Code & Persetujuan Cepat
-- **Halaman Agent**: Menerima permintaan izin (*permission request*) dari Claude Code secara instan melalui named pipe `noktah-hook.exe`.
-- **Auto-Minimize Mulus**: Notch langsung mengecil kembali secara otomatis setelah kamu menyetujui atau menolak aksi agent, menjaga fokus kerjamu tetap utuh.
-
-### 5. Chat AI Privat dengan DPAPI
-- Mendukung model AI pilihanmu sendiri: Google Gemini, OpenAI, OpenRouter, Groq, DeepSeek, atau model lokal Ollama (`http://localhost:11434/v1`).
-- Kunci API dienkripsi menggunakan **Windows DPAPI** — hanya dapat didekripsi oleh akun pengguna di PC yang sama, tidak pernah disimpan dalam format teks biasa di `settings.json`.
-
-### 6. Custom Status Tiles (`noktah-hook`)
-- Terima hingga 6 kartu status dan metrik kustom (CI build, server, kuota, sensor) langsung ke halaman **System** lewat perintah `noktah-hook tile`.
-- Mendukung nada status, progres 0–100%, kadaluwarsa otomatis (`--ttl`), serta penyematan ringkas ke pill minimal (`--pin-mini`).
-
-### 7. Liquid Glass & Preset Tema
-- 5 preset tampilan kurasi (*Obsidian*, *Liquid Glass*, *Midnight Frost*, *Aurora*, *Emerald Slate*) di **Setelan → Tampilan**.
-- Kustomisasi warna aksen `#RRGGBB`, *Edge Specular Rim*, *Glass Blur Radius*, *Saturation Boost*, serta ekspor/impor preset JSON satu klik.
-
----
-
-## Mengendalikan Notch
-
-- **Dekatkan kursor** ke tepi atas layar untuk membuka panel notch, dan jauhkan kursor untuk menutupnya kembali secara otomatis.
-- **Pintasan Alt+N**: Membuka atau menutup notch dari aplikasi apa pun.
-- **Tray Icon**: Ikon di area notifikasi taskbar untuk akses cepat (Tampilkan, Sembunyikan, Mulai bersama Windows, Setelan, dan Keluar).
-- **Mulai bersama Windows**: Mengatur registrasi autostart Windows secara sinkron dengan registry sistem.
-- **Hormati Preferensi Gerakan**: Mengikuti opsi "kurangi animasi" pada setelan aksesibilitas Windows.
-
-Semua konfigurasi dan cache disimpan secara lokal di `%APPDATA%\Noktah`.
-
-## Baris Minimized
-
-Saat notch tertutup, tampilannya menyusut menjadi kapsul ramping (pill). Kamu dapat mengaktifkan item secara granular dari Setelan, atau memilih preset:
-
-| Preset | Isinya |
+| Fokus | Tugas |
 | --- | --- |
-| **Standar** | Mode ringkas tanpa lirik (`[sampul][waveform][Noki]`), progres, dan kontrol dasar |
-| **Mode Lirik** | Sampul, lirik dinamis, waveform, progres, dan agent/Noki |
-| **Fokus Lirik** | Lirik dinamis dan progres lagu |
-| **Lengkap** | Seluruh elemen preset (termasuk judul, kontrol, dan jam) menyala bersamaan |
+| ![Timer fokus yang tertaut ke sebuah tugas](docs/focus.png) | ![Daftar tugas dengan pengingat](docs/tasks.png) |
 
-*Catatan: Indikator CPU dan RAM memiliki sakelar independen saat tampilan lirik aktif.*
+| Sistem | Tanya |
+| --- | --- |
+| ![Cuaca, CPU, dan memori](docs/system.png) | ![Chat AI dengan tombol aksi cepat](docs/ask.png) |
 
-## Unduh & Pemasangan
+| Agent |
+| --- |
+| ![Permintaan izin dari agent dengan tombol Allow dan Deny](docs/agent.png) |
 
-### Via `winget` (Rekomendasi)
+**Setelan** dibuka di jendela terpisah, jadi perubahannya langsung terlihat di notch.
+
+![Jendela Setelan, tab Layar](docs/settings.png)
+
+*Gambar dirender dari kode aplikasi memakai data contoh.*
+
+## Halaman
+
+Berpindah halaman lewat navbar, tombol panah, atau `Alt+1` sampai `Alt+7`. Halaman
+yang tidak dipakai bisa dimatikan di **Setelan → Layar → Menu Navigasi**.
+
+### Beranda
+
+Pemutar musik ringkas dan agenda terdekat. Sisi kanannya bisa diisi salah satu dari:
+kuota token, tugas, timer fokus, CPU & RAM, atau dikosongkan. Kuota token adalah sisa
+kuota Antigravity, dibaca dari 9Router yang berjalan di komputer yang sama.
+
+Agenda diambil dari berkas `.ics` lokal, termasuk acara berulang. Rapat yang punya
+tautan mendapat tombol **Gabung**, dan pengingatnya bisa diatur.
+
+### Musik
+
+- Mengendalikan pemutar apa pun yang terdaftar di Windows (Spotify, browser, dan
+  lainnya) tanpa login.
+- Lirik tersinkron dari LRCLIB, KuGou, atau NetEase, atau dari berkas `.lrc` milik
+  sendiri. Klik satu baris untuk melompat ke bagian itu.
+- Romaji untuk lagu Jepang dan Korea, serta terjemahan lirik.
+- Tombol lirik mengganti tampilan pemutar + lirik menjadi lirik satu halaman.
+- Geser waktu lirik per lagu, dan sematkan baris favorit.
+
+### Fokus
+
+Timer Pomodoro yang bisa ditautkan ke tugas, dengan target harian dan rekap 7 hari.
+Selama sesi berjalan, notifikasi pengingat ditahan dan diringkas setelahnya.
+
+### Tugas
+
+Ketik `@14:30` di akhir tugas untuk memasang pengingat. Pengingat yang muncul bisa
+ditunda 5, 10, atau 30 menit, atau langsung ditandai selesai. Ada juga riwayat
+pengingat, catatan bebas, dan rak untuk menampung berkas yang diseret ke notch.
+
+### Sistem
+
+Cuaca, CPU, memori, dan lama komputer menyala. Halaman ini juga menampilkan hingga
+6 kartu status kustom yang dikirim lewat `noktah-hook`:
 
 ```powershell
-winget install AffanShz.Noktah
+noktah-hook tile build "Passed" --tone success --progress 100 --pin-mini
 ```
 
-Instalasi `winget` memasang paket portabel (*nested portable installer*) ke cakupan pengguna secara bawaan (mendukung `--scope` secara dinamis di `winget`) sekaligus mendaftarkan alias perintah `noktah` dan `noktah-hook` secara otomatis.
+Kartu bisa diberi masa berlaku (`--ttl`) dan disematkan ke notch kecil (`--pin-mini`).
 
-### Unduh ZIP Manual
+### Tanya
 
-Ambil rilis biner siap pakai `noktah-<versi>-win64.zip` dari
-[halaman Releases](https://github.com/AffanShz/noktah/releases), lalu ekstrak dan
-jalankan `noktah-native.exe`.
+Chat AI dengan kunci API sendiri: Google Gemini, OpenAI, OpenRouter, Groq, DeepSeek,
+atau model lokal lewat Ollama. Ada tombol cepat untuk menerjemahkan, meringkas, atau
+menjelaskan teks yang diketik atau yang ada di clipboard.
 
-Paket zip menyertakan:
-- `noktah-native.exe` — biner utama aplikasi (±9 MB).
-- `noktah-hook.exe` — biner pendamping integrasi agent & Custom Status Tiles (±150 KB).
-- `BACA-DULU.txt` — checksum SHA-256 untuk memverifikasi integritas file.
+### Agent
 
-Untuk memanggil `noktah-hook` dari terminal mana pun setelah ekstrak manual, aktifkan saklar **Daftarkan noktah-hook ke PATH** di **Setelan → AI → Integrasi Maskot & Agent Hooks (Noki)**.
+Menampilkan aktivitas Claude Code atau skrip lain yang memanggil `noktah-hook`.
+Permintaan izin membuka notch secara otomatis dan bisa dijawab dengan tombol, atau
+dengan `Alt+Y` (izinkan) dan `Alt+D` (tolak). Beberapa permintaan dijawab bergiliran.
 
-### Penandatanganan Digital & SmartScreen
+Statusnya digambarkan oleh **Noki**, maskot yang matanya mengikuti kursor:
 
-Workflow rilis CI mendukung penandatanganan digital otomatis melalui **Azure Trusted Signing** atau sertifikat **PFX Authenticode** (lihat [docs/DISTRIBUTION.md](docs/DISTRIBUTION.md) untuk konfigurasi secrets dan pengajuan manifest `winget-pkgs`).
+| Warna Noki | Arti |
+| --- | --- |
+| Abu-abu, mata terpejam | Tidak ada agent, atau kursor diam lebih dari 45 detik |
+| Putih | Agent siap |
+| Ungu | Berpikir |
+| Hijau | Menjalankan perintah |
+| Kuning | Menunggu izin |
+| Toska | Selesai |
+| Merah | Gagal |
 
-> **Peringatan SmartScreen pada rilis unsigned?** Klik **More info** → **Run anyway**, dan periksa kesesuaian checksum SHA-256 di `BACA-DULU.txt`.
+## Notch kecil
 
-## Menjalankan saat Development
+Isi notch saat tertutup diatur di **Setelan → Musik & Lirik → Baris minimal**, satu
+per satu atau lewat preset:
 
-Membutuhkan Rust stable dengan toolchain **MSVC** (`x86_64-pc-windows-msvc`):
+| Preset | Isinya saat musik diputar |
+| --- | --- |
+| **Standar** | Sampul, equalizer, dan progres, tanpa lirik |
+| **Mode Lirik** | Sampul, lirik, equalizer, dan progres |
+| **Fokus Lirik** | Lirik dan progres |
+| **Lengkap** | Semuanya, termasuk judul, kontrol putar, dan jam |
+
+Noki ikut tampil selama ada agent yang aktif, kecuali di **Fokus Lirik**. Indikator
+CPU dan RAM punya sakelar sendiri.
+
+- Lirik yang panjang berjalan sampai kata terakhir sebelum barisnya berganti.
+- Lagu tanpa lirik kembali ke tampilan idle bila sampul dan equalizer dimatikan.
+- Notch menghalangi tab browser? Aktifkan **Setelan → Layar → Izinkan geser notch**,
+  lalu tahan dan seret notch ke kiri atau kanan.
+
+## Mengendalikan notch
+
+| Cara | Fungsi |
+| --- | --- |
+| Dekatkan atau jauhkan kursor | Membuka atau menutup panel |
+| `Alt+N` | Membuka atau menutup dari aplikasi apa pun |
+| `Alt+1` … `Alt+7` | Pindah halaman saat panel terbuka |
+| `Esc` | Menutup panel |
+| Ikon di tray | Tampilkan, sembunyikan, mulai bersama Windows, keluar |
+| Ikon gerigi di navbar | Membuka Setelan |
+
+Notch juga bisa pindah ke layar tempat kursor berada, bersembunyi saat ada aplikasi
+layar penuh, dan mengurangi animasi bila Windows diatur begitu.
+
+Tampilannya bisa diubah di **Setelan → Tampilan**: 5 preset tema (*Obsidian*,
+*Liquid Glass*, *Midnight Frost*, *Aurora*, *Emerald Slate*), warna aksen bebas atau
+mengikuti sampul album, dan efek kaca. Tema bisa diekspor dan diimpor sebagai JSON.
+
+## Pemasangan
+
+1. Unduh `noktah-<versi>-win64.zip` dari
+   [halaman rilis](https://github.com/AffanShz/noktah/releases/latest).
+2. Ekstrak ke folder tetap, lalu jalankan `noktah-native.exe`.
+
+| Berkas di dalam zip | Kegunaan |
+| --- | --- |
+| `noktah-native.exe` | Aplikasi utama (sekitar 12 MB) |
+| `noktah-hook.exe` | Penghubung agent dan kartu status (sekitar 200 KB) |
+| `BACA-DULU.txt` | Checksum SHA-256 kedua berkas |
+
+Versi berikutnya bisa dipasang dari **Setelan → Tentang**. Unduhannya dicocokkan
+dengan checksum SHA-256 sebelum dipasang.
+
+**Muncul peringatan SmartScreen?** Berkas rilis saat ini belum ditandatangani secara
+digital. Cocokkan checksum-nya dengan `BACA-DULU.txt`, lalu pilih **More info** →
+**Run anyway**.
+
+**Winget:** paket Noktah belum ada di repositori winget. Manifesnya sudah disertakan
+di setiap rilis; langkah pengajuannya ada di [docs/DISTRIBUTION.md](docs/DISTRIBUTION.md).
+
+### Menghubungkan Claude Code
+
+1. Buka **Setelan → AI**, lalu nyalakan **Daftarkan noktah-hook ke PATH**.
+2. Klik **Salin Prompt**, lalu tempel ke Claude Code.
+
+Tab yang sama menyediakan konfigurasi JSON dan contoh perintah untuk alat lain.
+
+## Privasi
+
+Tidak ada telemetri, akun, atau server milik Noktah. Setelan, tugas, dan cache
+disimpan di `%APPDATA%\Noktah`, dan kunci API dienkripsi dengan Windows DPAPI.
+
+Data hanya keluar untuk fitur yang memerlukannya:
+
+| Fitur | Tujuan | Yang dikirim |
+| --- | --- | --- |
+| Lirik | LRCLIB, KuGou, NetEase | Judul, artis, album, dan durasi lagu |
+| Romaji untuk lirik berkanji | Google Translate, lalu penyedia AI pilihanmu bila gagal | Teks lirik |
+| Terjemahan lirik | Penyedia AI pilihanmu | Teks lirik, bila sumber lirik tidak punya terjemahan |
+| Chat AI | Penyedia AI pilihanmu | Isi percakapan |
+| Cuaca | Open-Meteo | Nama kota di Setelan |
+| Cek pembaruan | GitHub | Hanya saat tombolnya diklik |
+
+Berkas `.lrc` milik sendiri tidak dikirim ke mana pun kecuali diizinkan per lagu.
+
+## Pengembangan
+
+Membutuhkan Rust stable dengan toolchain MSVC (`x86_64-pc-windows-msvc`).
 
 ```bash
 cd native
-cargo run -p noktah-native --release
+cargo run -p noktah-native --release    # jalankan
+cargo test --workspace                  # tes
+cargo build --release --target x86_64-pc-windows-msvc
 ```
 
-Jika toolchain default bukan MSVC, tentukan target secara eksplisit:
+Hasil build ada di `native/target/x86_64-pc-windows-msvc/release/`.
+
+Tampilan bisa diperiksa tanpa membuka aplikasi. Perintah berikut merender ulang gambar
+di README ini:
 
 ```bash
-cd native
-cargo run -p noktah-native --release --target x86_64-pc-windows-msvc
+NOKTAH_README_DIR=../../docs cargo test -p noktah-native readme_images_test
 ```
 
-Menjalankan pengujian:
-
-```bash
-cd native
-cargo test --workspace
-```
-
-## Membangun Rilis
-
-```bash
-cd native
-cargo build -p noktah-native --release --target x86_64-pc-windows-msvc
-```
-
-Hasil biner berada di `native/target/x86_64-pc-windows-msvc/release/`.
-
-## Struktur Repositori
+### Struktur repositori
 
 ```
-native/                  Workspace Cargo aplikasi utama
-  core/src/              Logika murni (tanpa GUI/Win32/jaringan)
-    lrc.rs lyrics.rs     Parser dan evaluasi pencocokan lirik
-    model.rs settings.rs Tipe model bersama dan manajemen setelan
-    format.rs i18n.rs    Format waktu/data dan kamus bahasa (ID/EN)
-    pill.rs reminders.rs Logika baris minimized dan penjadwalan
+native/
+  core/src/              Logika murni, tanpa GUI, Win32, atau jaringan
+    lrc.rs lyrics.rs translit.rs lyric_prefs.rs    Lirik dan romaji
+    calendar.rs reminders.rs                       Agenda dan pengingat
+    model.rs settings.rs theme_preset.rs tile.rs   Data, setelan, tema
+    format.rs i18n.rs pill.rs                      Format, bahasa (ID/EN), notch kecil
   app/src/
-    application/         Use cases dan trait ports (Clock, Network, Store, ...)
-    infrastructure/      Adapter sistem nyata: SMTC, Win32, DPAPI, Cuaca, AI, IPC
-    presentation/        Seluruh antarmuka egui
-      pages/             Halaman notch: home, music, focus, tasks, system, ask, agent, settings
-      shell/             Kerangka notch: animasi pill ↔ panel, gaze tracking, viewport
-      layout.rs style.rs theme.rs widgets.rs
-  hook/src/main.rs       Biner ringan penerus event Claude Code
-assets/icons/            Aset ikon SVG dan resource aplikasi
-docs/                    Dokumentasi teknis, screenshot, dan roadmap
+    application/         Use case dan trait ports
+    infrastructure/      SMTC, Win32, DPAPI, lirik, cuaca, AI, IPC, pembaruan
+    presentation/        Antarmuka egui
+      pages/             home, music, focus, tasks, system, ask, agent, settings
+      shell/             Animasi notch, jendela, dan sinkronisasi data
+      mini.rs            Isi notch kecil
+      mascot.rs          Noki
+  hook/src/main.rs       Biner noktah-hook
+assets/icons/            Ikon SVG
+docs/                    Gambar README, panduan distribusi, dan catatan gerak
+packaging/winget/        Pembuat dan pemeriksa manifes winget
 ```
-
-## Keamanan & Privasi
-
-- **100% Bebas Telemetri**: Tidak ada pelacak, tidak ada akun pengguna, dan tidak ada server penampung milik Noktah.
-- **Koneksi Jaringan Langsung**:
-  - Cuaca: `api.open-meteo.com` (tanpa API key).
-  - Lirik: Layanan lirik publik daring (di-cache lokal di `%APPDATA%\Noktah\lyrics`).
-  - AI: Langsung ke penyedia yang kamu konfigurasikan (Gemini, OpenAI, Groq, DeepSeek, dsb.).
-  - Kuota: Server lokal Antigravity di `127.0.0.1`.
-- **Enkripsi Kredensial**: API key AI diamankan melalui Windows DPAPI dan tidak disimpan dalam bentuk teks biasa.
 
 ## Lisensi
 
-Didistribusikan di bawah lisensi [MIT](LICENSE).
+[MIT](LICENSE)
