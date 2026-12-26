@@ -45,7 +45,7 @@ fn make_app(ctx: &egui::Context) -> Noktah {
         active: true,
         playing: true,
         title: "Judul Lagu Sangat Panjang Sekali".into(),
-        artist: "RADWIMPS".into(),
+        artist: "Noktah Demo".into(),
         position_ms: 30_000,
         duration_ms: 180_000,
         ..Default::default()
@@ -248,7 +248,7 @@ fn pil_mini_cpu_tampil_sebelum_ram_dan_artis_dielipsis() {
         .map(|(t, r, _)| (t.clone(), *r));
     if let Some((txt, r)) = artist_text {
         assert!(
-            txt == "RADWIMPS" || txt.ends_with("..."),
+            txt == "Noktah Demo" || txt.ends_with("..."),
             "artis harus utuh atau ber-elipsis, dapat '{txt}'"
         );
         let col_end = pill.left() + 20.0 + 38.0 + 175.0;

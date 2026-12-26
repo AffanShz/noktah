@@ -10,13 +10,13 @@ use eframe::egui::{self, pos2, vec2, Color32, Rect};
 use noktah_core::{lrc::LrcLine, model::*, Lang};
 use std::collections::HashMap;
 
-struct Tex {
+pub(crate) struct Tex {
     w: usize,
     h: usize,
     px: Vec<Color32>,
 }
 
-fn upd(t: &mut HashMap<egui::TextureId, Tex>, d: &egui::TexturesDelta) {
+pub(crate) fn upd(t: &mut HashMap<egui::TextureId, Tex>, d: &egui::TexturesDelta) {
     for (id, delta) in &d.set {
         let (w, h, px) = match &delta.image {
             egui::ImageData::Color(c) => (c.size[0], c.size[1], c.pixels.clone()),
@@ -48,7 +48,20 @@ fn raster(
     let Ok(dir) = std::env::var("NOKTAH_SNAP_DIR") else {
         return;
     };
-    let mut buf = vec![[70f32, 74.0, 84.0]; w * h];
+    let latar = vec![[70f32, 74.0, 84.0]; w * h];
+    raster_ke(&format!("{dir}/{name}.png"), latar, prims, tx, w, h, s);
+}
+
+/// Gambar primitif egui di atas `buf` lalu simpan sebagai PNG.
+pub(crate) fn raster_ke(
+    berkas: &str,
+    mut buf: Vec<[f32; 3]>,
+    prims: &[egui::ClippedPrimitive],
+    tx: &HashMap<egui::TextureId, Tex>,
+    w: usize,
+    h: usize,
+    s: f32,
+) {
     for p in prims {
         let egui::epaint::Primitive::Mesh(m) = &p.primitive else {
             continue;
@@ -169,7 +182,7 @@ fn raster(
         .flat_map(|p| p.map(|x| x.round() as u8))
         .collect();
     image::save_buffer(
-        format!("{dir}/{name}.png"),
+        berkas,
         &raw,
         w as u32,
         h as u32,
@@ -204,7 +217,7 @@ fn periksa_potongan(name: &str, shapes: &[egui::epaint::ClippedShape]) {
     }
 }
 
-fn base(ctx: &egui::Context) -> Noktah {
+pub(crate) fn base(ctx: &egui::Context) -> Noktah {
     let hover = crate::infrastructure::platform::Hover::new(false);
     let mut a = Noktah::new_for_test("snap".into(), hover, ctx);
     a.lang = Lang::Id;
@@ -213,8 +226,8 @@ fn base(ctx: &egui::Context) -> Noktah {
     a.settings.lyrics_romaji = true;
     a.media.active = true;
     a.media.playing = false;
-    a.media.title = "Tamamono".into();
-    a.media.artist = "RADWIMPS".into();
+    a.media.title = "Langkah Pagi".into();
+    a.media.artist = "Noktah Demo".into();
     a.media.duration_ms = 286_000;
     a.media.position_ms = 201_500;
     a.open.pos = 1.0;
@@ -227,25 +240,25 @@ fn base(ctx: &egui::Context) -> Noktah {
     a.lyrics_synced = true;
     a.lyrics_status = LyricsStatus::Found;
     a.lyrics = [
-        "今日も歌を歌って",
-        "遠い空を見上げた",
-        "いつか会えるその日まで",
-        "手を伸ばして歩いて",
-        "命を生きよう",
-        "君と生きよう",
-        "ありがとうと言えるように",
-        "また明日も笑おう",
+        "朝の光が窓に届く",
+        "小さな歩幅で歩き出す",
+        "風の音を聞きながら",
+        "今日の地図を広げよう",
+        "雨が降っても笑おう",
+        "急がなくてもいい",
+        "同じ空を見上げている",
+        "明日もここで会おう",
     ]
     .iter()
     .zip([
-        "kyou mo uta o utatte",
-        "tooi sora o miageta",
-        "itsuka aeru sono hi made",
-        "te o nobashite aruite",
-        "inochi o ikiyou",
-        "kun to ikiyou",
-        "arigatou to ieru you ni",
-        "mata ashita mo waraou",
+        "asa no hikari ga mado ni todoku",
+        "chiisana hohaba de arukidasu",
+        "kaze no oto o kikinagara",
+        "kyou no chizu o hirogeyou",
+        "ame ga futtemo waraou",
+        "isoganakute mo ii",
+        "onaji sora o miageteiru",
+        "ashita mo koko de aou",
     ])
     .enumerate()
     .map(|(i, (l, r))| {
@@ -274,7 +287,7 @@ fn base(ctx: &egui::Context) -> Noktah {
     ];
     a.todos[0].due_at = Some(chrono::Local::now().timestamp_millis() + 3_600_000);
     a.weather_now = Some(WeatherNow {
-        place: "Kota Tangerang Selatan".into(),
+        place: "Kota Administrasi Contoh".into(),
         temp_c: 31.0,
         feels_c: 36.0,
         humidity: 70,
@@ -614,7 +627,7 @@ fn z_mini2() {
     });
 }
 
-fn vis(ctx: &egui::Context, a: &Noktah) {
+pub(crate) fn vis(ctx: &egui::Context, a: &Noktah) {
     let th = a.theme;
     let _ = &th;
     let mut visuals = egui::Visuals::dark();
