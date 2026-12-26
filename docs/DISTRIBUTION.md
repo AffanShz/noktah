@@ -6,6 +6,8 @@ Dokumen ini menjelaskan cara memasang Noktah melalui `winget`, mendaftarkan `nok
 
 ## 1. Instalasi via `winget`
 
+> **Belum tersedia:** paket `AffanShz.Noktah` belum diajukan ke `microsoft/winget-pkgs`. Perintah di bagian ini baru berlaku setelah pengajuannya diterima.
+
 Noktah dikemas dalam format arsip `.zip` dengan tipe *nested portable installer* yang dipasang ke cakupan pengguna (*user scope*) secara bawaan (dan mendukung flag `--scope` secara dinamis di `winget`, tanpa perlu mendeklarasikan `Scope` di manifest) sehingga tidak membutuhkan hak administrator:
 
 ```powershell
