@@ -113,7 +113,7 @@ impl Noktah {
                         inner,
                         egui::TextEdit::singleline(&mut self.api_key_input)
                             .password(true)
-                            .hint_text("sk-…")
+                            .hint_text(widgets::hint("sk-…", &theme))
                             .desired_width(inner.width())
                             .frame(false)
                             .vertical_align(egui::Align::Center),
@@ -165,43 +165,33 @@ impl Noktah {
         let lbl_summarize = self.tr("ai.quick_summarize").to_string();
         let lbl_explain = self.tr("ai.quick_explain").to_string();
         let lbl_clear = self.tr("ai.quick_clear").to_string();
+        let lbl_empty_title = self.tr("ai.empty_title").to_string();
+        let lbl_empty_desc = self.tr("ai.empty_desc").to_string();
+        let lbl_copy = self.tr("ai.copy").to_string();
+        let lbl_placeholder = self.tr("ai.placeholder").to_string();
+        let is_empty = self.chat.is_empty();
 
         egui::ScrollArea::vertical()
             .id_salt("ask_chat")
             .max_height(list_h)
+            .min_scrolled_height(0.0)
             .auto_shrink([false, false])
-            .stick_to_bottom(true)
+            .stick_to_bottom(!is_empty)
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(ui, |ui| {
                 ui.set_width(area.width());
                 ui.spacing_mut().item_spacing.y = style::S1;
 
-                if !self.ai_busy {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(style::S1, style::S1);
-                        if widgets::chip_button(ui, &lbl_translate, false, &theme) {
-                            quick_action = Some(QuickAction::Translate);
-                        }
-                        if widgets::chip_button(ui, &lbl_summarize, false, &theme) {
-                            quick_action = Some(QuickAction::Summarize);
-                        }
-                        if widgets::chip_button(ui, &lbl_explain, false, &theme) {
-                            quick_action = Some(QuickAction::Explain);
-                        }
-                        if !self.chat.is_empty() && widgets::chip_button(ui, &lbl_clear, false, &theme) {
-                            quick_action = Some(QuickAction::Clear);
-                        }
-                    });
-                }
-
-                if self.chat.is_empty() {
-                    // `.askbody` + `.spk`: lencana aksen, judul, keterangan.
-                    ui.add_space(style::S1);
-                    ui.vertical_centered(|ui| {
-                        let (badge, _) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), Sense::hover());
+                if is_empty {
+                    // Keadaan kosong ringkas: satu baris badge + judul + keterangan
+                    // lalu chip aksi cepat, seluruhnya muat tanpa gulir.
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = style::S2;
+                        let (badge, _) =
+                            ui.allocate_exact_size(egui::vec2(22.0, 22.0), Sense::hover());
                         ui.painter().rect_filled(
                             badge,
-                            Rounding::same(8.0),
+                            Rounding::same(style::R_SMALL),
                             Color32::from_rgba_unmultiplied(
                                 theme.accent.r(),
                                 theme.accent.g(),
@@ -216,14 +206,52 @@ impl Noktah {
                             theme.on_accent,
                             1.5,
                         );
-                        ui.add_space(style::S1);
-                        ui.label(style::title("Ask anything", theme.ink));
-                        ui.label(style::cap(
-                            "Uses your own key. Nothing leaves this machine but the request.",
-                            theme.dim,
-                        ));
+                        let title_resp = ui.label(style::title(&lbl_empty_title, theme.ink));
+                        let rem_w = (area.right() - title_resp.rect.right() - style::S2).max(0.0);
+                        let desc = widgets::ellipsis_sized(
+                            ui,
+                            &lbl_empty_desc,
+                            rem_w,
+                            style::T_CAPTION,
+                        );
+                        if !desc.is_empty() {
+                            ui.label(style::cap(desc, theme.dim));
+                        }
                     });
+
+                    if !self.ai_busy {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(style::S1, style::S1);
+                            if widgets::chip_button(ui, &lbl_translate, false, &theme) {
+                                quick_action = Some(QuickAction::Translate);
+                            }
+                            if widgets::chip_button(ui, &lbl_summarize, false, &theme) {
+                                quick_action = Some(QuickAction::Summarize);
+                            }
+                            if widgets::chip_button(ui, &lbl_explain, false, &theme) {
+                                quick_action = Some(QuickAction::Explain);
+                            }
+                        });
+                    }
                     return;
+                }
+
+                if !self.ai_busy {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(style::S1, style::S1);
+                        if widgets::chip_button(ui, &lbl_translate, false, &theme) {
+                            quick_action = Some(QuickAction::Translate);
+                        }
+                        if widgets::chip_button(ui, &lbl_summarize, false, &theme) {
+                            quick_action = Some(QuickAction::Summarize);
+                        }
+                        if widgets::chip_button(ui, &lbl_explain, false, &theme) {
+                            quick_action = Some(QuickAction::Explain);
+                        }
+                        if widgets::chip_button(ui, &lbl_clear, false, &theme) {
+                            quick_action = Some(QuickAction::Clear);
+                        }
+                    });
                 }
 
                 let mut salin: Option<String> = None;
@@ -250,6 +278,7 @@ impl Noktah {
                     let bub_h = galley.size().y + 14.0;
 
                     let row_resp = ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = style::S2;
                         if dari_saya {
                             let gap = (area.width() - bub_w).max(0.0);
                             ui.add_space(gap);
@@ -275,7 +304,7 @@ impl Noktah {
                                 Rect::from_min_size(r.min, egui::vec2(area.width(), bub_h)),
                             )
                         {
-                            if widgets::chip_button(ui, "Copy", false, &theme) {
+                            if widgets::chip_button(ui, &lbl_copy, false, &theme) {
                                 salin = Some(m.content.clone());
                             }
                         }
@@ -341,14 +370,15 @@ impl Noktah {
             );
 
             let inner = Rect::from_min_max(
-                egui::pos2(rect.left() + 16.0, rect.top() + 8.0),
-                egui::pos2(rect.right() - 16.0, rect.bottom() - 8.0),
+                egui::pos2(rect.left() + 16.0, rect.top() + style::S1),
+                egui::pos2(rect.right() - 16.0, rect.bottom() - style::S1),
             );
             let resp = ui.put(
                 inner,
                 egui::TextEdit::singleline(&mut self.chat_input)
-                    .hint_text("Ask anything…")
+                    .hint_text(widgets::hint(&lbl_placeholder, &theme))
                     .desired_width(inner.width())
+                    .min_size(inner.size())
                     .frame(false)
                     .vertical_align(egui::Align::Center),
             );

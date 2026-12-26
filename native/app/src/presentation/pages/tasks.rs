@@ -143,12 +143,14 @@ impl Noktah {
         ];
 
         let mut cursor_x = right_edge;
+        let mut leftmost_chip = right_edge;
         for (c_idx, (label, snooze_min, fg, bg, bg_hov)) in chips.into_iter().enumerate() {
             let w = chip_width(ui, label);
             let rect = Rect::from_min_size(
                 egui::pos2(cursor_x - w, row_rect.center().y - chip_h / 2.0),
                 egui::vec2(w, chip_h),
             );
+            leftmost_chip = rect.left();
             let clicked = compact_chip(
                 ui,
                 Id::new(id_prefix).with((row_idx, c_idx)),
@@ -166,7 +168,7 @@ impl Noktah {
             }
             cursor_x -= w + gap;
         }
-        cursor_x
+        leftmost_chip - style::S2
     }
 
     /// Halaman 2: Todo / Tasks Page.
@@ -209,41 +211,52 @@ impl Noktah {
         let mut copy_notes = false;
         let has_notes = !self.scratchpad.content.trim().is_empty();
 
+        let header_title_max_w = (area.width() * 0.45 - style::S2).max(20.0);
+        let header_title =
+            widgets::ellipsis_sized(ui, &header_title, header_title_max_w, style::T_MICRO);
+        let current_view = self.tasks_view;
+
         let _header_h = widgets::page_header(ui, &header_title, &theme, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                match next_view {
-                    TasksView::Tasks => {
-                        let teks = if self.todos.is_empty() {
-                            String::new()
-                        } else if open_count > 0 {
-                            format!("{open_count} {lbl_left}")
-                        } else {
-                            lbl_all_done.clone()
-                        };
-                        if !teks.is_empty() {
-                            ui.label(style::cap(teks, theme.dim));
-                            ui.add_space(4.0);
+            // `page_header` memakai layout `right_to_left`, jadi tambahkan dari
+            // kanan ke kiri agar urutan visual: jumlah tersisa/Salin, Tugas, Riwayat, Catatan.
+            ui.spacing_mut().item_spacing.x = style::S1;
+            if widgets::header_chip(ui, &lbl_notes, current_view == TasksView::Notes, &theme) {
+                next_view = TasksView::Notes;
+            }
+            if widgets::header_chip(ui, &lbl_history, current_view == TasksView::History, &theme) {
+                next_view = TasksView::History;
+            }
+            if widgets::header_chip(ui, &lbl_tasks, current_view == TasksView::Tasks, &theme) {
+                next_view = TasksView::Tasks;
+            }
+            match current_view {
+                TasksView::Tasks => {
+                    let teks = if self.todos.is_empty() {
+                        String::new()
+                    } else if open_count > 0 {
+                        format!("{open_count} {lbl_left}")
+                    } else {
+                        lbl_all_done.clone()
+                    };
+                    if !teks.is_empty() {
+                        ui.add_space(style::S1);
+                        let max_w = ui.available_width().max(0.0);
+                        let disp = widgets::ellipsis_sized(ui, &teks, max_w, style::T_CAPTION);
+                        if !disp.is_empty() {
+                            ui.label(style::cap(disp, theme.dim));
                         }
                     }
-                    TasksView::History => {}
-                    TasksView::Notes => {
-                        if has_notes && widgets::chip_button(ui, &lbl_copy, false, &theme) {
+                }
+                TasksView::History => {}
+                TasksView::Notes => {
+                    if has_notes {
+                        ui.add_space(style::S1);
+                        if widgets::header_chip(ui, &lbl_copy, false, &theme) {
                             copy_notes = true;
                         }
                     }
                 }
-                if widgets::chip_button(ui, &lbl_tasks, next_view == TasksView::Tasks, &theme) {
-                    next_view = TasksView::Tasks;
-                }
-                if widgets::chip_button(ui, &lbl_history, next_view == TasksView::History, &theme)
-                {
-                    next_view = TasksView::History;
-                }
-                if widgets::chip_button(ui, &lbl_notes, next_view == TasksView::Notes, &theme) {
-                    next_view = TasksView::Notes;
-                }
-            });
+            }
         });
 
         self.tasks_view = next_view;
@@ -279,7 +292,7 @@ impl Noktah {
                             let resp = ui.add(
                                 egui::TextEdit::multiline(&mut self.scratchpad.content)
                                     .id_salt("tasks_scratchpad_input")
-                                    .hint_text(hint)
+                                    .hint_text(widgets::hint(hint, &theme))
                                     .desired_width((area.width() - 20.0).max(60.0))
                                     .desired_rows(4)
                                     .font(egui::FontId::proportional(style::T_BODY))
@@ -337,7 +350,7 @@ impl Noktah {
         let text_resp = ui.put(
             inner,
             egui::TextEdit::singleline(&mut self.todo_input)
-                .hint_text(hint)
+                .hint_text(widgets::hint(hint, &theme))
                 .desired_width(inner.width())
                 .frame(false)
                 .vertical_align(egui::Align::Center),
@@ -370,9 +383,10 @@ impl Noktah {
             ui.add_space(style::S1);
         }
 
-        // ---- Daftar (`.tlist li` 30 px, garis bawah 0.5) ----
+        // ---- Daftar (`.tlist li` 26 px, garis bawah 0.5) ----
         let list_h = (area.bottom() - ui.cursor().top()).max(0.0);
-        let row_h = 30.0;
+        // 26 px: dua baris muat utuh di sisa tinggi 54 px, sama dengan Riwayat.
+        let row_h = 26.0;
         let check_d = 18.0;
         let delete_d = 24.0;
         let lbl_empty_title = self.tr("tasks.empty_title").to_string();
@@ -631,20 +645,25 @@ impl Noktah {
                 // Baris ringkasan & tombol hapus riwayat (tidak pernah menghapus tugas).
                 let (top_rect, _) =
                     ui.allocate_exact_size(egui::vec2(area.width(), 24.0), Sense::hover());
-                if pending_count > 0 {
-                    ui.painter().text(
-                        egui::pos2(top_rect.left() + 2.0, top_rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        format!("{pending_count} {lbl_dnd_summary}"),
-                        style::caption(),
-                        theme.accent,
-                    );
-                }
                 let clear_w = chip_width(ui, &lbl_clear) + 6.0;
                 let clear_rect = Rect::from_min_size(
                     egui::pos2(top_rect.right() - clear_w, top_rect.center().y - 9.0),
                     egui::vec2(clear_w, 18.0),
                 );
+                if pending_count > 0 {
+                    let summary_left = top_rect.left() + 2.0;
+                    let summary_max_w = (clear_rect.left() - style::S2 - summary_left).max(0.0);
+                    let summary_raw = format!("{pending_count} {lbl_dnd_summary}");
+                    let summary =
+                        widgets::ellipsis_sized(ui, &summary_raw, summary_max_w, style::T_CAPTION);
+                    ui.painter().text(
+                        egui::pos2(summary_left, top_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        summary,
+                        style::caption(),
+                        theme.accent,
+                    );
+                }
                 if compact_chip(
                     ui,
                     Id::new("history_clear_btn"),

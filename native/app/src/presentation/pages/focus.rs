@@ -24,30 +24,6 @@ fn format_focus_duration(secs: u64) -> String {
     }
 }
 
-fn compact_header_chip(
-    ui: &mut egui::Ui,
-    label: &str,
-    active: bool,
-    theme: &crate::presentation::theme::Theme,
-) -> bool {
-    let text = egui::RichText::new(label)
-        .size(style::T_MICRO)
-        .color(if active { theme.ink } else { theme.dim });
-    let fill = if active {
-        Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), 85)
-    } else {
-        Color32::from_white_alpha(18)
-    };
-    ui.add(
-        egui::Button::new(text)
-            .fill(fill)
-            .stroke(egui::Stroke::NONE)
-            .rounding(Rounding::same(style::R_SMALL))
-            .min_size(egui::vec2(34.0, 16.0)),
-    )
-    .clicked()
-}
-
 fn compact_link_chip(
     ui: &mut egui::Ui,
     label: &str,
@@ -116,10 +92,10 @@ impl Noktah {
 
         let header_h = widgets::page_header(ui, self.tr("focus.header"), &theme, |ui| {
             ui.spacing_mut().item_spacing.x = style::S1;
-            if compact_header_chip(ui, self.tr("focus.tab_recap"), self.focus_recap_mode, &theme) {
+            if widgets::header_chip(ui, self.tr("focus.tab_recap"), self.focus_recap_mode, &theme) {
                 self.focus_recap_mode = true;
             }
-            if compact_header_chip(ui, self.tr("focus.tab_timer"), !self.focus_recap_mode, &theme) {
+            if widgets::header_chip(ui, self.tr("focus.tab_timer"), !self.focus_recap_mode, &theme) {
                 self.focus_recap_mode = false;
             }
             ui.add_space(style::S1);
@@ -161,9 +137,15 @@ impl Noktah {
 
             widgets::progress_ring(ui, ring, frac, ring_color, &theme, |ui| {
                 let sisa = format!("{:02}:{:02}", rem / 60, rem % 60);
+                let base_size = (ring * 0.235).max(17.0);
+                let size = if rem / 60 >= 100 {
+                    (base_size * 0.78).max(12.0)
+                } else {
+                    base_size
+                };
                 ui.label(
                     egui::RichText::new(sisa)
-                        .size((ring * 0.235).max(17.0))
+                        .size(size)
                         .strong()
                         .monospace()
                         .color(theme.ink),
@@ -384,7 +366,6 @@ impl Noktah {
                                         if widgets::pill_button(ui, label, true, &theme) {
                                             self.toggle_pomodoro_run();
                                         }
-                                        ui.add_space(style::S2);
                                         if widgets::pill_button(
                                             ui,
                                             self.tr("focus.reset"),
@@ -416,19 +397,20 @@ impl Noktah {
                 const GAP: f32 = 4.0;
                 const DESIRED_OUTER_W: f32 = 194.0;
 
+                let popup_top = area.top() + header_h;
                 let left_space = (anchor.left() - GAP - (area.left() + POPUP_STROKE)).max(0.0);
                 let right_space = ((area.right() - POPUP_STROKE) - (anchor.right() + GAP)).max(0.0);
                 let (popup_x, popup_y, outer_w, max_bottom) = if right_space >= DESIRED_OUTER_W {
                     (
                         anchor.right() + GAP,
-                        area.top() + POPUP_STROKE,
+                        popup_top,
                         DESIRED_OUTER_W,
                         area.bottom() - POPUP_STROKE,
                     )
                 } else if left_space >= DESIRED_OUTER_W {
                     (
                         anchor.left() - GAP - DESIRED_OUTER_W,
-                        area.top() + POPUP_STROKE,
+                        popup_top,
                         DESIRED_OUTER_W,
                         area.bottom() - POPUP_STROKE,
                     )
@@ -437,7 +419,7 @@ impl Noktah {
                         let w = left_space.min(DESIRED_OUTER_W);
                         (
                             anchor.left() - GAP - w,
-                            area.top() + POPUP_STROKE,
+                            popup_top,
                             w,
                             area.bottom() - POPUP_STROKE,
                         )
@@ -445,7 +427,7 @@ impl Noktah {
                         let w = right_space.min(DESIRED_OUTER_W);
                         (
                             anchor.right() + GAP,
-                            area.top() + POPUP_STROKE,
+                            popup_top,
                             w,
                             area.bottom() - POPUP_STROKE,
                         )
@@ -456,11 +438,11 @@ impl Noktah {
                         area.left() + POPUP_STROKE,
                         (area.right() - w - POPUP_STROKE).max(area.left() + POPUP_STROKE),
                     );
-                    let above_space = (anchor.top() - GAP - (area.top() + POPUP_STROKE)).max(0.0);
+                    let above_space = (anchor.top() - GAP - popup_top).max(0.0);
                     let below_space =
                         ((area.bottom() - POPUP_STROKE) - (anchor.bottom() + GAP)).max(0.0);
                     if above_space >= below_space {
-                        (x, area.top() + POPUP_STROKE, w, anchor.top() - GAP)
+                        (x, popup_top, w, anchor.top() - GAP)
                     } else {
                         (x, anchor.bottom() + GAP, w, area.bottom() - POPUP_STROKE)
                     }

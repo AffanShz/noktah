@@ -121,9 +121,18 @@ impl Noktah {
     }
 
     /// Apakah baris minimized sedang menampilkan mode musik (bukan mode idle).
+    ///
+    /// Tanpa lirik, mode musik hanya menggambar sampul dan equalizer. Bila
+    /// keduanya dimatikan, yang tersisa cuma pill kosong dengan maskot kecil,
+    /// jadi pill kembali ke tampilan idle (Noki, jam atau status agent).
     pub(crate) fn show_media_in_mini(&self) -> bool {
-        self.settings
-            .show_media_in_mini(self.media.active, self.mini_media_playing())
+        let s = &self.settings;
+        if !s.show_media_in_mini(self.media.active, self.mini_media_playing()) {
+            return false;
+        }
+        let ada_lirik = s.mini_lyrics && self.has_lyrics();
+        let intip = self.peek_until.is_some_and(|t| Instant::now() < t);
+        ada_lirik || s.mini_art || s.mini_wave || intip
     }
 
     /// Selisih waktu sampai repaint berikutnya yang berguna.
@@ -174,6 +183,8 @@ impl Noktah {
             || !self.dock_open.settled()
             || !self.lyrics_anim.settled()
             || !self.lyrics_full_anim.settled()
+            || !self.page_slide.settled()
+            || !self.nav_bar_pos.settled()
             || self.lyric_line_animating()
         {
             return Duration::ZERO;
@@ -245,7 +256,12 @@ impl Noktah {
                 };
             }
             if !self.reduce_motion {
-                if self.mascot.is_sleeping {
+                // Lirik panjang yang sedang berjalan tidak boleh tersendat karena
+                // maskot tertidur.
+                let lirik_jalan = self.media.playing
+                    && self.settings.mini_lyrics
+                    && self.has_lyrics();
+                if self.mascot.is_sleeping && !lirik_jalan {
                     return Duration::from_millis(500);
                 }
                 return Duration::from_millis(32); // 30fps untuk breathing & gaze tracking mascot
@@ -291,7 +307,7 @@ impl Noktah {
         if self.media.active
             && self.media.playing
             && self.settings.mini_lyrics
-            && !self.lyrics.is_empty()
+            && self.has_lyrics()
         {
             return Duration::from_millis(16);
         }
@@ -874,6 +890,8 @@ impl Noktah {
             self.dock_open.snap();
             self.lyrics_anim.snap();
             self.lyrics_full_anim.snap();
+            self.page_slide.snap();
+            self.nav_bar_pos.snap();
             self.mascot.squish.snap();
         } else {
             self.open.step(anim_dt);
@@ -883,6 +901,8 @@ impl Noktah {
             self.dock_open.step(anim_dt);
             self.lyrics_anim.step(anim_dt);
             self.lyrics_full_anim.step(anim_dt);
+            self.page_slide.step(anim_dt);
+            self.nav_bar_pos.step(anim_dt);
         }
 
         // Bentuk yang BENAR-BENAR digambar frame ini. Region jendela dan uji
@@ -989,6 +1009,8 @@ impl Noktah {
             || !self.dock_open.settled()
             || !self.lyrics_anim.settled()
             || !self.lyrics_full_anim.settled()
+            || !self.page_slide.settled()
+            || !self.nav_bar_pos.settled()
             || !self.mascot.squish.settled()
             || !matches!(
                 self.notch_drag,

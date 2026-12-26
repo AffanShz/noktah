@@ -28,36 +28,20 @@ impl Noktah {
 
         let header_h = widgets::page_header(ui, "SYSTEM", &theme, |ui| {
             if show_switcher {
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = style::S1;
-                    let pad_x = ui.spacing().button_padding.x * 2.0;
-                    let chip_w = |text: &str| {
-                        ui.painter()
-                            .layout_no_wrap(text.to_owned(), style::body(), theme.ink)
-                            .size()
-                            .x
-                            + pad_x
-                    };
-                    let mut total_w = chip_w(&lbl_metrics) + style::S1 + chip_w(&lbl_tiles);
-                    if self.system_tiles_mode {
-                        total_w += style::S1 + chip_w(&lbl_clear);
+                // `page_header` memakai layout `right_to_left`, jadi tambahkan
+                // dari kanan ke kiri agar urutan visual tetap: System, Tiles, Clear.
+                ui.spacing_mut().item_spacing.x = style::S1;
+                if self.system_tiles_mode {
+                    if widgets::header_chip(ui, &lbl_clear, false, &theme) {
+                        clear_tiles = true;
                     }
-                    let leading = (ui.available_width() - total_w).max(0.0);
-                    if leading > 0.0 {
-                        ui.add_space(leading);
-                    }
-                    if widgets::chip_button(ui, &lbl_metrics, !self.system_tiles_mode, &theme) {
-                        new_tiles_mode = false;
-                    }
-                    if widgets::chip_button(ui, &lbl_tiles, self.system_tiles_mode, &theme) {
-                        new_tiles_mode = true;
-                    }
-                    if self.system_tiles_mode {
-                        if widgets::chip_button(ui, &lbl_clear, false, &theme) {
-                            clear_tiles = true;
-                        }
-                    }
-                });
+                }
+                if widgets::header_chip(ui, &lbl_tiles, self.system_tiles_mode, &theme) {
+                    new_tiles_mode = true;
+                }
+                if widgets::header_chip(ui, &lbl_metrics, !self.system_tiles_mode, &theme) {
+                    new_tiles_mode = false;
+                }
             }
         });
 
@@ -76,69 +60,80 @@ impl Noktah {
             let n = self.custom_tiles.len();
 
             let draw_tile = |ui: &mut egui::Ui, tile: &noktah_core::CustomTile, card_rect: Rect, id_out: &mut Option<String>| {
-                let pad = 8.0;
+                let pad_x = style::CARD_PAD;
+                let pad_y = style::S2;
+                let inner_w = (card_rect.width() - pad_x * 2.0).max(20.0);
                 ui.painter().rect_filled(card_rect, Rounding::same(style::R_CARD), theme.surface);
-
-                let dot_r = 3.0;
-                let dot_pos = egui::pos2(card_rect.left() + pad + dot_r, card_rect.top() + pad + dot_r + 1.0);
-                let tone_col = crate::presentation::mini::tone_color(tile.tone, &theme);
-                ui.painter().circle_filled(dot_pos, dot_r, tone_col);
+                let tile_painter = ui.painter().with_clip_rect(card_rect);
 
                 let close_size = egui::vec2(14.0, 14.0);
                 let close_rect = Rect::from_min_size(
-                    egui::pos2(card_rect.right() - pad - close_size.x, card_rect.top() + pad - 2.0),
+                    egui::pos2(card_rect.right() - pad_x - close_size.x, card_rect.top() + pad_y - 1.0),
                     close_size,
                 );
                 let close_id = ui.id().with(("tile_close", &tile.id));
                 let close_resp = ui.interact(close_rect, close_id, Sense::click());
                 let close_col = if close_resp.hovered() { theme.ink } else { theme.faint };
-                ui.painter().text(
+                tile_painter.text(
                     close_rect.center(),
                     egui::Align2::CENTER_CENTER,
                     "×",
-                    egui::FontId::proportional(12.0),
+                    egui::FontId::proportional(style::T_SUBTITLE),
                     close_col,
                 );
                 if close_resp.clicked() {
                     *id_out = Some(tile.id.clone());
                 }
 
-                let title_left = dot_pos.x + dot_r + 5.0;
-                let title_rect = Rect::from_min_max(
-                    egui::pos2(title_left, card_rect.top() + pad - 1.0),
-                    egui::pos2(close_rect.left() - 2.0, card_rect.top() + pad + 13.0),
-                );
-                let title_galley = ui.painter().layout_no_wrap(tile.title.clone(), style::caption(), theme.dim);
-                ui.painter().with_clip_rect(title_rect).galley(title_rect.min, title_galley, theme.dim);
+                let dot_r = 3.0;
+                let dot_x = card_rect.left() + pad_x + dot_r;
+                let title_left = dot_x + dot_r + style::S1;
+                let title_max_w = (close_rect.left() - style::S1 - title_left).max(0.0);
+                let title_disp = widgets::ellipsis_sized(ui, &tile.title, title_max_w, style::T_CAPTION);
+                let title_galley = tile_painter.layout_no_wrap(title_disp, style::caption(), theme.dim);
+                let title_h = title_galley.size().y;
+                let title_y = card_rect.top() + pad_y;
+                let tone_col = crate::presentation::mini::tone_color(tile.tone, &theme);
+                tile_painter.circle_filled(egui::pos2(dot_x, title_y + title_h * 0.5), dot_r, tone_col);
+                tile_painter.galley(egui::pos2(title_left, title_y), title_galley, theme.dim);
 
-                let val_font = egui::FontId::proportional(if tile.value.chars().count() > 10 { 14.0 } else { 16.5 });
-                let val_rect = Rect::from_min_max(
-                    egui::pos2(card_rect.left() + pad, card_rect.top() + pad + 14.0),
-                    egui::pos2(card_rect.right() - pad, card_rect.bottom() - pad - 12.0),
-                );
-                let val_galley = ui.painter().layout_no_wrap(tile.value.clone(), val_font.clone(), tone_col);
-                ui.painter().with_clip_rect(val_rect).galley(val_rect.min, val_galley, tone_col);
-
-                if let Some(p) = tile.progress {
+                let bottom_top = if let Some(p) = tile.progress {
                     let bar_h = 2.0;
                     let bar_rect = Rect::from_min_size(
-                        egui::pos2(card_rect.left() + pad, card_rect.bottom() - pad - bar_h),
-                        egui::vec2(card_rect.width() - pad * 2.0, bar_h),
+                        egui::pos2(card_rect.left() + pad_x, card_rect.bottom() - pad_y - bar_h),
+                        egui::vec2(inner_w, bar_h),
                     );
-                    ui.painter().rect_filled(bar_rect, Rounding::same(1.0), theme.fill2);
+                    tile_painter.rect_filled(bar_rect, Rounding::same(1.0), theme.fill2);
                     let fill_w = (bar_rect.width() * p.clamp(0.0, 1.0)).max(0.0);
                     if fill_w > 0.0 {
                         let fill_rect = Rect::from_min_size(bar_rect.min, egui::vec2(fill_w, bar_h));
-                        ui.painter().rect_filled(fill_rect, Rounding::same(1.0), tone_col);
+                        tile_painter.rect_filled(fill_rect, Rounding::same(1.0), tone_col);
                     }
+                    bar_rect.top() - 2.0
                 } else if let Some(sub) = &tile.subtitle {
-                    let sub_rect = Rect::from_min_max(
-                        egui::pos2(card_rect.left() + pad, card_rect.bottom() - pad - 12.0),
-                        egui::pos2(card_rect.right() - pad, card_rect.bottom() - pad + 1.0),
-                    );
-                    let sub_galley = ui.painter().layout_no_wrap(sub.clone(), style::caption(), theme.faint);
-                    ui.painter().with_clip_rect(sub_rect).galley(sub_rect.min, sub_galley, theme.faint);
-                }
+                    let sub_disp = widgets::ellipsis_sized(ui, sub, inner_w, style::T_CAPTION);
+                    let sub_galley = tile_painter.layout_no_wrap(sub_disp, style::caption(), theme.faint);
+                    let sub_y = card_rect.bottom() - pad_y - sub_galley.size().y;
+                    tile_painter.galley(egui::pos2(card_rect.left() + pad_x, sub_y), sub_galley, theme.faint);
+                    sub_y
+                } else {
+                    card_rect.bottom() - pad_y
+                };
+
+                let val_size = if tile.value.chars().count() > 10 {
+                    style::T_TITLE
+                } else {
+                    style::T_TITLE_LG
+                };
+                let val_disp = widgets::ellipsis_sized(ui, &tile.value, inner_w, val_size);
+                let val_galley = tile_painter.layout_no_wrap(
+                    val_disp,
+                    egui::FontId::proportional(val_size),
+                    tone_col,
+                );
+                let band_top = title_y + title_h;
+                let val_y = band_top + ((bottom_top - band_top - val_galley.size().y) * 0.5).max(0.0);
+                tile_painter.galley(egui::pos2(card_rect.left() + pad_x, val_y), val_galley, tone_col);
             };
 
             let tiles: Vec<noktah_core::CustomTile> = self.custom_tiles.items().to_vec();
@@ -205,48 +200,71 @@ impl Noktah {
                     .rect_filled(wx_rect, Rounding::same(style::R_CARD), theme.surface);
 
                 if let Some(cuaca) = &self.weather_now {
-                    let pad = 10.0;
-                    let left = wx_rect.left() + pad;
+                    let pad_x = style::CARD_PAD;
+                    let pad_y = style::S2;
+                    let left = wx_rect.left() + pad_x;
+                    let inner_w = (wx_rect.width() - pad_x * 2.0).max(20.0);
+                    let wx_painter = ui.painter().with_clip_rect(wx_rect);
 
-                    // Ikon kondisi, warna aksen (`.wx .row1`).
+                    let icon_sz: f32 = 18.0;
+                    let temp_galley = wx_painter.layout_no_wrap(
+                        format!("{:.0}°", cuaca.temp_c),
+                        egui::FontId::proportional(18.0),
+                        theme.ink,
+                    );
+                    let row1_h = icon_sz.max(temp_galley.size().y);
+                    let row1_top = wx_rect.top() + pad_y;
+                    let row1_cy = row1_top + row1_h * 0.5;
+
+                    // Ikon kondisi sejajar tengah vertikal dengan suhu (`.wx .row1`).
                     widgets::glyph(
-                        ui.painter(),
+                        &wx_painter,
                         crate::infrastructure::weather::icon_for(cuaca.code, cuaca.is_day),
-                        Rect::from_min_size(
-                            egui::pos2(left, wx_rect.top() + 8.0),
-                            egui::vec2(18.0, 18.0),
+                        Rect::from_center_size(
+                            egui::pos2(left + icon_sz * 0.5, row1_cy),
+                            egui::vec2(icon_sz, icon_sz),
                         ),
                         theme.accent,
                         1.5,
                     );
 
-                    // Suhu (`.temp`), di samping ikon.
-                    ui.painter().text(
-                        egui::pos2(left + 24.0, wx_rect.top() + 6.0),
-                        egui::Align2::LEFT_TOP,
-                        format!("{:.0}°", cuaca.temp_c),
-                        egui::FontId::proportional(style::T_STAT),
+                    wx_painter.galley(
+                        egui::pos2(left + icon_sz + style::S1, row1_cy - temp_galley.size().y * 0.5),
+                        temp_galley,
                         theme.ink,
                     );
 
-                    let wx_painter = ui.painter().with_clip_rect(wx_rect);
-                    // Kondisi 12 px (`.cond`).
-                    wx_painter.text(
-                        egui::pos2(left, wx_rect.top() + 32.0),
-                        egui::Align2::LEFT_TOP,
+                    // Kondisi & kota dielipsis dengan padding bawah >= pad_y (8 px).
+                    let cond_text = widgets::ellipsis_sized(
+                        ui,
                         crate::infrastructure::weather::label(cuaca.code),
+                        inner_w,
+                        style::T_SUBTITLE,
+                    );
+                    let cond_galley = wx_painter.layout_no_wrap(
+                        cond_text,
                         egui::FontId::proportional(style::T_SUBTITLE),
                         theme.ink,
                     );
-
-                    // Detail tempat di dasar kartu
-                    wx_painter.text(
-                        egui::pos2(left, wx_rect.top() + 48.0),
-                        egui::Align2::LEFT_TOP,
+                    let place_text = widgets::ellipsis_sized(
+                        ui,
                         &cuaca.place,
+                        inner_w,
+                        style::T_CAPTION,
+                    );
+                    let place_galley = wx_painter.layout_no_wrap(
+                        place_text,
                         style::caption(),
                         theme.dim,
                     );
+
+                    let place_y = wx_rect.bottom() - pad_y - place_galley.size().y;
+                    let row1_bottom = row1_top + row1_h;
+                    let extra = (place_y - (row1_bottom + cond_galley.size().y)).max(0.0);
+                    let cond_y = (row1_bottom + extra * 0.5).min(place_y - cond_galley.size().y);
+
+                    wx_painter.galley(egui::pos2(left, cond_y), cond_galley, theme.ink);
+                    wx_painter.galley(egui::pos2(left, place_y), place_galley, theme.dim);
                 } else {
                     ui.painter().text(
                         wx_rect.center(),

@@ -153,6 +153,22 @@ pub struct Noktah {
     pub album_accent: Option<egui::Color32>,
     pub scrubber_expand: Spring,
     pub lyrics_anim: Spring,
+    /// Halaman yang terakhir digambar; beda dengan `current_page` = baru berganti.
+    pub(crate) page_shown: Option<NotchPage>,
+    /// Halaman yang sedang bergeser keluar, dengan arah geser (+1 = halaman
+    /// baru datang dari kanan).
+    pub(crate) page_leaving: Option<(NotchPage, f32)>,
+    /// Arah paksa untuk pergantian berikutnya (chevron yang memutar dari
+    /// halaman terakhir ke pertama tetap bergeser searah tombolnya).
+    pub(crate) page_dir_hint: Option<f32>,
+    /// Simpangan halaman aktif dari tempatnya, dalam satuan lebar halaman.
+    pub(crate) page_slide: Spring,
+    /// Posisi garis penanda navbar, dalam satuan indeks tab.
+    pub(crate) nav_bar_pos: Spring,
+    /// Detik berjalan di dalam baris lirik aktif, untuk menggulir lirik panjang
+    /// di baris minimized. Maju per frame supaya koreksi posisi SMTC yang kecil
+    /// tidak membuat teks tersendat.
+    pub(crate) mini_lyric_clock: f32,
     /// 0 = pemutar + lirik, 1 = lirik memenuhi halaman Musik.
     pub lyrics_full_anim: Spring,
     /// Lebar baris minimized ikut dianimasikan: saat lagu mulai diputar
@@ -260,6 +276,17 @@ pub enum NotchPage {
 }
 
 impl NotchPage {
+    /// Semua halaman dalam urutan enum (bukan urutan navbar yang bisa diatur).
+    pub(crate) const ALL: [NotchPage; 7] = [
+        NotchPage::Home,
+        NotchPage::Music,
+        NotchPage::Pomodoro,
+        NotchPage::Tasks,
+        NotchPage::System,
+        NotchPage::Ask,
+        NotchPage::Agent,
+    ];
+
     /// Halaman yang bisa dicapai lewat tombol chevron, **dalam urutan yang
     /// sama persis dengan ikon di bilah bawah**.
     ///
@@ -962,6 +989,11 @@ impl Noktah {
                 if lyrics_enabled { 1.0 } else { 0.0 },
                 MORPH_LYRICS,
             ),
+            page_shown: None,
+            page_leaving: None,
+            page_dir_hint: None,
+            page_slide: Spring::from_spec(0.0, crate::presentation::spring::MORPH_PAGE),
+            nav_bar_pos: Spring::from_spec(0.0, crate::presentation::spring::MORPH_PAGE),
             lyrics_full_anim: Spring::from_spec(
                 if lyrics_full { 1.0 } else { 0.0 },
                 MORPH_LYRICS,
@@ -976,6 +1008,7 @@ impl Noktah {
             lyric_anim_pos: Spring::from_spec(0.0, MORPH_LYRIC_LINE),
             mini_prev_lyric: None,
             mini_curr_lyric: None,
+            mini_lyric_clock: 0.0,
             mini_lyric_at: Instant::now()
                 .checked_sub(std::time::Duration::from_secs(10))
                 .unwrap_or_else(Instant::now),
@@ -1131,6 +1164,11 @@ impl Noktah {
             album_accent: None,
             scrubber_expand: Spring::with(0.0, 280.0, 22.0),
             lyrics_anim: Spring::from_spec(1.0, MORPH_LYRICS),
+            page_shown: None,
+            page_leaving: None,
+            page_dir_hint: None,
+            page_slide: Spring::from_spec(0.0, crate::presentation::spring::MORPH_PAGE),
+            nav_bar_pos: Spring::from_spec(0.0, crate::presentation::spring::MORPH_PAGE),
             lyrics_full_anim: Spring::from_spec(0.0, MORPH_LYRICS),
             pill: Spring::from_spec(pill_w, MORPH_PILL),
             last_active_lyric: None,
@@ -1142,6 +1180,7 @@ impl Noktah {
             lyric_anim_pos: Spring::from_spec(0.0, MORPH_LYRIC_LINE),
             mini_prev_lyric: None,
             mini_curr_lyric: None,
+            mini_lyric_clock: 0.0,
             mini_lyric_at: Instant::now()
                 .checked_sub(std::time::Duration::from_secs(10))
                 .unwrap_or_else(Instant::now),
