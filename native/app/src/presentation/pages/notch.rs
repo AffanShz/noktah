@@ -20,7 +20,11 @@ impl Noktah {
         let theme = self.theme;
 
         let active_pages = self.active_nav_pages();
-        if !active_pages.contains(&self.current_page) {
+        // Izin yang menunggu tetap tampil walau halaman Agent dimatikan di
+        // Setelan: tanpa itu panel terkunci terbuka tanpa tombol Allow/Deny.
+        let izin_menunggu =
+            self.current_page == NotchPage::Agent && !self.pending_permissions.is_empty();
+        if !izin_menunggu && !active_pages.contains(&self.current_page) {
             self.current_page = active_pages[0];
         }
 
@@ -59,21 +63,67 @@ impl Noktah {
         // tidak mungkin menimpa isi karena keduanya tidak berbagi ruang.
         let content_rect = layout::content_rect(base_rect, 16.0, style::S2);
 
-        let mut page_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(content_rect)
-                .layout(egui::Layout::top_down(egui::Align::LEFT)),
-        );
-        page_ui.set_clip_rect(content_rect);
+        self.track_page_change(ui.ctx(), &halaman);
 
-        match self.current_page {
-            NotchPage::Music => self.draw_page_music(&mut page_ui, content_rect),
-            NotchPage::Tasks => self.draw_page_todo(&mut page_ui, content_rect),
-            NotchPage::Pomodoro => self.draw_page_pomodoro(&mut page_ui, content_rect),
-            NotchPage::System => self.draw_page_system(&mut page_ui, content_rect),
-            NotchPage::Home => self.draw_page_home(&mut page_ui, content_rect),
-            NotchPage::Ask => self.draw_page_ai(&mut page_ui, content_rect),
-            NotchPage::Agent => self.draw_page_agent(&mut page_ui, content_rect),
+        // Halaman aktif dan halaman yang keluar bergeser berdampingan.
+        const PAGE_GAP: f32 = 32.0;
+        let langkah = content_rect.width() + PAGE_GAP;
+        let geser = if self.page_leaving.is_some() {
+            self.page_slide.pos
+        } else {
+            0.0
+        };
+        // Selama bergeser, isi boleh lewat sampai tepi panel; 4 px disisakan
+        // untuk lengkung sudut bawah.
+        let clip = if self.page_leaving.is_some() {
+            Rect::from_min_max(
+                egui::pos2(base_rect.left() + 4.0, content_rect.top()),
+                egui::pos2(base_rect.right() - 4.0, content_rect.bottom()),
+            )
+        } else {
+            content_rect
+        };
+        let halaman_aktif = self.current_page;
+        let halaman_keluar = self.page_leaving;
+        // Tiap halaman selalu memakai nomor urut anak UI yang sama, digambar atau
+        // tidak. Id otomatis egui ikut nomor itu; tanpa ini posisi gulir halaman
+        // yang keluar kembali ke atas dan id chevron berubah saat animasi selesai.
+        for page in NotchPage::ALL {
+            let x = if page == halaman_aktif {
+                geser
+            } else {
+                match halaman_keluar {
+                    Some((p, arah)) if p == page => geser - arah,
+                    _ => 1.0,
+                }
+            };
+            if x.abs() >= 1.0 {
+                ui.skip_ahead_auto_ids(1);
+                continue;
+            }
+            let area = content_rect.translate(egui::vec2(x * langkah, 0.0));
+            let mut page_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(("page", page as u8))
+                    .max_rect(area)
+                    .layout(egui::Layout::top_down(egui::Align::LEFT)),
+            );
+            page_ui.set_clip_rect(clip.intersect(ui.clip_rect()));
+            if x != 0.0 {
+                page_ui.multiply_opacity(1.0 - 0.7 * x.abs());
+            }
+            self.draw_page(page, &mut page_ui, area);
+        }
+        if let Some((_, arah)) = halaman_keluar {
+            // Halaman yang keluar tidak boleh menerima klik. Didaftarkan paling
+            // akhir sehingga menang atas isinya.
+            let keluar = content_rect
+                .translate(egui::vec2((geser - arah) * langkah, 0.0))
+                .intersect(clip);
+            if keluar.is_positive() {
+                ui.interact(keluar, Id::new("page_keluar_blocker"), Sense::click_and_drag());
+            }
+            ui.ctx().request_repaint();
         }
 
         // ---- Dock ----
@@ -128,6 +178,23 @@ impl Noktah {
 
         let left = group_rect.center().x - (TAB_W * halaman.len() as f32) / 2.0;
 
+        // Penanda posisi: garis 2 px di bawah ikon aktif, meluncur ke tab tujuan
+        // bersama geseran halaman.
+        if aktif_idx.is_some() && dock_open > 0.5 {
+            let bar = Rect::from_center_size(
+                egui::pos2(
+                    left + (self.nav_bar_pos.pos + 0.5) * TAB_W,
+                    group_rect.bottom() - 3.0,
+                ),
+                egui::vec2(12.0, 2.0),
+            );
+            ui.painter().rect_filled(
+                bar,
+                Rounding::same(1.0),
+                theme.accent.gamma_multiply(dock_open),
+            );
+        }
+
         for (idx, (page, icon, label)) in halaman.iter().enumerate() {
             let r = Rect::from_min_size(
                 egui::pos2(left + idx as f32 * TAB_W, group_rect.top()),
@@ -162,32 +229,18 @@ impl Noktah {
                 1.7,
             );
 
-            // Penanda posisi: garis 2 px di bawah ikon aktif. Menggantikan
-            // latar tombol sebagai satu-satunya bentuk yang digambar.
-            if aktif && dock_open > 0.5 {
-                let bar = Rect::from_center_size(
-                    egui::pos2(r.center().x, r.bottom() - 3.0),
-                    egui::vec2(12.0, 2.0),
-                );
-                ui.painter().rect_filled(
-                    bar,
-                    Rounding::same(1.0),
-                    theme.accent.gamma_multiply(dock_open),
-                );
-            }
-
-            if hover && resp.hovered() {
+            if hover && resp.hovered() && dock_open > 0.9 {
                 let g =
                     ui.painter()
-                        .layout_no_wrap((*label).to_string(), style::caption(), theme.ink);
-                let tip_size = egui::vec2(g.size().x + style::S2 * 2.0, g.size().y + 8.0);
-                let tip = Rect::from_center_size(
-                    egui::pos2(
-                        r.center().x,
-                        group_rect.top() - tip_size.y / 2.0 - 4.0,
-                    ),
-                    tip_size,
-                );
+                        .layout_no_wrap((*label).to_string(), style::micro(), theme.ink);
+                let tip_size = egui::vec2(g.size().x + style::S2 * 2.0, g.size().y + style::S1);
+                let min_top = base_rect.bottom() - layout::DOCK_STRIP_H;
+                let tip_bottom = group_rect.top() - style::S1;
+                let tip_top = (tip_bottom - tip_size.y).max(min_top);
+                let min_left = shell_rect.left() + style::S2;
+                let max_left = (shell_rect.right() - style::S2 - tip_size.x).max(min_left);
+                let tip_left = (r.center().x - tip_size.x * 0.5).clamp(min_left, max_left);
+                let tip = Rect::from_min_size(egui::pos2(tip_left, tip_top), tip_size);
                 ui.painter().rect_filled(
                     tip,
                     Rounding::same(style::R_SMALL),
@@ -278,11 +331,97 @@ impl Noktah {
                 1.8,
             );
             if resp.clicked() {
+                self.page_dir_hint = Some(if prev { -1.0 } else { 1.0 });
                 self.current_page = if prev {
                     self.prev_nav_page()
                 } else {
                     self.next_nav_page()
                 };
+            }
+        }
+    }
+
+    fn draw_page(&mut self, page: NotchPage, ui: &mut egui::Ui, area: Rect) {
+        match page {
+            NotchPage::Music => self.draw_page_music(ui, area),
+            NotchPage::Tasks => self.draw_page_todo(ui, area),
+            NotchPage::Pomodoro => self.draw_page_pomodoro(ui, area),
+            NotchPage::System => self.draw_page_system(ui, area),
+            NotchPage::Home => self.draw_page_home(ui, area),
+            NotchPage::Ask => self.draw_page_ai(ui, area),
+            NotchPage::Agent => self.draw_page_agent(ui, area),
+        }
+    }
+
+    /// +1 bila halaman tujuan ada di kanan halaman asal, -1 bila di kiri.
+    fn arah_geser(&self, petunjuk: Option<f32>, asal: Option<usize>, tujuan: f32) -> f32 {
+        petunjuk.unwrap_or(match asal {
+            Some(i) if (i as f32) > tujuan => -1.0,
+            _ => 1.0,
+        })
+    }
+
+    /// Mulai geseran bila `current_page` berubah sejak frame terakhir.
+    ///
+    /// Dideteksi di satu tempat karena halaman bisa berganti dari banyak jalur:
+    /// tab, chevron, Alt+1..7, kartu Beranda, dan izin agent. Arah mengikuti
+    /// urutan ikon di navbar.
+    fn track_page_change(
+        &mut self,
+        ctx: &egui::Context,
+        halaman: &[(NotchPage, Icon, &'static str)],
+    ) {
+        let indeks = |p: NotchPage| halaman.iter().position(|(q, _, _)| *q == p);
+        // Agent yang dimatikan di navbar tetap bisa tampil untuk izin; anggap ia di
+        // ujung kanan, tempat ikonnya biasa berada.
+        let tujuan = indeks(self.current_page).unwrap_or(halaman.len()) as f32;
+        self.nav_bar_pos.target = tujuan;
+        let petunjuk = self.page_dir_hint.take();
+
+        let lama = self.page_shown.replace(self.current_page);
+        // Halaman bawaan dipilih saat panel baru membuka: tampilkan langsung,
+        // jangan bergeser di dalam panel yang masih melebar.
+        let langsung = self.reduce_motion || self.open.pos < 0.6;
+        match lama {
+            // `lama` yang tidak ada di navbar baru saja dimatikan di Setelan:
+            // jangan digambar lagi, langsung ganti.
+            Some(lama) if lama != self.current_page && !langsung && indeks(lama).is_some() => {
+                // Popup melayang di luar halaman, jadi tidak ikut bergeser.
+                self.music_menu_open = false;
+                self.music_pins_open = false;
+                ctx.data_mut(|d| d.insert_temp(Id::new("focus_task_picker_open"), false));
+                // Kolom teks di halaman yang keluar tidak boleh terus menerima
+                // ketikan atau Enter.
+                ctx.memory_mut(|m| {
+                    if let Some(id) = m.focused() {
+                        m.surrender_focus(id);
+                    }
+                });
+
+                // Lanjut dari posisi sekarang, bukan mulai ulang, supaya berganti
+                // lagi di tengah geseran tidak membuat halaman melompat.
+                let x = self.page_slide.pos;
+                let (keluar, x_keluar, arah) = match self.page_leaving {
+                    // Berbalik ke halaman yang sedang keluar.
+                    Some((p, arah)) if p == self.current_page => (lama, x, -arah),
+                    // `lama` belum sempat masuk: yang masih memenuhi panel adalah
+                    // halaman sebelumnya, jadi dialah yang keluar. Tanpa ini klik
+                    // beruntun menumpuk simpangan dan panel sempat kosong.
+                    Some((p, arah)) if x.abs() > 0.5 => {
+                        (p, x - arah, self.arah_geser(petunjuk, indeks(p), tujuan))
+                    }
+                    _ => (lama, x, self.arah_geser(petunjuk, indeks(lama), tujuan)),
+                };
+                self.page_slide.pos = x_keluar + arah;
+                self.page_leaving = Some((keluar, arah));
+            }
+            Some(_) if !langsung && !self.page_slide.settled() => {}
+            _ => {
+                self.page_slide.snap();
+                self.page_leaving = None;
+                if langsung || lama.is_none() {
+                    self.nav_bar_pos.snap();
+                }
             }
         }
     }

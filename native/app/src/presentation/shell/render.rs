@@ -292,7 +292,13 @@ impl Noktah {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        self.draw_settings_tab_content(ui);
+                        ui.scope(|ui| {
+                            let visuals = ui.visuals_mut();
+                            visuals.selection.bg_fill = theme.accent;
+                            visuals.selection.stroke = Stroke::new(1.0, theme.on_accent);
+                            visuals.slider_trailing_fill = true;
+                            self.draw_settings_tab_content(ui);
+                        });
                     });
 
                 // Toast banner mengambang di bagian bawah viewport Settings
@@ -480,10 +486,25 @@ impl Noktah {
 
                 // Isi baris minimized hanya terlihat saat hampir tertutup.
                 let mini_alpha = ((0.35 - t_h) / 0.35).clamp(0.0, 1.0) * (1.0 - mix);
-                let lyric = lrc::active_line(
-                    &self.lyrics,
-                    self.media.position_ms + self.effective_lyric_offset_ms(),
-                )
+                let lyric_pos_ms = self.media.position_ms + self.effective_lyric_offset_ms();
+                let lyric_idx = lrc::active_line(&self.lyrics, lyric_pos_ms);
+                // Waktu di dalam baris aktif dan lama baris itu, untuk menggulir
+                // lirik panjang tepat sebelum baris berikutnya datang.
+                let (baris_t, lyric_dur) = lyric_idx
+                    .and_then(|i| self.lyrics.get(i).map(|l| (i, l.time)))
+                    .map_or((0.0, 4.0), |(i, mulai)| {
+                        let selesai = self
+                            .lyrics
+                            .get(i + 1)
+                            .map(|l| l.time)
+                            .filter(|t| *t > mulai)
+                            .unwrap_or(mulai + 6.0);
+                        (
+                            (lyric_pos_ms as f64 / 1000.0 - mulai) as f32,
+                            (selesai - mulai) as f32,
+                        )
+                    });
+                let lyric = lyric_idx
                 .and_then(|i| self.lyrics.get(i))
                 .map(|l| {
                     lrc::display_for_mini(
@@ -497,6 +518,15 @@ impl Noktah {
                         self.mini_prev_lyric = self.mini_curr_lyric.take();
                         self.mini_curr_lyric = lyric.map(|s| s.to_string());
                         self.mini_lyric_at = Instant::now();
+                        self.mini_lyric_clock = baris_t;
+                    } else if self.media.playing {
+                        // Batas dt sama dengan `media.position_ms` di `frame.rs`;
+                        // kalau berbeda, dua frame lambat memicu lompatan mundur.
+                        self.mini_lyric_clock += ui.input(|i| i.unstable_dt).min(0.05);
+                    }
+                    // Lompatan lagu atau pil yang baru tampil lagi: samakan ulang.
+                    if (self.mini_lyric_clock - baris_t).abs() > 0.4 {
+                        self.mini_lyric_clock = baris_t;
                     }
 
                     let elapsed = self.mini_lyric_at.elapsed().as_secs_f32();
@@ -554,7 +584,8 @@ impl Noktah {
                         lyric,
                         prev_lyric: self.mini_prev_lyric.as_deref(),
                         lyric_trans,
-                        lyric_t: if self.reduce_motion { 0.0 } else { elapsed },
+                        lyric_t: self.mini_lyric_clock,
+                        lyric_dur,
                         has_lyrics: self.has_lyrics(),
                         cpu: self.sys.cpu,
                         ram: self.sys.ram_fraction() * 100.0,
@@ -665,28 +696,18 @@ impl Noktah {
                                 } else {
                                     1.0
                                 } * alpha;
-                                let toast_h = 30.0;
                                 let p = ui.painter().clone();
-                                let font = egui::FontId::proportional(11.5);
                                 let text_color = Color32::from_white_alpha((255.0 * banner_alpha) as u8);
+                                let toast_bg = Color32::from_rgba_unmultiplied(
+                                    16,
+                                    17,
+                                    22,
+                                    (252.0 * banner_alpha) as u8,
+                                );
 
                                 if let Some(task_id) = reminder_task_id {
-                                    let toast_w = 456.0f32.min(outer_rect.width() - 24.0);
-                                    let toast_rect = Rect::from_center_size(
-                                        egui::pos2(outer_rect.center().x, outer_rect.bottom() - 24.0),
-                                        egui::vec2(toast_w, toast_h),
-                                    );
-                                    p.rect_filled(
-                                        toast_rect,
-                                        Rounding::same(toast_h / 2.0),
-                                        Color32::from_rgba_unmultiplied(20, 21, 26, (245.0 * banner_alpha) as u8),
-                                    );
-                                    p.rect_stroke(
-                                        toast_rect,
-                                        Rounding::same(toast_h / 2.0),
-                                        Stroke::new(1.0, self.theme.accent.gamma_multiply(banner_alpha)),
-                                    );
-
+                                    let toast_h = 28.0;
+                                    let font = egui::FontId::proportional(11.5);
                                     let chip_font = egui::FontId::proportional(style::T_MICRO);
                                     let lbl_5 = self.tr("tasks.snooze_5m");
                                     let lbl_10 = self.tr("tasks.snooze_10m");
@@ -698,6 +719,47 @@ impl Noktah {
                                         (lbl_30, Some(30)),
                                         (lbl_done, None),
                                     ];
+                                    // Selebar isinya: toast ini bisa diklik, jadi makin sempit
+                                    // makin sedikit kontrol header yang tertutup selama tampil.
+                                    let chips_w: f32 = chip_defs
+                                        .iter()
+                                        .map(|(label, _)| {
+                                            let g = p.layout_no_wrap(
+                                                (*label).to_owned(),
+                                                chip_font.clone(),
+                                                text_color,
+                                            );
+                                            (g.size().x + 10.0).max(24.0) + 4.0
+                                        })
+                                        .sum();
+                                    let teks_w = p
+                                        .layout_no_wrap(
+                                            format!("{body}{suffix}"),
+                                            font.clone(),
+                                            text_color,
+                                        )
+                                        .size()
+                                        .x;
+                                    let toast_w = (teks_w + chips_w + 29.0)
+                                        .min(456.0)
+                                        .min(outer_rect.width() - 24.0);
+                                    let top_y = (outer_rect.top() + 6.0)
+                                        .min((outer_rect.top() + 40.0 - toast_h).max(outer_rect.top()));
+                                    let toast_rect = Rect::from_min_size(
+                                        egui::pos2(outer_rect.center().x - toast_w * 0.5, top_y),
+                                        egui::vec2(toast_w, toast_h),
+                                    );
+                                    p.rect_filled(
+                                        toast_rect,
+                                        Rounding::same(toast_h / 2.0),
+                                        toast_bg,
+                                    );
+                                    p.rect_stroke(
+                                        toast_rect,
+                                        Rounding::same(toast_h / 2.0),
+                                        Stroke::new(1.0, self.theme.accent.gamma_multiply(banner_alpha)),
+                                    );
+
                                     let mut chip_rects: Vec<(Rect, &str, Option<i64>)> = Vec::with_capacity(4);
                                     let mut right_x = toast_rect.right() - 8.0;
                                     let chip_h = 20.0;
@@ -815,12 +877,11 @@ impl Noktah {
                                         ui.ctx().request_repaint();
                                     }
                                 } else {
-                                    let toast_w = 320.0f32.min(outer_rect.width() - 40.0);
-                                    let toast_rect = Rect::from_center_size(
-                                        egui::pos2(outer_rect.center().x, outer_rect.bottom() - 24.0),
-                                        egui::vec2(toast_w, toast_h),
-                                    );
-                                    let max_text_w = (toast_w - 24.0).max(40.0);
+                                    let toast_h = 20.0;
+                                    let font = egui::FontId::proportional(style::T_CAPTION);
+                                    let max_toast_w = (outer_rect.width() - 40.0).max(48.0);
+                                    let pad_x = 10.0;
+                                    let max_text_w = (max_toast_w - pad_x * 2.0).max(20.0);
                                     let display_text = format_toast_preserving_suffix(
                                         &p,
                                         &body,
@@ -829,15 +890,26 @@ impl Noktah {
                                         text_color,
                                         max_text_w,
                                     );
+                                    let text_w = p
+                                        .layout_no_wrap(display_text.clone(), font.clone(), text_color)
+                                        .size()
+                                        .x;
+                                    let toast_w = (text_w + pad_x * 2.0).clamp(48.0_f32.min(max_toast_w), max_toast_w);
+                                    let top_y = (outer_rect.top() + 6.0)
+                                        .min((outer_rect.top() + 40.0 - toast_h).max(outer_rect.top()));
+                                    let toast_rect = Rect::from_min_size(
+                                        egui::pos2(outer_rect.center().x - toast_w * 0.5, top_y),
+                                        egui::vec2(toast_w, toast_h),
+                                    );
                                     p.rect_filled(
                                         toast_rect,
                                         Rounding::same(toast_h / 2.0),
-                                        Color32::from_rgba_unmultiplied(20, 21, 26, (245.0 * banner_alpha) as u8),
+                                        toast_bg,
                                     );
                                     p.rect_stroke(
                                         toast_rect,
                                         Rounding::same(toast_h / 2.0),
-                                        Stroke::new(1.0, self.theme.accent.gamma_multiply(banner_alpha)),
+                                        Stroke::new(1.0, self.theme.accent.gamma_multiply(0.85 * banner_alpha)),
                                     );
                                     p.text(
                                         toast_rect.center(),

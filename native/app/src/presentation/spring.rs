@@ -62,6 +62,10 @@ pub const TRANSISI_HOLD: Duration = Duration::from_millis(260);
 /// terlihat "muncul" alih-alih tumbuh lurus.
 pub const MORPH_DOCK: SpringSpec = SpringSpec::new(0.30, 0.18);
 
+/// Geser antarhalaman dan garis penanda navbar. Tanpa pantulan: dua halaman
+/// bergerak berdampingan, jadi pantulan akan membuka celah di tepi panel.
+pub const MORPH_PAGE: SpringSpec = SpringSpec::new(0.36, 0.0);
+
 /// Buka-tutup kolom lirik di halaman Musik: durasi 0.30s dengan pantulan sangat halus (0.12)
 /// agar transisi dua kolom terasa organik ala Dynamic Island.
 pub const MORPH_LYRICS: SpringSpec = SpringSpec::new(0.30, 0.12);

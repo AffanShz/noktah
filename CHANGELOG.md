@@ -3,6 +3,25 @@
 Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/),
 versi mengikuti [SemVer](https://semver.org/lang/id/).
 
+## [2.5.0] - 2026-12-26
+
+### Ditambahkan
+- **Geser Antarhalaman** — berganti menu memakai animasi geser sesuai urutan ikon navbar, dan garis penanda ikut meluncur (PR #68).
+- **Lirik Berjalan** — lirik panjang di notch kecil bergeser sampai kata terakhir sebelum barisnya berganti (PR #68).
+- **Idle Tanpa Lirik** — lagu tanpa lirik kembali ke tampilan idle bila sampul dan equalizer dimatikan (PR #68).
+
+### Diperbaiki
+- Sisa waktu lagu tidak lagi terpotong, dan lirik satu halaman tidak tertimpa tombol (PR #68).
+- Kotak input Ask dan kotak perintah Agent tampil utuh (PR #68).
+- Izin agent tetap bisa dijawab walau halaman Agent dimatikan di Setelan (PR #68).
+- Grafik Sistem tidak lagi menimpa angka; Beranda, Fokus, dan Tugas dirapikan (PR #68).
+- Ikon kontrol di notch kecil tampil benar, dan CPU tampil sebelum RAM (PR #68).
+- Notifikasi pindah ke atas sehingga tidak menutupi tombol putar (PR #68).
+- Setelan: teks tidak bertabrakan, slider mengikuti warna aksen, dan urutan pilihan dibetulkan (PR #68).
+
+### Perubahan Lain
+- Tes merender tiap halaman tanpa membuka aplikasi dan gagal bila ada teks terpotong (PR #68).
+
 ## [2.4.0] - 2026-12-24
 
 ### Ditambahkan

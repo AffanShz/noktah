@@ -9,6 +9,27 @@ use crate::presentation::{style, theme::Theme, widgets};
 use eframe::egui::{self, Color32};
 use noktah_core::{i18n, model::PomodoroMode};
 
+/// Baris setelan bertumpuk: judul + keterangan lebar penuh di atas, kontrol di bawah.
+///
+/// Dipakai untuk kontrol lebar agar kolom teks tidak menyempit pada jendela 640 px
+/// dan kontrol tidak menimpa teks pada frame pertama.
+fn row_stacked(
+    ui: &mut egui::Ui,
+    label: &str,
+    ket: &str,
+    theme: &Theme,
+    isi: impl FnOnce(&mut egui::Ui),
+) {
+    ui.label(style::text(label, theme.ink));
+    if !ket.is_empty() {
+        ui.label(style::cap(ket, theme.faint));
+    }
+    ui.add_space(style::S2);
+    ui.horizontal_wrapped(|ui| {
+        isi(ui);
+    });
+}
+
 impl Noktah {
     pub(crate) fn draw_settings_tab_content(&mut self, ui: &mut egui::Ui) {
         let theme = self.theme;
@@ -186,25 +207,13 @@ impl Noktah {
             );
             if self.settings.notch_move_enabled {
                 widgets::card_divider(ui);
-                widgets::row_desc(
+                row_stacked(
                     ui,
                     i18n::t(lang, "settings.notch_position"),
                     i18n::t(lang, "settings.notch_position_desc"),
                     &theme,
                     |ui| {
-                        if widgets::chip_button(
-                            ui,
-                            i18n::t(lang, "settings.notch_center"),
-                            false,
-                            &theme,
-                        ) {
-                            self.settings.notch_offset = 0.0;
-                            self.hover
-                                .notch_offset
-                                .store(0.0f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
-                            self.touch_settings();
-                        }
-                        ui.spacing_mut().slider_width = 140.0;
+                        ui.spacing_mut().slider_width = 180.0;
                         if ui
                             .add(
                                 egui::Slider::new(&mut self.settings.notch_offset, -1.0..=1.0)
@@ -226,6 +235,18 @@ impl Noktah {
                                 self.settings.effective_notch_offset().to_bits(),
                                 std::sync::atomic::Ordering::Relaxed,
                             );
+                            self.touch_settings();
+                        }
+                        if widgets::chip_button(
+                            ui,
+                            i18n::t(lang, "settings.notch_center"),
+                            false,
+                            &theme,
+                        ) {
+                            self.settings.notch_offset = 0.0;
+                            self.hover
+                                .notch_offset
+                                .store(0.0f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
                             self.touch_settings();
                         }
                     },
@@ -304,7 +325,7 @@ impl Noktah {
                         let mut path_buf = self.settings.calendar_ics_path.clone();
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut path_buf)
-                                .hint_text(r"%APPDATA%\Noktah\calendar.ics")
+                                .hint_text(widgets::hint(r"%APPDATA%\Noktah\calendar.ics", &theme))
                                 .desired_width(170.0),
                         );
                         if resp.changed() {
@@ -336,12 +357,14 @@ impl Noktah {
                     i18n::t(lang, "settings.calendar_reminder_desc"),
                     &theme,
                     |ui| {
+                        // Urutan dibalik karena row_desc memakai right_to_left,
+                        // sehingga tampilan kiri ke kanan tetap: Mati, 5m, 10m, 15m.
                         let off_label = i18n::t(lang, "settings.calendar_reminder_off");
                         for (label, minutes) in [
-                            (off_label, 0u32),
-                            ("5m", 5),
-                            ("10m", 10),
                             ("15m", 15),
+                            ("10m", 10),
+                            ("5m", 5),
+                            (off_label, 0u32),
                         ] {
                             if widgets::chip_button(
                                 ui,
@@ -528,7 +551,9 @@ impl Noktah {
                 i18n::t(lang, "settings.accent_desc"),
                 &theme,
                 |ui| {
-                    for accent in noktah_core::Accent::ALL {
+                    // Urutan dibalik karena row_desc memakai right_to_left,
+                    // sehingga tampilan kiri ke kanan mengikuti urutan enum.
+                    for accent in noktah_core::Accent::ALL.into_iter().rev() {
                         let dipilih = self.settings.accent == accent && self.settings.custom_accent_hex.is_none();
                         let [r, g, b] = accent.rgb();
                         if widgets::swatch(ui, Color32::from_rgb(r, g, b), dipilih, &theme) {
@@ -551,7 +576,7 @@ impl Noktah {
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.custom_accent_input)
                             .id(egui::Id::new("custom_accent_hex_input"))
-                            .hint_text("#RRGGBB")
+                            .hint_text(widgets::hint("#RRGGBB", &theme))
                             .desired_width(85.0),
                     );
                     if resp.changed() {
@@ -759,26 +784,15 @@ impl Noktah {
                 cur_lyric_px,
                 i18n::t(lang, "settings.lyric_font_size_desc")
             );
-            widgets::row_desc(
+            row_stacked(
                 ui,
                 i18n::t(lang, "settings.lyric_font_size"),
                 &lyric_desc,
                 &theme,
                 |ui| {
-                    if widgets::chip_button(
-                        ui,
-                        i18n::t(lang, "settings.font_reset"),
-                        false,
-                        &theme,
-                    ) {
-                        self.settings.lyric_font_size =
-                            noktah_core::Settings::DEFAULT_LYRIC_FONT_SIZE;
-                        self.touch_settings();
-                        self.queue_pending_saves();
-                    }
-                    if widgets::chip_button(ui, "+", false, &theme) {
+                    if widgets::chip_button(ui, "−", false, &theme) {
                         self.settings.lyric_font_size = (self.settings.clamped_lyric_font_size()
-                            + 0.5)
+                            - 0.5)
                             .clamp(
                                 noktah_core::Settings::LYRIC_FONT_SIZE_MIN,
                                 noktah_core::Settings::LYRIC_FONT_SIZE_MAX,
@@ -786,7 +800,7 @@ impl Noktah {
                         self.touch_settings();
                         self.queue_pending_saves();
                     }
-                    ui.spacing_mut().slider_width = 84.0;
+                    ui.spacing_mut().slider_width = 150.0;
                     let resp = ui.add(
                         egui::Slider::new(
                             &mut self.settings.lyric_font_size,
@@ -803,13 +817,24 @@ impl Noktah {
                     if resp.drag_stopped() && self.save_at.is_some() {
                         self.queue_pending_saves();
                     }
-                    if widgets::chip_button(ui, "−", false, &theme) {
+                    if widgets::chip_button(ui, "+", false, &theme) {
                         self.settings.lyric_font_size = (self.settings.clamped_lyric_font_size()
-                            - 0.5)
+                            + 0.5)
                             .clamp(
                                 noktah_core::Settings::LYRIC_FONT_SIZE_MIN,
                                 noktah_core::Settings::LYRIC_FONT_SIZE_MAX,
                             );
+                        self.touch_settings();
+                        self.queue_pending_saves();
+                    }
+                    if widgets::chip_button(
+                        ui,
+                        i18n::t(lang, "settings.font_reset"),
+                        false,
+                        &theme,
+                    ) {
+                        self.settings.lyric_font_size =
+                            noktah_core::Settings::DEFAULT_LYRIC_FONT_SIZE;
                         self.touch_settings();
                         self.queue_pending_saves();
                     }
@@ -924,38 +949,36 @@ impl Noktah {
                     },
                 );
                 widgets::card_divider(ui);
-                widgets::row_desc(
+                row_stacked(
                     ui,
                     i18n::t(lang, "music.source"),
                     prefs.source.label(lang),
                     &theme,
                     |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            for src in noktah_core::lyric_prefs::LyricSource::ALL {
-                                if widgets::chip_button(
-                                    ui,
-                                    src.label(lang),
-                                    prefs.source == src,
-                                    &theme,
-                                ) {
-                                    self.set_track_lyric_source(src);
-                                }
+                        for src in noktah_core::lyric_prefs::LyricSource::ALL {
+                            if widgets::chip_button(
+                                ui,
+                                src.label(lang),
+                                prefs.source == src,
+                                &theme,
+                            ) {
+                                self.set_track_lyric_source(src);
                             }
-                            if prefs.has_override()
-                                && widgets::chip_button(
-                                    ui,
-                                    i18n::t(lang, "settings.lyric_track_override_reset"),
-                                    false,
-                                    &theme,
-                                )
-                            {
-                                self.clear_track_lyric_override();
-                            }
-                        });
+                        }
+                        if prefs.has_override()
+                            && widgets::chip_button(
+                                ui,
+                                i18n::t(lang, "settings.lyric_track_override_reset"),
+                                false,
+                                &theme,
+                            )
+                        {
+                            self.clear_track_lyric_override();
+                        }
                     },
                 );
                 widgets::card_divider(ui);
-                widgets::row_desc(
+                row_stacked(
                     ui,
                     i18n::t(lang, "music.lrc_import"),
                     prefs
@@ -964,11 +987,15 @@ impl Noktah {
                         .unwrap_or_else(|| i18n::t(lang, "music.lrc_path_hint")),
                     &theme,
                     |ui| {
+                        let input_w = (ui.available_width() - 108.0).clamp(140.0, 260.0);
                         ui.add(
                             egui::TextEdit::singleline(&mut self.local_lrc_path_input)
                                 .id(egui::Id::new("settings_local_lrc_path_input"))
-                                .hint_text(i18n::t(lang, "music.lrc_path_hint"))
-                                .desired_width(145.0),
+                                .hint_text(widgets::hint(
+                                    i18n::t(lang, "music.lrc_path_hint"),
+                                    &theme,
+                                ))
+                                .desired_width(input_w),
                         );
                         if widgets::chip_button(
                             ui,
@@ -1005,209 +1032,222 @@ impl Noktah {
     /// Menu Pengaturan Baris Compact / Minimized Notch (pilihan elemen yang tampil saat notch tertutup)
     fn draw_mini_row_settings(&mut self, ui: &mut egui::Ui, lang: noktah_core::settings::Lang, theme: &Theme) {
         widgets::section(ui, i18n::t(lang, "settings.mini_row"), theme);
-        ui.label(
-            egui::RichText::new(i18n::t(lang, "settings.mini_row_desc"))
-                .size(style::T_CAPTION)
-                .color(theme.dim),
-        );
-        ui.add_space(style::S1);
+        widgets::card_group(ui, |ui| {
+            ui.label(
+                egui::RichText::new(i18n::t(lang, "settings.mini_row_desc"))
+                    .size(style::T_CAPTION)
+                    .color(theme.dim),
+            );
+            ui.add_space(style::S1);
 
-        // Preset Cepat Siap Pakai
-        ui.horizontal_wrapped(|ui| {
-            for preset in [
-                noktah_core::MiniPreset::ModeLirik,
-                noktah_core::MiniPreset::FokusLirik,
-                noktah_core::MiniPreset::Standar,
-                noktah_core::MiniPreset::Lengkap,
-            ] {
-                if widgets::chip_button(ui, preset.label(lang), false, theme) {
-                    self.settings.apply_preset(preset);
-                    self.touch_settings();
+            // Preset Cepat Siap Pakai
+            ui.horizontal_wrapped(|ui| {
+                for preset in [
+                    noktah_core::MiniPreset::ModeLirik,
+                    noktah_core::MiniPreset::FokusLirik,
+                    noktah_core::MiniPreset::Standar,
+                    noktah_core::MiniPreset::Lengkap,
+                ] {
+                    if widgets::chip_button(ui, preset.label(lang), false, theme) {
+                        self.settings.apply_preset(preset);
+                        self.touch_settings();
+                    }
                 }
-            }
+            });
+
+            widgets::card_divider(ui);
+            widgets::row_desc(
+                ui,
+                i18n::t(lang, "settings.mini_idle_on_pause"),
+                i18n::t(lang, "settings.mini_idle_on_pause_desc"),
+                theme,
+                |ui| {
+                    if widgets::toggle(ui, &mut self.settings.mini_idle_on_pause, theme) {
+                        self.touch_settings();
+                    }
+                },
+            );
+            widgets::card_divider(ui);
+            let cur_mini_scale = self.settings.clamped_mini_font_scale();
+            let mini_scale_desc = format!(
+                "{:.0}% — {}",
+                cur_mini_scale * 100.0,
+                i18n::t(lang, "settings.mini_font_scale_desc")
+            );
+            row_stacked(
+                ui,
+                i18n::t(lang, "settings.mini_font_scale"),
+                &mini_scale_desc,
+                theme,
+                |ui| {
+                    if widgets::chip_button(ui, "−", false, theme) {
+                        let next = ((self.settings.clamped_mini_font_scale() - 0.05) * 100.0).round()
+                            / 100.0;
+                        self.settings.mini_font_scale = next.clamp(
+                            noktah_core::Settings::MINI_FONT_SCALE_MIN,
+                            noktah_core::Settings::MINI_FONT_SCALE_MAX,
+                        );
+                        self.touch_settings();
+                        self.queue_pending_saves();
+                    }
+                    ui.spacing_mut().slider_width = 150.0;
+                    let resp = ui.add(
+                        egui::Slider::new(
+                            &mut self.settings.mini_font_scale,
+                            noktah_core::Settings::MINI_FONT_SCALE_MIN
+                                ..=noktah_core::Settings::MINI_FONT_SCALE_MAX,
+                        )
+                        .step_by(0.05)
+                        .show_value(false)
+                        .trailing_fill(true),
+                    );
+                    if resp.changed() {
+                        self.touch_settings();
+                    }
+                    if resp.drag_stopped() && self.save_at.is_some() {
+                        self.queue_pending_saves();
+                    }
+                    if widgets::chip_button(ui, "+", false, theme) {
+                        let next = ((self.settings.clamped_mini_font_scale() + 0.05) * 100.0).round()
+                            / 100.0;
+                        self.settings.mini_font_scale = next.clamp(
+                            noktah_core::Settings::MINI_FONT_SCALE_MIN,
+                            noktah_core::Settings::MINI_FONT_SCALE_MAX,
+                        );
+                        self.touch_settings();
+                        self.queue_pending_saves();
+                    }
+                    if widgets::chip_button(ui, i18n::t(lang, "settings.font_reset"), false, theme) {
+                        self.settings.mini_font_scale =
+                            noktah_core::Settings::DEFAULT_MINI_FONT_SCALE;
+                        self.touch_settings();
+                        self.queue_pending_saves();
+                    }
+                },
+            );
+
+            // Toggle Bebas Setiap Elemen
+            widgets::card_divider(ui);
+            widgets::row_desc(
+                ui,
+                i18n::t(lang, "settings.mini_lyrics"),
+                i18n::t(lang, "settings.mini_lyrics_desc"),
+                theme,
+                |ui| {
+                    if widgets::toggle(ui, &mut self.settings.mini_lyrics, theme) {
+                        self.touch_settings();
+                    }
+                },
+            );
+            widgets::card_divider(ui);
+            widgets::row_desc(
+                ui,
+                i18n::t(lang, "settings.mini_wave"),
+                i18n::t(lang, "settings.mini_wave_desc"),
+                theme,
+                |ui| {
+                    if widgets::toggle(ui, &mut self.settings.mini_wave, theme) {
+                        self.touch_settings();
+                    }
+                },
+            );
+            widgets::card_divider(ui);
+            widgets::row_desc(
+                ui,
+                i18n::t(lang, "settings.mini_agent"),
+                i18n::t(lang, "settings.mini_agent_desc"),
+                theme,
+                |ui| {
+                    if widgets::toggle(ui, &mut self.settings.mini_agent, theme) {
+                        self.touch_settings();
+                    }
+                },
+            );
+            widgets::card_divider(ui);
+            widgets::row_desc(
+                ui,
+                i18n::t(lang, "settings.mini_art"),
+                i18n::t(lang, "settings.mini_art_desc"),
+                theme,
+                |ui| {
+                    if widgets::toggle(ui, &mut self.settings.mini_art, theme) {
+                        self.touch_settings();
+                    }
+                },
+            );
+            widgets::card_divider(ui);
+            widgets::row_desc(
+                ui,
+                i18n::t(lang, "settings.mini_title"),
+                i18n::t(lang, "settings.mini_title_desc"),
+                theme,
+                |ui| {
+                    if widgets::toggle(ui, &mut self.settings.mini_title, theme) {
+                        self.touch_settings();
+                    }
+                },
+            );
+            widgets::card_divider(ui);
+            widgets::row_desc(
+                ui,
+                i18n::t(lang, "settings.mini_progress"),
+                i18n::t(lang, "settings.mini_progress_desc"),
+                theme,
+                |ui| {
+                    if widgets::toggle(ui, &mut self.settings.mini_progress, theme) {
+                        self.touch_settings();
+                    }
+                },
+            );
+            widgets::card_divider(ui);
+            widgets::row_desc(
+                ui,
+                i18n::t(lang, "settings.mini_controls"),
+                i18n::t(lang, "settings.mini_controls_desc"),
+                theme,
+                |ui| {
+                    if widgets::toggle(ui, &mut self.settings.mini_controls, theme) {
+                        self.touch_settings();
+                    }
+                },
+            );
+            widgets::card_divider(ui);
+            widgets::row_desc(
+                ui,
+                i18n::t(lang, "settings.mini_clock"),
+                i18n::t(lang, "settings.mini_clock_desc"),
+                theme,
+                |ui| {
+                    if widgets::toggle(ui, &mut self.settings.mini_clock, theme) {
+                        self.touch_settings();
+                    }
+                },
+            );
+            widgets::card_divider(ui);
+            widgets::row_desc(
+                ui,
+                i18n::t(lang, "settings.mini_cpu"),
+                i18n::t(lang, "settings.mini_monitor_desc"),
+                theme,
+                |ui| {
+                    if widgets::toggle(ui, &mut self.settings.mini_cpu, theme) {
+                        self.touch_settings();
+                    }
+                },
+            );
+            widgets::card_divider(ui);
+            widgets::row_desc(
+                ui,
+                i18n::t(lang, "settings.mini_ram"),
+                i18n::t(lang, "settings.mini_monitor_desc"),
+                theme,
+                |ui| {
+                    if widgets::toggle(ui, &mut self.settings.mini_ram, theme) {
+                        self.touch_settings();
+                    }
+                },
+            );
         });
-        ui.add_space(style::S2);
-
-        widgets::row_desc(
-            ui,
-            i18n::t(lang, "settings.mini_idle_on_pause"),
-            i18n::t(lang, "settings.mini_idle_on_pause_desc"),
-            theme,
-            |ui| {
-                if widgets::toggle(ui, &mut self.settings.mini_idle_on_pause, theme) {
-                    self.touch_settings();
-                }
-            },
-        );
-        let cur_mini_scale = self.settings.clamped_mini_font_scale();
-        let mini_scale_desc = format!(
-            "{:.0}% — {}",
-            cur_mini_scale * 100.0,
-            i18n::t(lang, "settings.mini_font_scale_desc")
-        );
-        widgets::row_desc(
-            ui,
-            i18n::t(lang, "settings.mini_font_scale"),
-            &mini_scale_desc,
-            theme,
-            |ui| {
-                if widgets::chip_button(ui, i18n::t(lang, "settings.font_reset"), false, theme) {
-                    self.settings.mini_font_scale =
-                        noktah_core::Settings::DEFAULT_MINI_FONT_SCALE;
-                    self.touch_settings();
-                    self.queue_pending_saves();
-                }
-                if widgets::chip_button(ui, "+", false, theme) {
-                    let next = ((self.settings.clamped_mini_font_scale() + 0.05) * 100.0).round()
-                        / 100.0;
-                    self.settings.mini_font_scale = next.clamp(
-                        noktah_core::Settings::MINI_FONT_SCALE_MIN,
-                        noktah_core::Settings::MINI_FONT_SCALE_MAX,
-                    );
-                    self.touch_settings();
-                    self.queue_pending_saves();
-                }
-                ui.spacing_mut().slider_width = 84.0;
-                let resp = ui.add(
-                    egui::Slider::new(
-                        &mut self.settings.mini_font_scale,
-                        noktah_core::Settings::MINI_FONT_SCALE_MIN
-                            ..=noktah_core::Settings::MINI_FONT_SCALE_MAX,
-                    )
-                    .step_by(0.05)
-                    .show_value(false)
-                    .trailing_fill(true),
-                );
-                if resp.changed() {
-                    self.touch_settings();
-                }
-                if resp.drag_stopped() && self.save_at.is_some() {
-                    self.queue_pending_saves();
-                }
-                if widgets::chip_button(ui, "−", false, theme) {
-                    let next = ((self.settings.clamped_mini_font_scale() - 0.05) * 100.0).round()
-                        / 100.0;
-                    self.settings.mini_font_scale = next.clamp(
-                        noktah_core::Settings::MINI_FONT_SCALE_MIN,
-                        noktah_core::Settings::MINI_FONT_SCALE_MAX,
-                    );
-                    self.touch_settings();
-                    self.queue_pending_saves();
-                }
-            },
-        );
-
-        // Toggle Bebas Setiap Elemen
-        widgets::row_desc(
-            ui,
-            i18n::t(lang, "settings.mini_lyrics"),
-            i18n::t(lang, "settings.mini_lyrics_desc"),
-            theme,
-            |ui| {
-                if widgets::toggle(ui, &mut self.settings.mini_lyrics, theme) {
-                    self.touch_settings();
-                }
-            },
-        );
-        widgets::row_desc(
-            ui,
-            i18n::t(lang, "settings.mini_wave"),
-            i18n::t(lang, "settings.mini_wave_desc"),
-            theme,
-            |ui| {
-                if widgets::toggle(ui, &mut self.settings.mini_wave, theme) {
-                    self.touch_settings();
-                }
-            },
-        );
-        widgets::row_desc(
-            ui,
-            i18n::t(lang, "settings.mini_agent"),
-            i18n::t(lang, "settings.mini_agent_desc"),
-            theme,
-            |ui| {
-                if widgets::toggle(ui, &mut self.settings.mini_agent, theme) {
-                    self.touch_settings();
-                }
-            },
-        );
-        widgets::row_desc(
-            ui,
-            i18n::t(lang, "settings.mini_art"),
-            i18n::t(lang, "settings.mini_art_desc"),
-            theme,
-            |ui| {
-                if widgets::toggle(ui, &mut self.settings.mini_art, theme) {
-                    self.touch_settings();
-                }
-            },
-        );
-        widgets::row_desc(
-            ui,
-            i18n::t(lang, "settings.mini_title"),
-            i18n::t(lang, "settings.mini_title_desc"),
-            theme,
-            |ui| {
-                if widgets::toggle(ui, &mut self.settings.mini_title, theme) {
-                    self.touch_settings();
-                }
-            },
-        );
-        widgets::row_desc(
-            ui,
-            i18n::t(lang, "settings.mini_progress"),
-            i18n::t(lang, "settings.mini_progress_desc"),
-            theme,
-            |ui| {
-                if widgets::toggle(ui, &mut self.settings.mini_progress, theme) {
-                    self.touch_settings();
-                }
-            },
-        );
-        widgets::row_desc(
-            ui,
-            i18n::t(lang, "settings.mini_controls"),
-            i18n::t(lang, "settings.mini_controls_desc"),
-            theme,
-            |ui| {
-                if widgets::toggle(ui, &mut self.settings.mini_controls, theme) {
-                    self.touch_settings();
-                }
-            },
-        );
-        widgets::row_desc(
-            ui,
-            i18n::t(lang, "settings.mini_clock"),
-            i18n::t(lang, "settings.mini_clock_desc"),
-            theme,
-            |ui| {
-                if widgets::toggle(ui, &mut self.settings.mini_clock, theme) {
-                    self.touch_settings();
-                }
-            },
-        );
-        widgets::row_desc(
-            ui,
-            i18n::t(lang, "settings.mini_cpu"),
-            i18n::t(lang, "settings.mini_monitor_desc"),
-            theme,
-            |ui| {
-                if widgets::toggle(ui, &mut self.settings.mini_cpu, theme) {
-                    self.touch_settings();
-                }
-            },
-        );
-        widgets::row_desc(
-            ui,
-            i18n::t(lang, "settings.mini_ram"),
-            i18n::t(lang, "settings.mini_monitor_desc"),
-            theme,
-            |ui| {
-                if widgets::toggle(ui, &mut self.settings.mini_ram, theme) {
-                    self.touch_settings();
-                }
-            },
-        );
     }
 
     /// Tab 4: Todo / Tasks — todo settings
@@ -1216,22 +1256,14 @@ impl Noktah {
         widgets::card_group(ui, |ui| {
             let active_count = self.todos.iter().filter(|t| !t.done).count();
             let reminder_count = noktah_core::reminders::pending_reminder_count(&self.todos);
-            widgets::row(
-                ui,
-                i18n::t(lang, "settings.todo_tip"),
-                &theme,
-                |ui| {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{active_count} {}, {reminder_count} {}",
-                            i18n::t(lang, "settings.todo_stats_active"),
-                            i18n::t(lang, "settings.todo_stats_reminders"),
-                        ))
-                        .size(style::T_CAPTION)
-                        .color(theme.dim),
-                    );
-                },
+            let stats = format!(
+                "{active_count} {}, {reminder_count} {}",
+                i18n::t(lang, "settings.todo_stats_active"),
+                i18n::t(lang, "settings.todo_stats_reminders"),
             );
+            ui.label(style::text(stats, theme.ink));
+            ui.add_space(style::S1);
+            ui.label(style::cap(i18n::t(lang, "settings.todo_tip"), theme.faint));
             let has_done = self.todos.iter().any(|t| t.done);
             if has_done {
                 widgets::card_divider(ui);
@@ -1252,7 +1284,7 @@ impl Noktah {
                     .add(
                         egui::TextEdit::singleline(&mut teks)
                             .desired_width(170.0)
-                            .hint_text("Jakarta"),
+                            .hint_text(widgets::hint("Jakarta", &theme)),
                     )
                     .changed()
                 {
@@ -1267,7 +1299,7 @@ impl Noktah {
                     .add(
                         egui::TextEdit::singleline(&mut teks)
                             .desired_width(170.0)
-                            .hint_text(i18n::t(lang, "settings.name_hint")),
+                            .hint_text(widgets::hint(i18n::t(lang, "settings.name_hint"), &theme)),
                     )
                     .changed()
                 {
@@ -1293,7 +1325,8 @@ impl Noktah {
                         .add(
                             egui::Slider::new(&mut menit, 5.0..=90.0)
                                 .step_by(5.0)
-                                .show_value(false),
+                                .show_value(false)
+                                .trailing_fill(true),
                         )
                         .changed()
                     {
@@ -1322,7 +1355,8 @@ impl Noktah {
                     .add(
                         egui::Slider::new(&mut menit, 1.0..=30.0)
                             .step_by(1.0)
-                            .show_value(false),
+                            .show_value(false)
+                            .trailing_fill(true),
                     )
                     .changed()
                 {
@@ -1356,7 +1390,8 @@ impl Noktah {
                     .add(
                         egui::Slider::new(&mut target, 1.0..=20.0)
                             .step_by(1.0)
-                            .show_value(false),
+                            .show_value(false)
+                            .trailing_fill(true),
                     )
                     .changed()
                 {
@@ -1483,7 +1518,7 @@ impl Noktah {
                     let input_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.api_key_input)
                             .password(true)
-                            .hint_text(hint)
+                            .hint_text(widgets::hint(hint, &theme))
                             .desired_width(140.0),
                     );
                     let enter_submit =
@@ -1738,9 +1773,9 @@ impl Noktah {
             ui.vertical(|ui| {
                 ui.label(style::cap(
                     if is_id {
-                        "💡 Langkah Cepat Menghubungkan Noki:"
+                        "Langkah Cepat Menghubungkan Noki:"
                     } else {
-                        "💡 Quick Setup Steps:"
+                        "Quick Setup Steps:"
                     },
                     theme.ink,
                 ));

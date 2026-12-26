@@ -770,37 +770,52 @@ impl Settings {
 
         let lyrics_on = self.mini_lyrics && has_lyrics;
         if lyrics_on {
-            // Kiri (art + judul) + slot lirik 240 px + kanan. Item kanan
-            // disejajarkan ke tepi kanan pill (right-20), jadi lebar = jumlah
-            // slotnya saja; margin 20+20 kiri/kanan sudah di dalam "44 + 12".
-            let mut w: f32 = 44.0;
+            // Kiri (art + judul) + slot lirik 240 px + kanan. Cadangan margin
+            // kiri-kanan (20 + 20), celah slot lirik (8 kiri jika ada item kiri,
+            // 8 kanan jika ada item kanan), dan gap 6 px antar item kanan
+            // disamakan persis dengan `mini.rs` agar slot lirik tetap 240 px
+            // selama belum menyentuh batas maksimum 720 px.
+            let has_left = self.mini_art || self.mini_title;
+            let mut w: f32 = 40.0;
             if self.mini_art {
                 w += 38.0;
             }
             if self.mini_title {
                 w += 175.0;
             }
+            if has_left {
+                w += 8.0;
+            }
             w += 240.0;
+            let mut n_right: usize = 0;
             if self.mini_controls {
                 w += 64.0;
+                n_right += 1;
             }
             if self.mini_wave {
                 w += 38.0;
+                n_right += 1;
             }
             if self.mini_agent {
                 w += 34.0;
+                n_right += 1;
             }
             if self.mini_clock {
                 w += 64.0;
+                n_right += 1;
             }
             if self.mini_cpu {
                 w += 54.0;
+                n_right += 1;
             }
             if self.mini_ram {
                 w += 54.0;
+                n_right += 1;
             }
-            w += 12.0;
-            w.max(160.0).min(720.0)
+            if n_right > 0 {
+                w += 8.0 + (n_right - 1) as f32 * 6.0;
+            }
+            w.clamp(160.0, 720.0)
         } else {
             // Mode trio: hanya art (38), equalizer (38), maskot (34) yang
             // dipusatkan, maksimal 3 item, gap antar item 6 px. Tanpa salah
@@ -958,10 +973,10 @@ mod tests {
         let dengan_lirik = s.mini_width(true, true);
         let tanpa_lirik = s.mini_width(true, false);
 
-        // Geometri baru: dengan lirik = kiri (art+judul) + slot lirik 240 px
-        // di tengah + kanan (kontrol + agent); tanpa lirik = trio ter-pusat
-        // (art + maskot, karena wave/monitor dimatikan di sini).
-        assert_eq!(dengan_lirik, 44.0 + 38.0 + 175.0 + 240.0 + 64.0 + 34.0 + 12.0);
+        // Geometri baru: dengan lirik = kiri (art+judul) + gap 8 + slot lirik 240 px
+        // + gap 8 + kanan (kontrol + gap 6 + agent) + pad kiri-kanan 40;
+        // tanpa lirik = trio ter-pusat (art + maskot, karena wave/monitor dimatikan).
+        assert_eq!(dengan_lirik, 40.0 + 38.0 + 175.0 + 8.0 + 240.0 + 64.0 + 34.0 + 8.0 + 6.0);
         assert_eq!(tanpa_lirik, 20.0 + 38.0 + 6.0 + 34.0 + 20.0 + 12.0);
         assert!(tanpa_lirik < dengan_lirik, "tanpa lirik harus jauh lebih sempit");
     }
@@ -995,6 +1010,7 @@ mod tests {
         s.mini_controls = true;
         s.mini_wave = false;
         s.mini_clock = false;
+        s.mini_agent = false;
 
         let keduanya = s.mini_width(true, true);
         s.mini_cpu = false;
@@ -1002,8 +1018,9 @@ mod tests {
         s.mini_ram = false;
         let tanpa_keduanya = s.mini_width(true, true);
 
-        assert_eq!(keduanya - ram_saja, 54.0);
-        assert_eq!(ram_saja - tanpa_keduanya, 54.0);
+        // Tiap monitor menambah slot 54 px + gap kanan 6 px = 60 px.
+        assert_eq!(keduanya - ram_saja, 54.0 + 6.0);
+        assert_eq!(ram_saja - tanpa_keduanya, 54.0 + 6.0);
     }
 
     #[test]
@@ -1062,10 +1079,10 @@ mod tests {
         s.mini_ram = false;
         s.mini_agent = false;
 
-        // 44 + art 38 + judul 175 + slot 240 + kontrol 64 + 12.
+        // 40 + art 38 + judul 175 + gap 8 + slot 240 + gap 8 + kontrol 64.
         assert_eq!(
             s.mini_width(true, true),
-            44.0 + 38.0 + 175.0 + 240.0 + 64.0 + 12.0
+            40.0 + 38.0 + 175.0 + 8.0 + 240.0 + 8.0 + 64.0
         );
         // Lagu tanpa lirik jauh lebih sempit (trio: art saja, di-clamp ke 120).
         assert_eq!(s.mini_width(true, false), 120.0);

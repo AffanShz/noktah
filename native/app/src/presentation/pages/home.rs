@@ -306,7 +306,7 @@ impl Noktah {
                         .and_then(noktah_core::meeting_url_domain);
                     cal_meeting_url = valid_url;
                     cal_sub = Some(format!(
-                        "📅 {} ({})",
+                        "{} ({})",
                         title,
                         first.relative_time_label(now_sec, self.lang)
                     ));
@@ -333,38 +333,50 @@ impl Noktah {
             )
         };
 
-        // Tiga baris ditumpuk dari tengah supaya blok teks selalu seimbang
-        // dengan sampul, berapa pun tinggi barisnya.
-        let baris_h = 15.0 + 14.0 + if ketiga.is_empty() { 0.0 } else { 13.0 };
-        let atas = rect.center().y - baris_h / 2.0;
-
+        // Tiga baris ditumpuk memakai tinggi galley aktual supaya judul dan
+        // subjudul tidak pernah bertumpuk, tetap seimbang terhadap sampul.
         let judul = widgets::ellipsis_sized(ui, &judul, teks_w, style::T_TITLE_LG);
-        ui.painter().text(
-            egui::pos2(teks_x, atas),
-            egui::Align2::LEFT_TOP,
+        let judul_col = if ada { theme.ink } else { theme.dim };
+        let judul_galley = ui.painter().layout_no_wrap(
             judul,
             egui::FontId::proportional(style::T_TITLE_LG),
-            if ada { theme.ink } else { theme.dim },
+            judul_col,
         );
 
         let sub = widgets::ellipsis_sized(ui, &sub, teks_w, style::T_SUBTITLE);
-        ui.painter().text(
-            egui::pos2(teks_x, atas + 16.0),
-            egui::Align2::LEFT_TOP,
+        let sub_col = if ada { theme.dim } else { theme.faint };
+        let sub_galley = ui.painter().layout_no_wrap(
             sub,
             egui::FontId::proportional(style::T_SUBTITLE),
-            if ada { theme.dim } else { theme.faint },
+            sub_col,
         );
 
-        if !ketiga.is_empty() {
+        let ketiga_galley = if ketiga.is_empty() {
+            None
+        } else {
             let ketiga = widgets::ellipsis_sized(ui, &ketiga, teks_w, style::T_MICRO);
-            ui.painter().text(
-                egui::pos2(teks_x, atas + 31.0),
-                egui::Align2::LEFT_TOP,
+            Some(ui.painter().layout_no_wrap(
                 ketiga,
                 egui::FontId::proportional(style::T_MICRO),
                 theme.faint,
-            );
+            ))
+        };
+
+        let baris_h = judul_galley.size().y
+            + sub_galley.size().y
+            + ketiga_galley.as_ref().map_or(0.0, |g| g.size().y);
+        let atas = rect.center().y - baris_h / 2.0;
+        let sub_y = atas + judul_galley.size().y;
+        let ketiga_y = sub_y + sub_galley.size().y;
+        let ketiga_h = ketiga_galley.as_ref().map_or(0.0, |g| g.size().y);
+
+        ui.painter()
+            .galley(egui::pos2(teks_x, atas), judul_galley, judul_col);
+        ui.painter()
+            .galley(egui::pos2(teks_x, sub_y), sub_galley, sub_col);
+        if let Some(kg) = ketiga_galley {
+            ui.painter()
+                .galley(egui::pos2(teks_x, ketiga_y), kg, theme.faint);
         }
 
         // ---- Transport ----
@@ -401,7 +413,7 @@ impl Noktah {
                 .layout_no_wrap(label.to_string(), font, theme.ink);
             let chip_w = (galley.size().x + 14.0).min(teks_w);
             let chip_h = 18.0;
-            let chip_y = (atas + 47.0).min(rect.bottom() - chip_h - 3.0);
+            let chip_y = (ketiga_y + ketiga_h + style::S1).min(rect.bottom() - chip_h - 3.0);
             Rect::from_min_size(egui::pos2(teks_x, chip_y), egui::vec2(chip_w, chip_h))
         });
 
@@ -732,11 +744,16 @@ impl Noktah {
         );
 
         let sisa = format!("{:02}:{:02}", rem / 60, rem % 60);
+        let sisa_size = if rem / 60 >= 100 {
+            style::T_MICRO * 0.8
+        } else {
+            style::T_MICRO
+        };
         ui.painter().text(
             center,
             egui::Align2::CENTER_CENTER,
             sisa,
-            egui::FontId::monospace(style::T_MICRO),
+            egui::FontId::monospace(sisa_size),
             theme.ink,
         );
 
@@ -827,10 +844,8 @@ impl Noktah {
         let ram_frac = self.sys.ram_fraction().clamp(0.0, 1.0);
 
         let rings_left = rect.left() + (rect.width() - RINGS_W) * 0.5;
-        let block_h = RING + style::S1 + TEKS;
-        let top_y = rect.top() + ((rect.height() - block_h) * 0.5).max(0.0);
-        let cy = top_y + RING / 2.0;
-        let label_y = top_y + RING + style::S1;
+        let cy = rect.center().y;
+        let label_y = cy + RING / 2.0 + style::S1;
         let r = (RING - TEBAL) / 2.0;
 
         for (i, (label, frac)) in [

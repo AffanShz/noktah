@@ -255,7 +255,7 @@ fn mini_mascot_rect_konsisten_di_semua_mode_dan_aman_dari_sampul() {
     let lyr_rect = Rect::from_min_size(pos2(100.0, 0.0), vec2(600.0, 38.0));
     let r_lyr = mini::mini_mascot_rect(lyr_rect, &s, true, true, true, false, false)
         .expect("mode lirik dengan agent aktif wajib punya maskot kanan");
-    let expected_cx = lyr_rect.right() - 20.0 - (64.0 + 6.0) - (38.0 + 6.0) - 34.0 + 11.0;
+    let expected_cx = lyr_rect.right() - 20.0 - (64.0 + 6.0) - (38.0 + 6.0) - 34.0 + 17.0;
     assert_eq!(r_lyr.center(), pos2(expected_cx, 19.0));
     let lyr_art_center = pos2(lyr_rect.left() + 20.0 + 14.0, 19.0);
     assert!(!r_lyr.contains(lyr_art_center), "klik sampul mode lirik tidak boleh memicu maskot");
@@ -325,6 +325,7 @@ fn sneak_peek_tanpa_lirik_memakai_lebar_pas_dan_merender_judul_artis() {
                 prev_lyric: None,
                 lyric_trans: 1.0,
                 lyric_t: 0.0,
+                lyric_dur: 4.0,
                 has_lyrics: false,
                 cpu: 0.0,
                 ram: 0.0,
