@@ -2422,37 +2422,101 @@ mod tests {
             texts.into_iter().map(|(t, _)| t).collect()
         };
 
-        // 1. Verified == true shows SHA-256 verified text
+        // 1. ReadyToRestart always shows SHA-256 verified text and restart button
         app.update_status = UpdateStatus::ReadyToRestart {
             version: "v1.6.1".into(),
             staged_exe: PathBuf::from("noktah-native.exe"),
             staged_hook: None,
-            sha256_verified: true,
         };
         let en_verified = render_about(&mut app, Lang::En);
         assert!(en_verified.iter().any(|t| t.contains("SHA-256 verified")));
+        assert!(en_verified
+            .iter()
+            .any(|t| t.contains("Install & Restart Now")));
         let id_verified = render_about(&mut app, Lang::Id);
         assert!(id_verified.iter().any(|t| t.contains("terverifikasi SHA-256")));
+        assert!(id_verified
+            .iter()
+            .any(|t| t.contains("Pasang & Mulai Ulang Sekarang")));
 
-        // 2. Verified == false MUST NOT claim SHA-256 verified
-        app.update_status = UpdateStatus::ReadyToRestart {
-            version: "v1.6.1".into(),
-            staged_exe: PathBuf::from("noktah-native.exe"),
-            staged_hook: None,
-            sha256_verified: false,
+        // 2. Missing SHA-256 checksum fails closed with localized EN/ID messages directing to official releases page (no restart button)
+        app.update_status = UpdateStatus::Error(UpdateError::Sha256Missing {
+            file: "BACA-DULU.txt".into(),
+        });
+        let en_missing = render_about(&mut app, Lang::En);
+        assert!(en_missing.iter().any(|t| {
+            t.contains("SHA-256 verification could not be completed")
+                && t.contains("BACA-DULU.txt")
+                && t.contains("https://github.com/AffanShz/noktah/releases/")
+        }));
+        assert!(!en_missing
+            .iter()
+            .any(|t| t.contains("Install & Restart Now")));
+        assert!(!en_missing.iter().any(|t| t.contains("Unduh rilis")));
+
+        let id_missing = render_about(&mut app, Lang::Id);
+        assert!(id_missing.iter().any(|t| {
+            t.contains("Verifikasi SHA-256 tidak dapat dilanjutkan")
+                && t.contains("BACA-DULU.txt")
+                && t.contains("https://github.com/AffanShz/noktah/releases/")
+        }));
+        assert!(!id_missing
+            .iter()
+            .any(|t| t.contains("Pasang & Mulai Ulang Sekarang")));
+        assert!(!id_missing.iter().any(|t| t.contains("Download the official")));
+
+        // 3. SHA-256 mismatch renders localized EN/ID messages directing to official releases page
+        app.update_status = UpdateStatus::Error(UpdateError::Sha256Mismatch {
+            file: "noktah-native.exe".into(),
+        });
+        let en_mismatch = render_about(&mut app, Lang::En);
+        assert!(en_mismatch.iter().any(|t| {
+            t.contains("SHA-256 verification failed")
+                && t.contains("https://github.com/AffanShz/noktah/releases/")
+        }));
+        let id_mismatch = render_about(&mut app, Lang::Id);
+        assert!(id_mismatch.iter().any(|t| {
+            t.contains("Verifikasi SHA-256 gagal")
+                && t.contains("https://github.com/AffanShz/noktah/releases/")
+        }));
+
+        // 4. UpdateAvailable hides open-GitHub and self-update buttons when URLs are untrusted
+        app.update_status = UpdateStatus::UpdateAvailable {
+            version: "v9.9.9".into(),
+            name: "Release v9.9.9".into(),
+            body: String::new(),
+            url: "https://evil.example/AffanShz/noktah/releases/tag/v9.9.9".into(),
+            zip_url: Some("https://evil.example/noktah.zip".into()),
         };
-        let en_unverified = render_about(&mut app, Lang::En);
-        assert!(!en_unverified.iter().any(|t| t.contains("SHA-256 verified")));
-        assert!(en_unverified
-            .iter()
-            .any(|t| t.contains("SHA-256 checksum unavailable")));
-        let id_unverified = render_about(&mut app, Lang::Id);
-        assert!(!id_unverified.iter().any(|t| t.contains("terverifikasi SHA-256")));
-        assert!(id_unverified
-            .iter()
-            .any(|t| t.contains("checksum SHA-256 tidak tersedia")));
+        let en_untrusted = render_about(&mut app, Lang::En);
+        assert!(
+            !en_untrusted.iter().any(|t| t.contains("Open GitHub Releases")),
+            "untrusted html_url must not render Open GitHub Releases button"
+        );
+        assert!(
+            !en_untrusted
+                .iter()
+                .any(|t| t.contains("Download & Install Update")),
+            "untrusted zip_url must not render Download & Install Update button"
+        );
 
-        // 3. Structured error renders cleanly in EN without Indonesian leak
+        app.update_status = UpdateStatus::UpdateAvailable {
+            version: "v9.9.9".into(),
+            name: "Release v9.9.9".into(),
+            body: String::new(),
+            url: "https://github.com/AffanShz/noktah/releases/tag/v9.9.9".into(),
+            zip_url: Some(
+                "https://github.com/AffanShz/noktah/releases/download/v9.9.9/noktah-v9.9.9-win64.zip"
+                    .into(),
+            ),
+        };
+        let en_trusted = render_about(&mut app, Lang::En);
+        assert!(en_trusted.iter().any(|t| t.contains("Open GitHub Releases")));
+        assert!(en_trusted
+            .iter()
+            .any(|t| t.contains("Download & Install Update")));
+
+        // 5. Structured error renders cleanly in EN without Indonesian leak
         app.update_status = UpdateStatus::Error(UpdateError::GitHubUnreachable("timed out".into()));
         let en_err = render_about(&mut app, Lang::En);
         assert!(en_err

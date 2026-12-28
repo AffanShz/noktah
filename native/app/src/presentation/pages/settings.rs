@@ -1891,19 +1891,28 @@ impl Noktah {
                     let zip_clone = zip_url.clone();
                     ui.horizontal_wrapped(|ui| {
                         if let Some(z_url) = zip_clone {
-                            if widgets::chip_button(ui, i18n::t(lang, "settings.self_update"), true, &theme) {
+                            if crate::infrastructure::updater::is_valid_release_zip_url(&z_url)
+                                && widgets::chip_button(
+                                    ui,
+                                    i18n::t(lang, "settings.self_update"),
+                                    true,
+                                    &theme,
+                                )
+                            {
                                 pending_cmd = Some(UpdaterCmd::DownloadAndStage {
                                     version: ver_clone,
                                     zip_url: z_url,
                                 });
                             }
                         }
-                        if widgets::chip_button(
-                            ui,
-                            i18n::t(lang, "settings.update_open_github"),
-                            false,
-                            &theme,
-                        ) {
+                        if crate::infrastructure::updater::is_valid_release_url(&url_clone)
+                            && widgets::chip_button(
+                                ui,
+                                i18n::t(lang, "settings.update_open_github"),
+                                false,
+                                &theme,
+                            )
+                        {
                             ui.ctx().open_url(egui::OpenUrl::new_tab(&url_clone));
                         }
                     });
@@ -1922,27 +1931,15 @@ impl Noktah {
                     version,
                     staged_exe,
                     staged_hook,
-                    sha256_verified,
                 } => {
-                    let (suffix_key, msg_color) = if *sha256_verified {
-                        (
-                            "settings.update_ready_suffix",
-                            Color32::from_rgb(34, 197, 94),
-                        )
-                    } else {
-                        (
-                            "settings.update_ready_unverified_suffix",
-                            Color32::from_rgb(245, 158, 11),
-                        )
-                    };
                     ui.label(
                         egui::RichText::new(format!(
                             "{} {version} {}",
                             i18n::t(lang, "settings.update_ready_prefix"),
-                            i18n::t(lang, suffix_key)
+                            i18n::t(lang, "settings.update_ready_suffix")
                         ))
                         .size(style::T_CAPTION)
-                        .color(msg_color),
+                        .color(Color32::from_rgb(34, 197, 94)),
                     );
                     ui.add_space(6.0);
                     if widgets::chip_button(ui, i18n::t(lang, "settings.restart_to_apply"), true, &theme) {
@@ -1959,6 +1956,24 @@ impl Noktah {
                         .size(style::T_CAPTION)
                         .color(Color32::from_rgb(239, 68, 68)),
                     );
+                    if matches!(
+                        err,
+                        crate::infrastructure::updater::UpdateError::Sha256Missing { .. }
+                            | crate::infrastructure::updater::UpdateError::Sha256Mismatch { .. }
+                    ) {
+                        ui.add_space(6.0);
+                        let releases_url = crate::infrastructure::updater::RELEASES_PAGE_URL;
+                        if crate::infrastructure::updater::is_valid_release_url(releases_url)
+                            && widgets::chip_button(
+                                ui,
+                                i18n::t(lang, "settings.update_open_github"),
+                                false,
+                                &theme,
+                            )
+                        {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(releases_url));
+                        }
+                    }
                 }
             }
 
@@ -2215,8 +2230,29 @@ pub(crate) fn format_update_error(
         UpdateError::BinaryReadFailed { file, detail } => {
             format!("{} ({file}): {detail}", i18n::t(lang, "settings.update_err.binary_read"))
         }
+        UpdateError::Sha256Missing { file } => {
+            let releases_url = crate::infrastructure::updater::RELEASES_PAGE_URL;
+            match lang {
+                noktah_core::settings::Lang::Id => format!(
+                    "Verifikasi SHA-256 tidak dapat dilanjutkan ({file} tidak tersedia). Unduh rilis resmi secara manual dari {releases_url}"
+                ),
+                noktah_core::settings::Lang::En => format!(
+                    "SHA-256 verification could not be completed ({file} is missing). Download the official release manually from {releases_url}"
+                ),
+            }
+        }
         UpdateError::Sha256Mismatch { file } => {
-            format!("{}: {file}", i18n::t(lang, "settings.update_err.sha256_mismatch"))
+            let releases_url = crate::infrastructure::updater::RELEASES_PAGE_URL;
+            match lang {
+                noktah_core::settings::Lang::Id => format!(
+                    "{}: {file}. Unduh rilis resmi secara manual dari {releases_url}",
+                    i18n::t(lang, "settings.update_err.sha256_mismatch")
+                ),
+                noktah_core::settings::Lang::En => format!(
+                    "{}: {file}. Download the official release manually from {releases_url}",
+                    i18n::t(lang, "settings.update_err.sha256_mismatch")
+                ),
+            }
         }
         UpdateError::InstallError(detail) => {
             format!("{}: {detail}", i18n::t(lang, "settings.update_err.install"))
@@ -2255,6 +2291,9 @@ mod tests {
             UpdateError::BinaryReadFailed {
                 file: "noktah-native.exe".into(),
                 detail: "permission denied".into(),
+            },
+            UpdateError::Sha256Missing {
+                file: "BACA-DULU.txt".into(),
             },
             UpdateError::Sha256Mismatch {
                 file: "noktah-native.exe".into(),

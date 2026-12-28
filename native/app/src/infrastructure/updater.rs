@@ -10,6 +10,20 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::Duration;
 
 const MAX_RELEASE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_REDIRECT_HOPS: usize = 5;
+
+/// Awalan URL halaman rilis resmi GitHub untuk validasi ketat tautan rilis.
+pub const RELEASES_PAGE_URL: &str = "https://github.com/AffanShz/noktah/releases/";
+const RELEASE_DOWNLOAD_PREFIX: &str = "https://github.com/AffanShz/noktah/releases/download/";
+
+/// Kebijakan host tujuan redirect HTTPS yang diizinkan per jenis permintaan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RedirectPolicy {
+    /// Pemeriksaan versi via GitHub Releases API (`api.github.com`).
+    ApiCheck,
+    /// Pengunduhan arsip rilis ZIP (`github.com` dan `*.githubusercontent.com`).
+    ReleaseDownload,
+}
 
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct ReleaseAsset {
@@ -54,6 +68,7 @@ pub enum UpdateError {
     ExtractSpawnFailed(String),
     InvalidBinary { file: String },
     BinaryReadFailed { file: String, detail: String },
+    Sha256Missing { file: String },
     Sha256Mismatch { file: String },
     InstallError(String),
     HookUpdateFailed(String),
@@ -79,6 +94,7 @@ impl UpdateError {
             Self::BinaryReadFailed { file, detail } => {
                 format!("Failed reading {file} for verification: {detail}")
             }
+            Self::Sha256Missing { file } => format!("Missing SHA-256 checksum for {file}"),
             Self::Sha256Mismatch { file } => format!("SHA-256 mismatch for {file}"),
             Self::InstallError(e) => format!("Install error: {e}"),
             Self::HookUpdateFailed(e) => format!("Hook update error: {e}"),
@@ -106,7 +122,6 @@ pub enum UpdateStatus {
         version: String,
         staged_exe: PathBuf,
         staged_hook: Option<PathBuf>,
-        sha256_verified: bool,
     },
     Error(UpdateError),
 }
@@ -165,27 +180,157 @@ pub fn spawn(ctx: egui::Context) -> UpdaterHandle {
     }
 }
 
+fn is_valid_hostname_label(label: &str) -> bool {
+    !label.is_empty()
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn is_subdomain_of(host: &str, base: &str) -> bool {
+    let Some(prefix) = host.strip_suffix(base) else {
+        return false;
+    };
+    let Some(sub) = prefix.strip_suffix('.') else {
+        return false;
+    };
+    !sub.is_empty() && sub.split('.').all(is_valid_hostname_label)
+}
+
+/// Memvalidasi URL redirect (`Location` header) terhadap kebijakan HTTPS + host allowlist.
+pub(crate) fn is_allowed_redirect_url(url: &str, policy: RedirectPolicy) -> bool {
+    if url.is_empty()
+        || url.contains('\\')
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    if !url.starts_with("https://") {
+        return false;
+    }
+    let Ok(uri) = url.parse::<ureq::http::Uri>() else {
+        return false;
+    };
+    if uri.scheme_str() != Some("https") {
+        return false;
+    }
+    let Some(authority) = uri.authority() else {
+        return false;
+    };
+    if authority.as_str().contains('@') {
+        return false;
+    }
+    if let Some(port) = uri.port_u16() {
+        if port != 443 {
+            return false;
+        }
+    }
+    let host = authority.host().to_ascii_lowercase();
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return false;
+    }
+    match policy {
+        RedirectPolicy::ApiCheck => host == "api.github.com",
+        RedirectPolicy::ReleaseDownload => {
+            host == "github.com" || is_subdomain_of(&host, "githubusercontent.com")
+        }
+    }
+}
+
+enum RedirectStep<T> {
+    Done(T),
+    Redirect { location: Option<String> },
+}
+
+fn follow_redirects_with<T, F>(
+    initial_url: &str,
+    policy: RedirectPolicy,
+    mut fetch: F,
+) -> Result<T, UpdateError>
+where
+    F: FnMut(&str) -> Result<RedirectStep<T>, UpdateError>,
+{
+    let mut current_url = initial_url.to_string();
+    for hop in 0..=MAX_REDIRECT_HOPS {
+        match fetch(&current_url)? {
+            RedirectStep::Done(val) => return Ok(val),
+            RedirectStep::Redirect { location } => {
+                if hop == MAX_REDIRECT_HOPS {
+                    return Err(match policy {
+                        RedirectPolicy::ApiCheck => {
+                            UpdateError::GitHubUnreachable("too many redirects".into())
+                        }
+                        RedirectPolicy::ReleaseDownload => {
+                            UpdateError::DownloadFailed("too many redirects".into())
+                        }
+                    });
+                }
+                let Some(next_url) = location.as_deref() else {
+                    return Err(UpdateError::UntrustedDownloadUrl);
+                };
+                if !is_allowed_redirect_url(next_url, policy) {
+                    return Err(UpdateError::UntrustedDownloadUrl);
+                }
+                current_url = next_url.to_string();
+            }
+        }
+    }
+    Err(UpdateError::UntrustedDownloadUrl)
+}
+
+fn get_with_validated_redirects(
+    agent: &ureq::Agent,
+    initial_url: &str,
+    accept_header: Option<&str>,
+    policy: RedirectPolicy,
+) -> Result<ureq::http::Response<ureq::Body>, UpdateError> {
+    follow_redirects_with(initial_url, policy, |url| {
+        let mut req = agent.get(url);
+        if let Some(accept) = accept_header {
+            req = req.header("Accept", accept);
+        }
+        match req.call() {
+            Ok(resp) => {
+                if resp.status().is_redirection() {
+                    let location = resp
+                        .headers()
+                        .get(ureq::http::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.to_string());
+                    Ok(RedirectStep::Redirect { location })
+                } else {
+                    Ok(RedirectStep::Done(resp))
+                }
+            }
+            Err(ureq::Error::StatusCode(status)) => Err(UpdateError::HttpStatus { status }),
+            Err(e) => Err(match policy {
+                RedirectPolicy::ApiCheck => UpdateError::GitHubUnreachable(e.to_string()),
+                RedirectPolicy::ReleaseDownload => UpdateError::DownloadFailed(e.to_string()),
+            }),
+        }
+    })
+}
+
 /// Memanggil GitHub API untuk memeriksa rilis terbaru.
 pub fn check_github() -> UpdateStatus {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(6)))
         .user_agent("Noktah-App")
+        .https_only(true)
+        .max_redirects(0)
         .build()
         .into();
 
-    let resp = match agent
-        .get("https://api.github.com/repos/AffanShz/noktah/releases/latest")
-        .header("Accept", "application/vnd.github.v3+json")
-        .call()
-    {
+    let resp = match get_with_validated_redirects(
+        &agent,
+        "https://api.github.com/repos/AffanShz/noktah/releases/latest",
+        Some("application/vnd.github.v3+json"),
+        RedirectPolicy::ApiCheck,
+    ) {
         Ok(r) => r,
-        Err(ureq::Error::StatusCode(status)) => {
-            let err = UpdateError::HttpStatus { status };
-            crate::infrastructure::logger::warn("updater", &err.log_detail());
-            return UpdateStatus::Error(err);
-        }
-        Err(e) => {
-            let err = UpdateError::GitHubUnreachable(e.to_string());
+        Err(err) => {
             crate::infrastructure::logger::warn("updater", &err.log_detail());
             return UpdateStatus::Error(err);
         }
@@ -204,15 +349,27 @@ pub fn check_github() -> UpdateStatus {
     let remote_ver = release.tag_name.trim_start_matches('v').trim();
 
     if is_newer_version(remote_ver, current) {
-        let tag = release.tag_name;
-        crate::infrastructure::logger::info("updater", &format!("Update available: {tag}"));
-        let name = release.name.unwrap_or_else(|| format!("Rilis {tag}"));
+        if !is_valid_release_url(&release.html_url) {
+            let err = UpdateError::UntrustedDownloadUrl;
+            crate::infrastructure::logger::warn("updater", &err.log_detail());
+            return UpdateStatus::Error(err);
+        }
         let zip_url = release
             .assets
             .iter()
             .find(|a| a.name.ends_with("-win64.zip"))
             .or_else(|| release.assets.iter().find(|a| a.name.ends_with(".zip")))
             .map(|a| a.browser_download_url.clone());
+        if let Some(ref z_url) = zip_url {
+            if !is_valid_release_zip_url(z_url) {
+                let err = UpdateError::UntrustedDownloadUrl;
+                crate::infrastructure::logger::warn("updater", &err.log_detail());
+                return UpdateStatus::Error(err);
+            }
+        }
+        let tag = release.tag_name;
+        crate::infrastructure::logger::info("updater", &format!("Update available: {tag}"));
+        let name = release.name.unwrap_or_else(|| format!("Rilis {tag}"));
         UpdateStatus::UpdateAvailable {
             version: tag,
             name,
@@ -258,7 +415,7 @@ pub fn parse_baca_dulu_hashes(text: &str) -> (Option<String>, Option<String>) {
     if exe_hash.is_none() && hook_hash.is_none() {
         (ordered.first().cloned(), ordered.get(1).cloned())
     } else {
-        (exe_hash.or_else(|| ordered.first().cloned()), hook_hash.or_else(|| ordered.get(1).cloned()))
+        (exe_hash, hook_hash)
     }
 }
 
@@ -282,7 +439,7 @@ pub(crate) fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<(), 
 }
 
 /// Memeriksa berkas hasil ekstraksi di `extracted_dir`, memverifikasi SHA-256
-/// terhadap `BACA-DULU.txt` bila tersedia, dan menentukan status `ReadyToRestart`.
+/// terhadap `BACA-DULU.txt` secara fail-closed, dan menentukan status `ReadyToRestart`.
 pub(crate) fn stage_extracted_files(
     version: &str,
     stage_dir: &Path,
@@ -308,40 +465,67 @@ pub(crate) fn stage_extracted_files(
         None
     };
 
-    let mut sha256_verified = false;
     let baca_path = extracted_dir.join("BACA-DULU.txt");
-    if baca_path.is_file() {
-        if let Ok(baca) = std::fs::read_to_string(&baca_path) {
-            let (expected_exe, expected_hook) = parse_baca_dulu_hashes(&baca);
-            if let Some(exp) = expected_exe.as_deref() {
-                if let Err(err) = verify_file_sha256(&staged_exe, exp) {
-                    let _ = std::fs::remove_dir_all(stage_dir);
-                    crate::infrastructure::logger::error("updater", &err.log_detail());
-                    return UpdateStatus::Error(err);
-                }
-            }
-            if let (Some(hook), Some(exp)) = (staged_hook.as_ref(), expected_hook.as_deref()) {
-                if let Err(err) = verify_file_sha256(hook, exp) {
-                    let _ = std::fs::remove_dir_all(stage_dir);
-                    crate::infrastructure::logger::error("updater", &err.log_detail());
-                    return UpdateStatus::Error(err);
-                }
-            }
-            let exe_verified = expected_exe.is_some();
-            let hook_verified = staged_hook.is_none() || expected_hook.is_some();
-            sha256_verified = exe_verified && hook_verified;
+    if !baca_path.is_file() {
+        let err = UpdateError::Sha256Missing {
+            file: "BACA-DULU.txt".into(),
+        };
+        let _ = std::fs::remove_dir_all(stage_dir);
+        crate::infrastructure::logger::error("updater", &err.log_detail());
+        return UpdateStatus::Error(err);
+    }
+    let baca = match std::fs::read_to_string(&baca_path) {
+        Ok(content) => content,
+        Err(e) => {
+            let err = UpdateError::BinaryReadFailed {
+                file: "BACA-DULU.txt".into(),
+                detail: e.to_string(),
+            };
+            let _ = std::fs::remove_dir_all(stage_dir);
+            crate::infrastructure::logger::error("updater", &err.log_detail());
+            return UpdateStatus::Error(err);
+        }
+    };
+
+    let (expected_exe, expected_hook) = parse_baca_dulu_hashes(&baca);
+    let Some(exp_exe) = expected_exe.as_deref() else {
+        let err = UpdateError::Sha256Missing {
+            file: "noktah-native.exe".into(),
+        };
+        let _ = std::fs::remove_dir_all(stage_dir);
+        crate::infrastructure::logger::error("updater", &err.log_detail());
+        return UpdateStatus::Error(err);
+    };
+    let Some(exp_hook) = expected_hook.as_deref() else {
+        let err = UpdateError::Sha256Missing {
+            file: "noktah-hook.exe".into(),
+        };
+        let _ = std::fs::remove_dir_all(stage_dir);
+        crate::infrastructure::logger::error("updater", &err.log_detail());
+        return UpdateStatus::Error(err);
+    };
+
+    if let Err(err) = verify_file_sha256(&staged_exe, exp_exe) {
+        let _ = std::fs::remove_dir_all(stage_dir);
+        crate::infrastructure::logger::error("updater", &err.log_detail());
+        return UpdateStatus::Error(err);
+    }
+    if let Some(hook) = staged_hook.as_ref() {
+        if let Err(err) = verify_file_sha256(hook, exp_hook) {
+            let _ = std::fs::remove_dir_all(stage_dir);
+            crate::infrastructure::logger::error("updater", &err.log_detail());
+            return UpdateStatus::Error(err);
         }
     }
 
     crate::infrastructure::logger::info(
         "updater",
-        &format!("Staged update {version} (sha256_verified={sha256_verified})"),
+        &format!("Staged update {version} (sha256_verified=true)"),
     );
     UpdateStatus::ReadyToRestart {
         version: version.to_string(),
         staged_exe,
         staged_hook,
-        sha256_verified,
     }
 }
 
@@ -361,14 +545,38 @@ fn sanitize_stage_version(version: &str) -> Option<String> {
     }
 }
 
-fn is_valid_release_zip_url(zip_url: &str) -> bool {
-    const ALLOWED_PREFIX: &str = "https://github.com/AffanShz/noktah/releases/download/";
-    zip_url.starts_with(ALLOWED_PREFIX)
-        && !zip_url.contains("..")
-        && !zip_url.contains('\\')
-        && !zip_url.contains('?')
-        && !zip_url.contains('#')
-        && !zip_url.chars().any(|c| c.is_whitespace() || c.is_control())
+/// Memvalidasi URL halaman rilis resmi (`https://github.com/AffanShz/noktah/releases/...`).
+pub fn is_valid_release_url(url: &str) -> bool {
+    if !url.starts_with(RELEASES_PAGE_URL)
+        || url.contains("..")
+        || url.contains('\\')
+        || url.contains('?')
+        || url.contains('#')
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    let lower = url.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%5c") {
+        return false;
+    }
+    let Ok(uri) = url.parse::<ureq::http::Uri>() else {
+        return false;
+    };
+    if uri.scheme_str() != Some("https") {
+        return false;
+    }
+    if uri.authority().map(|a| a.as_str()) != Some("github.com") {
+        return false;
+    }
+    !uri.path()
+        .split('/')
+        .any(|seg| seg == "." || seg == "..")
+}
+
+/// Memvalidasi URL unduhan arsip rilis resmi (`https://github.com/AffanShz/noktah/releases/download/...`).
+pub fn is_valid_release_zip_url(zip_url: &str) -> bool {
+    is_valid_release_url(zip_url) && zip_url.starts_with(RELEASE_DOWNLOAD_PREFIX)
 }
 
 fn system_bin_path(rel: &str, fallback: &str) -> PathBuf {
@@ -403,20 +611,20 @@ pub fn download_and_stage(version: &str, zip_url: &str) -> UpdateStatus {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(60)))
         .user_agent("Noktah-App")
+        .https_only(true)
+        .max_redirects(0)
         .build()
         .into();
 
-    let resp = match agent.get(zip_url).call() {
+    let resp = match get_with_validated_redirects(
+        &agent,
+        zip_url,
+        None,
+        RedirectPolicy::ReleaseDownload,
+    ) {
         Ok(r) => r,
-        Err(ureq::Error::StatusCode(status)) => {
+        Err(err) => {
             let _ = std::fs::remove_dir_all(&stage_dir);
-            let err = UpdateError::HttpStatus { status };
-            crate::infrastructure::logger::warn("updater", &err.log_detail());
-            return UpdateStatus::Error(err);
-        }
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&stage_dir);
-            let err = UpdateError::DownloadFailed(e.to_string());
             crate::infrastructure::logger::warn("updater", &err.log_detail());
             return UpdateStatus::Error(err);
         }
@@ -773,7 +981,7 @@ SHA256   : b5ac75adc9a167eb3df20ff574d514a28da97109e0c6c39fb017f74cf2c656b3
         let exe_hash = sha256_hex(&exe_bytes);
         let hook_hash = sha256_hex(&hook_bytes);
 
-        // 1. Both exe and hook present & hashes match -> sha256_verified == true
+        // 1. Both exe and hook present & hashes match -> ReadyToRestart
         let (stage1, ext1) = temp_stage_dir("verified_both");
         std::fs::write(ext1.join("noktah-native.exe"), &exe_bytes).unwrap();
         std::fs::write(ext1.join("noktah-hook.exe"), &hook_bytes).unwrap();
@@ -786,28 +994,28 @@ SHA256   : b5ac75adc9a167eb3df20ff574d514a28da97109e0c6c39fb017f74cf2c656b3
         assert!(matches!(
             res1,
             UpdateStatus::ReadyToRestart {
-                sha256_verified: true,
                 staged_hook: Some(_),
                 ..
             }
         ));
         let _ = std::fs::remove_dir_all(&stage1);
 
-        // 2. BACA-DULU.txt missing -> ReadyToRestart { sha256_verified: false }
+        // 2. BACA-DULU.txt missing -> fail closed (Error) and delete stage_dir
         let (stage2, ext2) = temp_stage_dir("missing_baca");
         std::fs::write(ext2.join("noktah-native.exe"), &exe_bytes).unwrap();
         let res2 = stage_extracted_files("v1.6.1", &stage2, &ext2);
-        assert!(matches!(
+        assert_eq!(
             res2,
-            UpdateStatus::ReadyToRestart {
-                sha256_verified: false,
-                staged_hook: None,
-                ..
-            }
-        ));
-        let _ = std::fs::remove_dir_all(&stage2);
+            UpdateStatus::Error(UpdateError::Sha256Missing {
+                file: "BACA-DULU.txt".into()
+            })
+        );
+        assert!(
+            !stage2.exists(),
+            "stage_dir must be removed when BACA-DULU.txt is missing"
+        );
 
-        // 3. Hook binary present but BACA-DULU.txt has only exe hash -> sha256_verified == false
+        // 3. Hook hash missing from BACA-DULU.txt -> fail closed (Error) and delete stage_dir
         let (stage3, ext3) = temp_stage_dir("missing_hook_hash");
         std::fs::write(ext3.join("noktah-native.exe"), &exe_bytes).unwrap();
         std::fs::write(ext3.join("noktah-hook.exe"), &hook_bytes).unwrap();
@@ -817,22 +1025,47 @@ SHA256   : b5ac75adc9a167eb3df20ff574d514a28da97109e0c6c39fb017f74cf2c656b3
         )
         .unwrap();
         let res3 = stage_extracted_files("v1.6.1", &stage3, &ext3);
-        assert!(matches!(
+        assert_eq!(
             res3,
-            UpdateStatus::ReadyToRestart {
-                sha256_verified: false,
-                staged_hook: Some(_),
-                ..
-            }
-        ));
-        let _ = std::fs::remove_dir_all(&stage3);
+            UpdateStatus::Error(UpdateError::Sha256Missing {
+                file: "noktah-hook.exe".into()
+            })
+        );
+        assert!(
+            !stage3.exists(),
+            "stage_dir must be removed when hook hash is missing"
+        );
+
+        // 3b. Native exe hash missing from BACA-DULU.txt -> fail closed (Error) and delete stage_dir
+        let (stage3b, ext3b) = temp_stage_dir("missing_exe_hash");
+        std::fs::write(ext3b.join("noktah-native.exe"), &exe_bytes).unwrap();
+        std::fs::write(ext3b.join("noktah-hook.exe"), &hook_bytes).unwrap();
+        std::fs::write(
+            ext3b.join("BACA-DULU.txt"),
+            format!("Pendamping: noktah-hook.exe\nSHA256 : {hook_hash}\n"),
+        )
+        .unwrap();
+        let res3b = stage_extracted_files("v1.6.1", &stage3b, &ext3b);
+        assert_eq!(
+            res3b,
+            UpdateStatus::Error(UpdateError::Sha256Missing {
+                file: "noktah-native.exe".into()
+            })
+        );
+        assert!(
+            !stage3b.exists(),
+            "stage_dir must be removed when native exe hash is missing"
+        );
 
         // 4. Exe hash mismatch -> UpdateStatus::Error(Sha256Mismatch) and stage_dir cleaned up
         let (stage4, ext4) = temp_stage_dir("mismatch_exe");
         std::fs::write(ext4.join("noktah-native.exe"), &exe_bytes).unwrap();
         std::fs::write(
             ext4.join("BACA-DULU.txt"),
-            format!("File : noktah-native.exe\nSHA256 : {}\n", "0".repeat(64)),
+            format!(
+                "File : noktah-native.exe\nSHA256 : {}\nPendamping: noktah-hook.exe\nSHA256 : {hook_hash}\n",
+                "0".repeat(64)
+            ),
         )
         .unwrap();
         let res4 = stage_extracted_files("v1.6.1", &stage4, &ext4);
@@ -864,6 +1097,218 @@ SHA256   : b5ac75adc9a167eb3df20ff574d514a28da97109e0c6c39fb017f74cf2c656b3
             })
         );
         assert!(!stage5.exists(), "stage_dir must be removed on hook checksum mismatch");
+    }
+
+    #[test]
+    fn test_release_html_and_zip_url_validation() {
+        assert!(is_valid_release_url(
+            "https://github.com/AffanShz/noktah/releases/"
+        ));
+        assert!(is_valid_release_url(
+            "https://github.com/AffanShz/noktah/releases/tag/v2.5.0"
+        ));
+        assert!(is_valid_release_zip_url(
+            "https://github.com/AffanShz/noktah/releases/download/v2.5.0/noktah-v2.5.0-win64.zip"
+        ));
+
+        // Wrong scheme, host, repo, or prefix
+        assert!(!is_valid_release_url(
+            "http://github.com/AffanShz/noktah/releases/tag/v2.5.0"
+        ));
+        assert!(!is_valid_release_url(
+            "https://evil.com/AffanShz/noktah/releases/tag/v2.5.0"
+        ));
+        assert!(!is_valid_release_url(
+            "https://github.com/OtherUser/noktah/releases/tag/v2.5.0"
+        ));
+        assert!(!is_valid_release_zip_url(
+            "https://github.com/AffanShz/noktah/releases/tag/v2.5.0"
+        ));
+
+        // Whitespace, control characters, traversal, query/fragment, backslash
+        assert!(!is_valid_release_url(
+            "https://github.com/AffanShz/noktah/releases/tag/v2.5.0 "
+        ));
+        assert!(!is_valid_release_url(
+            "https://github.com/AffanShz/noktah/releases/tag/v2.5.0\n"
+        ));
+        assert!(!is_valid_release_url(
+            "https://github.com/AffanShz/noktah/releases/tag/v2.5.0\x00"
+        ));
+        assert!(!is_valid_release_url(
+            "https://github.com/AffanShz/noktah/releases/../evil"
+        ));
+        assert!(!is_valid_release_url(
+            "https://github.com/AffanShz/noktah/releases/./tag/v2.5.0"
+        ));
+        assert!(!is_valid_release_url(
+            "https://github.com/AffanShz/noktah/releases/%2e%2e/evil"
+        ));
+        assert!(!is_valid_release_url(
+            "https://github.com/AffanShz/noktah/releases/tag/v2.5.0?foo=bar"
+        ));
+        assert!(!is_valid_release_url(
+            "https://github.com/AffanShz/noktah/releases/tag/v2.5.0#frag"
+        ));
+        assert!(!is_valid_release_url(
+            "https://github.com/AffanShz/noktah/releases/tag\\v2.5.0"
+        ));
+    }
+
+    #[test]
+    fn test_redirect_policy_api_check() {
+        assert!(is_allowed_redirect_url(
+            "https://api.github.com/repositories/12345/releases/latest",
+            RedirectPolicy::ApiCheck
+        ));
+        assert!(is_allowed_redirect_url(
+            "https://api.github.com:443/repos/AffanShz/noktah/releases/latest",
+            RedirectPolicy::ApiCheck
+        ));
+
+        // Reject HTTP, other GitHub hosts, CDN hosts, evil hosts, relative URLs, userinfo
+        assert!(!is_allowed_redirect_url(
+            "http://api.github.com/repos/AffanShz/noktah/releases/latest",
+            RedirectPolicy::ApiCheck
+        ));
+        assert!(!is_allowed_redirect_url(
+            "https://github.com/AffanShz/noktah/releases/latest",
+            RedirectPolicy::ApiCheck
+        ));
+        assert!(!is_allowed_redirect_url(
+            "https://objects.githubusercontent.com/asset.zip",
+            RedirectPolicy::ApiCheck
+        ));
+        assert!(!is_allowed_redirect_url(
+            "https://evil.com/repos/AffanShz/noktah/releases/latest",
+            RedirectPolicy::ApiCheck
+        ));
+        assert!(!is_allowed_redirect_url(
+            "https://api.github.com.evil.com/latest",
+            RedirectPolicy::ApiCheck
+        ));
+        assert!(!is_allowed_redirect_url(
+            "https://api.github.com@evil.com/latest",
+            RedirectPolicy::ApiCheck
+        ));
+        assert!(!is_allowed_redirect_url(
+            "/repos/AffanShz/noktah/releases/latest",
+            RedirectPolicy::ApiCheck
+        ));
+    }
+
+    #[test]
+    fn test_redirect_policy_release_download() {
+        assert!(is_allowed_redirect_url(
+            "https://github.com/AffanShz/noktah/releases/download/v2.5.0/noktah-v2.5.0-win64.zip",
+            RedirectPolicy::ReleaseDownload
+        ));
+        assert!(is_allowed_redirect_url(
+            "https://objects.githubusercontent.com/github-production-release-asset-2e65be/123?X-Amz-Signature=abc",
+            RedirectPolicy::ReleaseDownload
+        ));
+        assert!(is_allowed_redirect_url(
+            "https://release-assets.githubusercontent.com/a/b/c.zip?token=1",
+            RedirectPolicy::ReleaseDownload
+        ));
+
+        // Reject api.github.com, HTTP, bare githubusercontent.com, suffix spoofing, evil hosts
+        assert!(!is_allowed_redirect_url(
+            "https://api.github.com/repos/AffanShz/noktah/releases/assets/1",
+            RedirectPolicy::ReleaseDownload
+        ));
+        assert!(!is_allowed_redirect_url(
+            "http://objects.githubusercontent.com/asset.zip",
+            RedirectPolicy::ReleaseDownload
+        ));
+        assert!(!is_allowed_redirect_url(
+            "http://github.com/AffanShz/noktah/releases/download/v2.5.0/a.zip",
+            RedirectPolicy::ReleaseDownload
+        ));
+        assert!(!is_allowed_redirect_url(
+            "https://githubusercontent.com/asset.zip",
+            RedirectPolicy::ReleaseDownload
+        ));
+        assert!(!is_allowed_redirect_url(
+            "https://evilgithubusercontent.com/asset.zip",
+            RedirectPolicy::ReleaseDownload
+        ));
+        assert!(!is_allowed_redirect_url(
+            "https://objects.githubusercontent.com.evil.com/asset.zip",
+            RedirectPolicy::ReleaseDownload
+        ));
+        assert!(!is_allowed_redirect_url(
+            "https://github.com@evil.com/asset.zip",
+            RedirectPolicy::ReleaseDownload
+        ));
+        assert!(!is_allowed_redirect_url(
+            "https://objects.githubusercontent.com:8443/asset.zip",
+            RedirectPolicy::ReleaseDownload
+        ));
+        assert!(!is_allowed_redirect_url(
+            "/relative/path.zip",
+            RedirectPolicy::ReleaseDownload
+        ));
+    }
+
+    #[test]
+    fn test_follow_redirects_bounded_and_enforces_policy() {
+        // 5 redirects succeed
+        let mut hops = 0usize;
+        let ok = follow_redirects_with(
+            "https://github.com/AffanShz/noktah/releases/download/v2.5.0/a.zip",
+            RedirectPolicy::ReleaseDownload,
+            |_url| {
+                if hops < MAX_REDIRECT_HOPS {
+                    hops += 1;
+                    Ok(RedirectStep::Redirect {
+                        location: Some(format!(
+                            "https://objects.githubusercontent.com/hop/{hops}"
+                        )),
+                    })
+                } else {
+                    Ok(RedirectStep::Done("ok"))
+                }
+            },
+        );
+        assert_eq!(ok, Ok("ok"));
+        assert_eq!(hops, MAX_REDIRECT_HOPS);
+
+        // 6th redirect fails with too many redirects
+        let mut hops_over = 0usize;
+        let too_many: Result<&str, UpdateError> = follow_redirects_with(
+            "https://github.com/AffanShz/noktah/releases/download/v2.5.0/a.zip",
+            RedirectPolicy::ReleaseDownload,
+            |_url| {
+                hops_over += 1;
+                Ok(RedirectStep::Redirect {
+                    location: Some(format!(
+                        "https://objects.githubusercontent.com/hop/{hops_over}"
+                    )),
+                })
+            },
+        );
+        assert!(matches!(too_many, Err(UpdateError::DownloadFailed(_))));
+
+        // Disallowed redirect host is rejected immediately
+        let blocked: Result<&str, UpdateError> = follow_redirects_with(
+            "https://github.com/AffanShz/noktah/releases/download/v2.5.0/a.zip",
+            RedirectPolicy::ReleaseDownload,
+            |_url| {
+                Ok(RedirectStep::Redirect {
+                    location: Some("https://evil.example/malicious.zip".into()),
+                })
+            },
+        );
+        assert_eq!(blocked, Err(UpdateError::UntrustedDownloadUrl));
+
+        // Missing Location header is rejected
+        let missing_loc: Result<&str, UpdateError> = follow_redirects_with(
+            "https://api.github.com/repos/AffanShz/noktah/releases/latest",
+            RedirectPolicy::ApiCheck,
+            |_url| Ok(RedirectStep::Redirect { location: None }),
+        );
+        assert_eq!(missing_loc, Err(UpdateError::UntrustedDownloadUrl));
     }
 
     #[test]
