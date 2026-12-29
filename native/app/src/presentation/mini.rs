@@ -366,16 +366,7 @@ fn draw_minimal_pill(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
 
     for i in 0..n_bars {
         let bx = eq_left + i as f32 * (bar_w + spacing) + bar_w / 2.0;
-        let energy = ctx.levels[i];
-        let terdengar = ctx.levels.iter().any(|v| *v > 0.02);
-        let h = if ctx.media.playing && terdengar && !ctx.reduce_motion {
-            (4.0 + energy * 10.0).clamp(4.0, 14.0)
-        } else if ctx.reduce_motion {
-            4.0
-        } else {
-            let phase = ctx.t * 2.5 + i as f32 * 0.8;
-            4.0 + phase.sin().abs() * 4.0
-        };
+        let h = idle_eq_bar_height(ctx.media.playing, ctx.reduce_motion, &ctx.levels, i, ctx.t);
         let bar_rect = Rect::from_center_size(egui::pos2(bx, cy), egui::vec2(bar_w, h));
         painter.rect_filled(bar_rect, egui::Rounding::same(2.0), theme.accent);
     }
@@ -584,19 +575,16 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
 
             if ctx.settings.mini_wave && used < item_w.len() {
                 // Equalizer — kode sama dengan langkah 6. Kalau audio sistem
-                // terbaca, tinggi balok mengikuti energinya; kalau tidak,
-                // kembali ke animasi sinus.
-                let hidup = ctx.levels.iter().any(|v| *v > 0.02);
-                let fase = [0.0, 1.1, 2.2, 3.3];
-                let kecepatan = [3.2, 4.0, 2.8, 3.6];
+                // terbaca saat memutar, tinggi balok mengikuti energinya; kalau
+                // tidak memutar, semua batang diam di tinggi 4.0.
                 for j in 0..4 {
-                    let tinggi = if hidup && !ctx.reduce_motion {
-                        4.0 + 18.0 * ctx.levels[j].clamp(0.0, 1.0)
-                    } else if ctx.reduce_motion {
-                        4.0
-                    } else {
-                        4.0 + 14.0 * (0.5 + 0.5 * (ctx.t * kecepatan[j] + fase[j]).sin())
-                    };
+                    let tinggi = media_eq_bar_height(
+                        ctx.media.playing,
+                        ctx.reduce_motion,
+                        &ctx.levels,
+                        j,
+                        ctx.t,
+                    );
                     let bar = Rect::from_min_size(
                         egui::pos2(slot_x + 6.0 + j as f32 * 6.0, cy - tinggi / 2.0),
                         egui::vec2(3.0, tinggi),
@@ -914,20 +902,16 @@ pub fn draw(painter: &Painter, rect: Rect, ctx: &MiniCtx) {
     // 6. Equalizer.
     if ctx.settings.mini_wave {
         let cx = geser(WAVE_SLOT_W);
-        // Kalau audio sistem terbaca, tinggi balok mengikuti energinya.
-        // Kalau tidak (tidak ada perangkat, loopback gagal), kembali ke
-        // animasi sinus supaya tetap hidup.
-        let hidup = ctx.levels.iter().any(|v| *v > 0.02);
-        let fase = [0.0, 1.1, 2.2, 3.3];
-        let kecepatan = [3.2, 4.0, 2.8, 3.6];
+        // Kalau audio sistem terbaca saat memutar, tinggi balok mengikuti
+        // energinya. Saat tidak memutar, batang diam di tinggi 4.0.
         for i in 0..4 {
-            let tinggi = if hidup && !ctx.reduce_motion {
-                4.0 + 18.0 * ctx.levels[i].clamp(0.0, 1.0)
-            } else if ctx.reduce_motion {
-                4.0
-            } else {
-                4.0 + 14.0 * (0.5 + 0.5 * (ctx.t * kecepatan[i] + fase[i]).sin())
-            };
+            let tinggi = media_eq_bar_height(
+                ctx.media.playing,
+                ctx.reduce_motion,
+                &ctx.levels,
+                i,
+                ctx.t,
+            );
             let bar = Rect::from_min_size(
                 egui::pos2(cx + WAVE_OFF + i as f32 * 6.0, cy - tinggi / 2.0),
                 egui::vec2(3.0, tinggi),
@@ -1393,10 +1377,71 @@ pub(crate) fn progress_geometry(rect: Rect) -> Option<(Rect, f32)> {
     Some((jalur, jalur.width()))
 }
 
+/// Tinggi batang equalizer pada mode pill idle.
+/// Saat media tidak diputar atau reduce_motion aktif, semua batang diam di 4.0
+/// agar tidak membeku di ketinggian sinus acak saat notch tidur.
+fn idle_eq_bar_height(
+    playing: bool,
+    reduce_motion: bool,
+    levels: &[f32; 4],
+    idx: usize,
+    t: f32,
+) -> f32 {
+    if !playing || reduce_motion {
+        return 4.0;
+    }
+    let terdengar = levels.iter().any(|v| *v > 0.02);
+    if terdengar {
+        (4.0 + levels[idx] * 10.0).clamp(4.0, 14.0)
+    } else {
+        let phase = t * 2.5 + idx as f32 * 0.8;
+        4.0 + phase.sin().abs() * 4.0
+    }
+}
+
+/// Tinggi batang equalizer pada mode pill media.
+/// Saat media tidak diputar atau reduce_motion aktif, semua batang diam di 4.0.
+fn media_eq_bar_height(
+    playing: bool,
+    reduce_motion: bool,
+    levels: &[f32; 4],
+    idx: usize,
+    t: f32,
+) -> f32 {
+    if !playing || reduce_motion {
+        return 4.0;
+    }
+    let hidup = levels.iter().any(|v| *v > 0.02);
+    if hidup {
+        4.0 + 18.0 * levels[idx].clamp(0.0, 1.0)
+    } else {
+        const FASE: [f32; 4] = [0.0, 1.1, 2.2, 3.3];
+        const KECEPATAN: [f32; 4] = [3.2, 4.0, 2.8, 3.6];
+        4.0 + 14.0 * (0.5 + 0.5 * (t * KECEPATAN[idx] + FASE[idx]).sin())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use eframe::egui::{pos2, vec2};
+
+    #[test]
+    fn equalizer_bars_static_at_4_when_not_playing() {
+        let silent = [0.0; 4];
+        let loud = [0.4, 0.7, 0.9, 0.5];
+        for t in [0.0_f32, 0.7, 2.3, 11.5] {
+            for i in 0..4 {
+                assert_eq!(idle_eq_bar_height(false, false, &silent, i, t), 4.0);
+                assert_eq!(idle_eq_bar_height(false, false, &loud, i, t), 4.0);
+                assert_eq!(media_eq_bar_height(false, false, &silent, i, t), 4.0);
+                assert_eq!(media_eq_bar_height(false, false, &loud, i, t), 4.0);
+            }
+        }
+        // When playing without reduce_motion, bars respond to audio energy.
+        assert!(idle_eq_bar_height(true, false, &loud, 1, 1.0) > 4.0);
+        assert!(media_eq_bar_height(true, false, &loud, 1, 1.0) > 4.0);
+    }
 
     #[test]
     fn clean_tool_name_membersihkan_prefix_mcp_dan_server() {
