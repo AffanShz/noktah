@@ -106,6 +106,26 @@ impl Noktah {
         open_agent || mini_mascot
     }
 
+    pub(crate) fn cursor_in_notch_proximity(&self) -> bool {
+        let (mx, my) = self.hover.get();
+        self.hover
+            .shape()
+            .expand(24.0)
+            .contains(egui::pos2(mx, my))
+    }
+
+    pub(crate) fn collapsed_idle_mascot(&self) -> bool {
+        self.open.pos <= 0.2
+            && !self.agent.active
+            && matches!(self.agent.status, noktah_core::model::AgentStatus::Idle)
+    }
+
+    pub(crate) fn mascot_gaze_settled(&self) -> bool {
+        const EPS: f32 = 0.005;
+        (self.mascot.eye_yaw - self.mascot.current_yaw).abs() <= EPS
+            && (self.mascot.eye_pitch - self.mascot.current_pitch).abs() <= EPS
+    }
+
     /// Apakah musik dihitung sedang berputar untuk baris minimized (dengan
     /// toleransi 350 ms saat pergantian lagu agar pill tidak berkedip ke idle).
     pub(crate) fn mini_media_playing(&self) -> bool {
@@ -256,15 +276,21 @@ impl Noktah {
                 };
             }
             if !self.reduce_motion {
-                // Lirik panjang yang sedang berjalan tidak boleh tersendat karena
-                // maskot tertidur.
-                let lirik_jalan = self.media.playing
-                    && self.settings.mini_lyrics
-                    && self.has_lyrics();
-                if self.mascot.is_sleeping && !lirik_jalan {
-                    return Duration::from_millis(500);
+                if self.collapsed_idle_mascot() {
+                    if self.cursor_in_notch_proximity() || !self.mascot_gaze_settled() {
+                        return Duration::from_millis(32);
+                    }
+                } else {
+                    // Lirik panjang yang sedang berjalan tidak boleh tersendat karena
+                    // maskot tertidur.
+                    let lirik_jalan = self.media.playing
+                        && self.settings.mini_lyrics
+                        && self.has_lyrics();
+                    if self.mascot.is_sleeping && !lirik_jalan {
+                        return Duration::from_millis(500);
+                    }
+                    return Duration::from_millis(32); // 30fps untuk breathing & gaze tracking mascot
                 }
-                return Duration::from_millis(32); // 30fps untuk breathing & gaze tracking mascot
             }
         }
         if !self.reduce_motion
@@ -1088,22 +1114,70 @@ impl Noktah {
             || !self.mascot.squish.settled()
         {
             let (mx, my) = self.hover.get();
-            let cursor_pos = Some(egui::pos2(mx, my));
+            let cursor = egui::pos2(mx, my);
             let is_minimized = self.open.pos < 0.2;
             let mascot_center = if is_minimized {
                 egui::pos2(current_base.left() + 32.0, current_base.center().y)
             } else {
                 current_base.center()
             };
-            let anim_t = self.anim.elapsed().as_secs_f32();
-            self.mascot.update(
-                dt,
-                anim_t,
-                cursor_pos,
-                mascot_center,
-                &self.agent.status,
-                true,
-            );
+            if self.collapsed_idle_mascot() && !self.cursor_in_notch_proximity() {
+                // Di luar zona proximity saat notch tertutup & idle: bekukan gaze
+                // (jangan oper `None` ke `MascotState::update` karena itu memicu
+                // osilasi sin/cos) dan jangan reset timer tidur / `is_sleeping`.
+                if self.mascot.reduce_motion {
+                    self.mascot.squish.target = 1.0;
+                    self.mascot.squish.snap();
+                    self.mascot.bounce_y = 0.0;
+                    self.mascot.dizzy_timer = 0.0;
+                    self.mascot.click_count = 0;
+                    self.mascot.particles.clear();
+                    self.mascot.is_happy = false;
+                    self.mascot.is_surprised = false;
+                    self.mascot.blink = 1.0;
+                    self.mascot.eye_yaw = 0.0;
+                    self.mascot.eye_pitch = 0.0;
+                    self.mascot.current_yaw = 0.0;
+                    self.mascot.current_pitch = 0.0;
+                } else {
+                    let dt_clamped = dt.clamp(0.001, 0.05);
+                    self.mascot.squish.step(dt_clamped);
+                    if self.mascot.dizzy_timer > 0.0 {
+                        self.mascot.dizzy_timer = (self.mascot.dizzy_timer - dt_clamped).max(0.0);
+                    }
+                    self.mascot.is_happy = false;
+                    self.mascot.is_surprised = false;
+                    self.mascot.bounce_y = 0.0;
+                    self.mascot.blink = if self.mascot.is_sleeping { 0.05 } else { 1.0 };
+                    if self.mascot.last_cursor.is_none()
+                        || self
+                            .mascot
+                            .last_cursor
+                            .is_some_and(|c| (c - mascot_center).length() < 36.0)
+                    {
+                        self.mascot.last_cursor = Some(cursor);
+                    }
+                    let gaze_lerp = (dt_clamped * 9.0).min(1.0);
+                    self.mascot.current_yaw +=
+                        (self.mascot.eye_yaw - self.mascot.current_yaw) * gaze_lerp;
+                    self.mascot.current_pitch +=
+                        (self.mascot.eye_pitch - self.mascot.current_pitch) * gaze_lerp;
+                    if self.mascot_gaze_settled() {
+                        self.mascot.current_yaw = self.mascot.eye_yaw;
+                        self.mascot.current_pitch = self.mascot.eye_pitch;
+                    }
+                }
+            } else {
+                let anim_t = self.anim.elapsed().as_secs_f32();
+                self.mascot.update(
+                    dt,
+                    anim_t,
+                    Some(cursor),
+                    mascot_center,
+                    &self.agent.status,
+                    true,
+                );
+            }
         }
 
         // Posisi lagu dihaluskan di antara dua pembacaan SMTC (500 ms),
@@ -1735,5 +1809,199 @@ mod tests {
         assert!(reloaded.advance(5));
         assert_eq!(reloaded.sessions_today, 1);
         assert_eq!(reloaded.task_summaries_today[0].sessions, 1);
+    }
+
+    #[test]
+    fn next_wake_collapsed_idle_far_uses_minute_boundary_timer() {
+        let ctx = egui::Context::default();
+        let hover = Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover.clone(), &ctx);
+        app.settings.glass_effect = GlassEffect::Off;
+        app.settings.calendar_enabled = false;
+        app.settings.audio_hud_enabled = false;
+        app.trimmed = true;
+
+        // Default settings enable mini_agent and disable reduce_motion.
+        assert!(app.settings.mini_agent);
+        assert!(!app.reduce_motion);
+        assert!(app.mascot_visible());
+        assert!(app.collapsed_idle_mascot());
+
+        // Cursor far outside shape.expand(24.0).
+        if let Ok(mut pos) = hover.pos.lock() {
+            *pos = (0.0, 600.0);
+        }
+        assert!(!app.cursor_in_notch_proximity());
+
+        let wake = app.next_wake(0);
+        assert!(
+            wake > Duration::from_millis(500) && wake <= Duration::from_secs(60),
+            "collapsed idle far next_wake must sleep to minute boundary (>500ms), got {:?}",
+            wake
+        );
+
+        // Even while mascot.is_sleeping is true, collapsed idle must not return 500ms early.
+        app.mascot.is_sleeping = true;
+        let wake_sleeping = app.next_wake(0);
+        assert!(
+            wake_sleeping > Duration::from_millis(500) && wake_sleeping <= Duration::from_secs(60),
+            "collapsed sleeping idle far next_wake must sleep to minute boundary (>500ms), got {:?}",
+            wake_sleeping
+        );
+    }
+
+    #[test]
+    fn collapsed_idle_far_cursor_movement_freezes_gaze_and_preserves_sleep() {
+        let ctx = egui::Context::default();
+        let hover = Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover.clone(), &ctx);
+        app.settings.glass_effect = GlassEffect::Off;
+        app.settings.calendar_enabled = false;
+        app.settings.audio_hud_enabled = false;
+        app.trimmed = true;
+        app.pill.target = app.compute_pill_target();
+        app.pill.snap();
+
+        app.mascot.is_sleeping = true;
+        app.mascot.last_move_sec = 12.5;
+        app.mascot.eye_yaw = 0.25;
+        app.mascot.current_yaw = 0.25;
+        app.mascot.eye_pitch = -0.15;
+        app.mascot.current_pitch = -0.15;
+
+        // Move cursor between two distant desktop positions outside shape.expand(24.0).
+        if let Ok(mut pos) = hover.pos.lock() {
+            *pos = (100.0, 600.0);
+        }
+        let _ = ctx.run(Default::default(), |ctx| {
+            app.update_frame(ctx);
+        });
+
+        if let Ok(mut pos) = hover.pos.lock() {
+            *pos = (450.0, 720.0);
+        }
+        let _ = ctx.run(Default::default(), |ctx| {
+            app.update_frame(ctx);
+        });
+
+        assert!(
+            app.mascot.is_sleeping,
+            "distant cursor movement must not clear is_sleeping while collapsed and idle"
+        );
+        assert_eq!(
+            app.mascot.last_move_sec, 12.5,
+            "distant cursor movement must not reset last_move_sec while collapsed and idle"
+        );
+        assert_eq!(app.mascot.eye_yaw, 0.25);
+        assert_eq!(app.mascot.current_yaw, 0.25);
+        assert_eq!(app.mascot.eye_pitch, -0.15);
+        assert_eq!(app.mascot.current_pitch, -0.15);
+        assert!(
+            app.next_wake(0) > Duration::from_millis(500),
+            "next_wake must stay on minute-boundary timer after distant cursor movement"
+        );
+    }
+
+    #[test]
+    fn next_wake_collapsed_idle_near_proximity_wakes_at_32ms_until_gaze_settles() {
+        let ctx = egui::Context::default();
+        let hover = Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover.clone(), &ctx);
+        app.settings.glass_effect = GlassEffect::Off;
+        app.settings.calendar_enabled = false;
+        app.settings.audio_hud_enabled = false;
+        app.trimmed = true;
+
+        let shape = hover.shape();
+        // Place cursor inside shape.expand(24.0) (12px below bottom edge).
+        if let Ok(mut pos) = hover.pos.lock() {
+            *pos = (shape.center().x, shape.bottom() + 12.0);
+        }
+        assert!(app.cursor_in_notch_proximity());
+        assert_eq!(
+            app.next_wake(0),
+            Duration::from_millis(32),
+            "cursor inside shape.expand(24.0) must wake at 32ms"
+        );
+
+        // Move cursor outside proximity while gaze is still settling.
+        if let Ok(mut pos) = hover.pos.lock() {
+            *pos = (shape.center().x, shape.bottom() + 200.0);
+        }
+        assert!(!app.cursor_in_notch_proximity());
+        app.mascot.eye_yaw = 0.5;
+        app.mascot.current_yaw = 0.0;
+        assert_eq!(
+            app.next_wake(0),
+            Duration::from_millis(32),
+            "unsettled gaze after proximity exit must keep waking at 32ms"
+        );
+
+        // Once gaze settles, next_wake returns to minute-boundary idle sleep.
+        app.mascot.current_yaw = 0.5;
+        assert!(app.mascot_gaze_settled());
+        assert!(
+            app.next_wake(0) > Duration::from_millis(500),
+            "once cursor exited and gaze settled, next_wake must return minute-boundary sleep"
+        );
+    }
+
+    #[test]
+    fn next_wake_active_agent_open_agent_page_and_playing_music_preserve_cadence() {
+        use noktah_core::model::{AgentStatus, PermissionRequest};
+
+        let ctx = egui::Context::default();
+        let hover = Hover::new(false);
+        let mut app = Noktah::new_for_test("test".to_string(), hover.clone(), &ctx);
+        app.settings.glass_effect = GlassEffect::Off;
+        app.settings.calendar_enabled = false;
+        app.settings.audio_hud_enabled = false;
+        app.trimmed = true;
+
+        // Cursor far away throughout.
+        if let Ok(mut pos) = hover.pos.lock() {
+            *pos = (0.0, 600.0);
+        }
+
+        // 1. Active agent (ToolRunning) -> 32ms normally, 500ms under reduce_motion.
+        app.agent.active = true;
+        app.agent.status = AgentStatus::ToolRunning {
+            tool: "Bash".into(),
+            input: serde_json::json!({}),
+            start_time: 0,
+        };
+        assert_eq!(app.next_wake(0), Duration::from_millis(32));
+        app.reduce_motion = true;
+        assert_eq!(app.next_wake(0), Duration::from_millis(500));
+        app.reduce_motion = false;
+
+        // 2. AwaitingApproval -> 16ms.
+        app.agent.status = AgentStatus::AwaitingApproval(PermissionRequest {
+            request_id: "req-1".into(),
+            tool_name: "Bash".into(),
+            tool_input: serde_json::json!({}),
+            suggestions: vec![],
+            session_title: None,
+        });
+        assert_eq!(app.next_wake(0), Duration::from_millis(16));
+
+        // 3. Expanded Agent page while idle -> 32ms.
+        app.agent.active = false;
+        app.agent.status = AgentStatus::Idle;
+        app.open.target = 1.0;
+        app.open.pos = 1.0;
+        app.open_h.target = 1.0;
+        app.open_h.pos = 1.0;
+        app.current_page = NotchPage::Agent;
+        assert_eq!(app.next_wake(0), Duration::from_millis(32));
+
+        // 4. Collapsed with music playing -> 32ms.
+        app.open.target = 0.0;
+        app.open.pos = 0.0;
+        app.open_h.target = 0.0;
+        app.open_h.pos = 0.0;
+        app.media.active = true;
+        app.media.playing = true;
+        assert_eq!(app.next_wake(0), Duration::from_millis(32));
     }
 }
